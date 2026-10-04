@@ -21,6 +21,7 @@ import {
 } from "../util/git.ts";
 import { defaultUnitWorktreeDir, removeUnitWorktree } from "../build/unitWorktree.ts";
 import { commitUnit, conductTrailer, type ConductCommitGit } from "./commit.ts";
+import { validateDepGraph } from "../build/depGraph.ts";
 import { buildDecisionRequest, type DecisionRecord, type JudgmentKind } from "./decision.ts";
 import { resolveDecision, type DecisionEngineDeps, type TtySeam } from "./decisionEngine.ts";
 import { shadowEngineDeps, type ShadowJudge } from "./shadowJudge.ts";
@@ -45,8 +46,9 @@ import type { ConductRunState, UnitStateEntry } from "./types.ts";
  * AFTER the branch is merged into the target). `run.json` records `committedSha` + `mergedInto`.
  *
  * Merges into the shared target are SERIALIZED: {@link landAcceptedUnits} processes accepted units
- * one at a time (each `await`ed), so concurrently-completing units never interleave git ops on the
- * target — no lost update, no duplicate.
+ * one at a time (each `await`ed), in DEPENDENCY order (a dependency before its stacked dependent), so
+ * concurrently-completing units never interleave git ops on the target — no lost update, no duplicate.
+ * A dependency whose WIP was already committed implicitly to stack a dependent reuses that commit.
  *
  * `--land` (opt-in, implies `--merge`, gated a SECOND time on `conduct.landToDefault: true`) runs
  * AFTER every accepted unit has been landed on the run branch above. Only when the run started ON the
@@ -189,9 +191,14 @@ type MergeStatus = "merged" | "parked" | "skipped" | "no-op";
  * stay committed-only); `skip-unit` skips just the current one.
  */
 export async function landAcceptedUnits(ctx: Ctx, deps: LandingDeps): Promise<void> {
-  const accepted = deps.state.units.filter(
-    (u) => u.outcome === "accepted" && (!deps.restrictTo || deps.restrictTo.has(u.id)),
-  );
+  // Dependency order (dependency before dependent, ties by input order): a stacked dependent's branch
+  // already carries its dependency's commit, so landing the dependency first keeps every change
+  // landing exactly once.
+  const order = validateDepGraph(deps.state.units.map((u) => ({ id: u.id, dependsOn: u.dependsOn ?? [] }))).order;
+  const rank = new Map(order.map((id, i) => [id, i] as const));
+  const accepted = deps.state.units
+    .filter((u) => u.outcome === "accepted" && (!deps.restrictTo || deps.restrictTo.has(u.id)))
+    .sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
   // `--land` must still evaluate the run's overall cleanliness (and park a reason) even when THIS
   // invocation's accepted set is empty (e.g. a resume whose re-run unit landed non-accepted while
   // every other unit was already accepted+merged in an earlier invocation) — so only the ORIGINAL
@@ -219,7 +226,12 @@ export async function landAcceptedUnits(ctx: Ctx, deps: LandingDeps): Promise<vo
     // yields a valid 40-hex SHA is the PREREQUISITE for any merge — we never touch the shared target
     // unless this step produced one.
     const committed = await commitAcceptedUnit(ctx, deps, entry);
-    const committedSha = committed?.sha;
+    // A unit already committed implicitly (its WIP was committed to stack a dependent on it) has a
+    // clean worktree, so nothing new commits — reuse that sha rather than skip it as "no commit".
+    const worktreeForReuse = committed?.sha ? undefined : unitWorktreeDir(ctx, entry);
+    const committedSha =
+      committed?.sha ??
+      (isCommitSha(entry.committedSha) && worktreeForReuse && !gi.isDirty(worktreeForReuse) ? entry.committedSha : undefined);
     if (isCommitSha(committedSha)) {
       entry.committedSha = committedSha;
       await deps.writer.write(deps.state);

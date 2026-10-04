@@ -276,8 +276,8 @@ describe("runConduct — deterministic path per-unit hooks (assertion 7)", () =>
     const dir = tmpdir();
     try {
       const ctx = await makeCtx(dir);
-      // unit-002's contract-generator THROWS → that unit rejects → runUnitsConcurrently reports it
-      // as an `{id, error}` result → outcome "error" (contrasts unit-001's "accepted").
+      // unit-002's contract-generator THROWS → that unit's `runUnit` rejects → the scheduled run
+      // reports it as an `{id, error}` result → outcome "error" (contrasts unit-001's "accepted").
       const runner = fakeRunner(({ kind, unit, spec }) => {
         if (unit === "unit-002" && kind === "contract-generator") {
           throw new Error("boom");
@@ -345,7 +345,7 @@ describe("runConduct — onUnitStart gate terminal path (assertion 8)", () => {
       });
       expect(res.state.status).toBe("error");
       expect(res.state.status).not.toBe("completed");
-      expect(roleCalls).toBe(0); // the unit batch (runUnitsConcurrently) never ran
+      expect(roleCalls).toBe(0); // the unit batch (the ready-set scheduler) never ran
       const offending = res.state.units.find((u) => u.id === "unit-001")!;
       expect(offending.outcome).toBe("error");
       const runCompleteCalls = calls.filter((c) => c.event === "onRunComplete");

@@ -19,6 +19,9 @@ export interface ConductUnit {
   summary: string;
   /** The full brief text written to `<runDir>/<id>/brief.md`. */
   brief: string;
+  /** Ids of units this one needs (validated by `src/build/depGraph.ts`: no unknown/self/duplicate
+   *  edges, acyclic). A unit starts only once every dependency is `accepted`. `[]` = independent. */
+  dependsOn: string[];
 }
 
 /** Terminal-or-pending outcome recorded for one unit. Mirrors the core `RunUnitResult["outcome"]`
@@ -30,7 +33,10 @@ export type UnitOutcome =
   | "dry-run"
   | "error"
   /** A conductor decision (brain or human) ended the unit deliberately without acceptance. */
-  | "abandoned";
+  | "abandoned"
+  /** Never run: a dependency ended non-accepted (or its dependencies' work could not be stacked) —
+   *  `blockedBy` names the blocker(s). Re-enterable on `--resume`. */
+  | "blocked";
 
 /** One unit's persisted entry in `run.json`. Fields (score/cost/branch/worktree) are derived from
  *  the unit's role `ParentSummary`s — never hardcoded. */
@@ -62,6 +68,14 @@ export interface UnitStateEntry {
   worktree?: string;
   /** Set when the unit threw (scheduler `{ id, error }`). */
   error?: string;
+  /** The unit's validated dependency ids (`[]` = independent). Absent on pre-dependency runs, which
+   *  load as independent. */
+  dependsOn?: string[];
+  /** Set only on a `blocked` unit: the direct dependency/dependencies that stopped it. */
+  blockedBy?: string[];
+  /** Set only on a `blocked` unit whose block was not a plain non-accepted dependency — e.g.
+   *  `merge conflict stacking <dep> onto <dep1>`. */
+  blockedReason?: string;
   /** Every judgment-point decision surfaced for this unit (park/timeout/auto), in order. */
   decisions?: DecisionRecord[];
   /** Each graded round's runner-persisted redacted verdict FILE path (never contents), in round
@@ -70,7 +84,9 @@ export interface UnitStateEntry {
    *  re-litigated. Holdout-safe: the verdict file the runner writes is already holdout-redacted. */
   verdictPaths?: string[];
   /** Opt-in `--commit`: the `sparra/<name>` branch tip (40-hex) after the unit's WIP was committed.
-   *  Absent when the flags are off, or the unit produced no committable WIP. */
+   *  ALSO set (without `--commit`) when an accepted unit had a dependent to stack onto it — the one
+   *  implicit commit, onto the unit's OWN branch only (see `src/conduct/stack.ts`). Absent when no
+   *  flag/dependent asked for a commit, or the unit produced no committable WIP. */
   committedSha?: string;
   /** Opt-in `--merge`: the target branch this accepted unit was merged into (`sparra/<runId>` or the
    *  current non-default branch). Absent when only `--commit`, or the merge parked/failed. */

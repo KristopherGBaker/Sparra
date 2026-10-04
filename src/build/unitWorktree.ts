@@ -79,6 +79,10 @@ export interface UnitWorktreeDeps {
    *  repaired/recreated under the same identity instead of returned as `created:false`. Default
    *  (false) keeps the fast registry-hit reuse the generator role relies on (no extra fs/git probe). */
   reverifyReuse?: boolean;
+  /** The ref a FRESH unit branch is cut from (default `HEAD`). Conduct stacking passes a dependency's
+   *  `sparra/<name>` branch so the dependent starts on a tree that holds its dependency's work. Ignored
+   *  on a reuse, and on a repair that re-attaches a surviving branch. */
+  baseRef?: string;
 }
 
 export interface EnsureUnitWorktreeResult {
@@ -243,7 +247,11 @@ export async function ensureUnitWorktree(
         `Refusing to adopt it — delete it, or pick another name.`
     );
   }
-  added = branchLives ? addExistingBranchWorktreeFn(src, wtDir, branch) : addWorktreeFn(src, wtDir, branch);
+  added = branchLives
+    ? addExistingBranchWorktreeFn(src, wtDir, branch)
+    : deps.baseRef
+      ? addWorktreeFn(src, wtDir, branch, deps.baseRef)
+      : addWorktreeFn(src, wtDir, branch);
   if (!added.ok) {
     throw new Error(`unitWorktree ${JSON.stringify(name)}: could not create the worktree at ${wtDir} on ${branch}: ${added.out.trim()}`);
   }

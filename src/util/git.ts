@@ -498,12 +498,14 @@ export function addDetachedWorktreeAt(srcDir: string, wtDir: string, ref: string
  * `prepareWorkspace` uses. Unlike `addWipWorktree` (a DETACHED, throwaway WIP-snapshot commit), this
  * is a durable named branch a generator's WIP lives on ACROSS rounds. Refuses if the target dir
  * already exists (never adopts a foreign dir). The user's HEAD/index/working tree are untouched — a
- * `worktree add` only reads the source repo and checks out into the sibling dir.
+ * `worktree add` only reads the source repo and checks out into the sibling dir. `baseRef` (default
+ * `HEAD`) is the commit the new branch is cut from — conduct stacking cuts a dependent's branch from
+ * its dependency's `sparra/<name>` branch.
  */
-export function addNamedWorktree(srcDir: string, wtDir: string, branch: string): { ok: boolean; out: string } {
+export function addNamedWorktree(srcDir: string, wtDir: string, branch: string, baseRef = "HEAD"): { ok: boolean; out: string } {
   if (!isGitRepo(srcDir) || !hasCommits(srcDir)) return { ok: false, out: `${srcDir} is not a git repo with commits` };
   if (exists(wtDir)) return { ok: false, out: `worktree target already exists: ${wtDir}` };
-  return git(srcDir, ["worktree", "add", "-b", branch, wtDir, "HEAD"]);
+  return git(srcDir, ["worktree", "add", "-b", branch, wtDir, baseRef]);
 }
 
 /**

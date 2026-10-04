@@ -98,6 +98,9 @@ export interface CommitUnitResult {
   commits: number;
   /** The `sparra/<name>` branch tip AFTER committing (40-hex), or undefined when nothing committed. */
   sha?: string;
+  /** Changed (non-holdout) files that were NOT committed — a failed commit (`ok:false` with WIP) or a
+   *  partial agent plan. Absent when everything landed or there was nothing to commit. */
+  uncommitted?: string[];
 }
 
 /**
@@ -130,7 +133,9 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
   // Single commit of all (non-holdout) changes from the unit metadata — template mode + fallback.
   const commitAllChanged = (): CommitUnitResult => {
     const cr = gi.commitPaths(worktreeDir, changed, template());
-    return cr.ok ? { ok: true, commits: 1, ...(tip() ? { sha: tip() } : {}) } : { ok: false, commits: 0 };
+    return cr.ok
+      ? { ok: true, commits: 1, ...(tip() ? { sha: tip() } : {}) }
+      : { ok: false, commits: 0, uncommitted: changed };
   };
 
   if (args.agentCommits !== "agent") return commitAllChanged();
@@ -191,10 +196,15 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
   }
 
   // Sweep anything the plan missed or failed to commit into a final template commit (lose nothing).
-  const leftover = changed.filter((f) => !committed.has(f));
+  let leftover = changed.filter((f) => !committed.has(f));
   if (leftover.length) {
     const cr = gi.commitPaths(worktreeDir, leftover, template());
-    if (cr.ok) n++;
+    if (cr.ok) {
+      n++;
+      leftover = [];
+    }
   }
-  return n > 0 ? { ok: true, commits: n, ...(tip() ? { sha: tip() } : {}) } : { ok: false, commits: 0 };
+  return n > 0
+    ? { ok: true, commits: n, ...(tip() ? { sha: tip() } : {}), ...(leftover.length ? { uncommitted: leftover } : {}) }
+    : { ok: false, commits: 0, uncommitted: changed };
 }

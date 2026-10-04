@@ -261,12 +261,19 @@ export async function cmdConduct(
   for (const u of result.state.units) {
     detail(
       `  ${u.id} [${u.outcome}]` +
+        ` deps=${depsLabel(u)}` +
+        (u.blockedBy?.length ? ` blocked-by=${u.blockedBy.join(",")}` : "") +
         (u.score !== undefined ? ` score=${u.score}` : "") +
         (u.branch ? ` branch=${u.branch}` : "") +
         (u.worktree ? ` worktree=${u.worktree}` : ""),
     );
   }
   return result;
+}
+
+/** A unit's dependency ids for a one-line render (`-` when independent or a pre-dependency run). */
+function depsLabel(u: UnitStateEntry): string {
+  return Array.isArray(u.dependsOn) && u.dependsOn.length ? u.dependsOn.join(",") : "-";
 }
 
 /**
@@ -349,6 +356,7 @@ export async function cmdConductResume(
   for (const u of result.state.units) {
     detail(
       `  ${u.id} [${u.outcome}]` +
+        (u.blockedBy?.length ? ` blocked-by=${u.blockedBy.join(",")}` : "") +
         (u.score !== undefined ? ` score=${u.score}` : "") +
         (u.branch ? ` branch=${u.branch}` : "") +
         (u.worktree ? ` worktree=${u.worktree}` : ""),
@@ -613,6 +621,9 @@ export async function cmdConductStatus(
 /** One human-readable line for a unit: id + title + outcome + optional score/cost/branch/short-sha/merge. */
 function unitLine(u: UnitStateEntry): string {
   const parts = [`${u.id} [${u.outcome}] "${u.title}"`];
+  if (u.blockedBy?.length) parts.push(`blocked-by=${u.blockedBy.join(",")}`);
+  if (u.blockedReason) parts.push(`(${u.blockedReason})`);
+  if (Array.isArray(u.dependsOn) && u.dependsOn.length) parts.push(`deps=${u.dependsOn.join(",")}`);
   if (u.score !== undefined) parts.push(`score=${u.score}`);
   if (u.cost !== undefined) parts.push(`cost=${fmtCost(u.cost)}`);
   if (u.branch) parts.push(`branch=${u.branch}`);

@@ -67,7 +67,7 @@ export default defineConfig({
         test: {
           name: "unit",
           include: ["test/**/*.test.ts", "conductors/**/*.test.ts"],
-          exclude: ["test/unitWorktree.test.ts", "test/conductMerge.test.ts", "node_modules/**"],
+          exclude: ["test/unitWorktree.test.ts", "test/conductMerge.test.ts", "test/conductStack.test.ts", "node_modules/**"],
           environment: "node",
           sequence: { groupOrder: 0 },
           // Headroom for the many subprocess-spawning tests in this project (git, execFileSync,
@@ -80,12 +80,13 @@ export default defineConfig({
       {
         test: {
           name: "real-git",
-          include: ["test/unitWorktree.test.ts", "test/conductMerge.test.ts"],
+          include: ["test/unitWorktree.test.ts", "test/conductMerge.test.ts", "test/conductStack.test.ts"],
           environment: "node",
           // Group 1 is not dispatched until group 0 fully drains (see comment above), so real git
-          // worktree removal never contends with the parallel unit files for CPU. Kept single-file
-          // (there's only one real-git file) with its own bounded per-test timeout to still catch a
-          // genuinely hung subprocess — this is isolation, not a retry or a raised global timeout.
+          // worktree removal never contends with the parallel unit files for CPU. The real-git files
+          // run one at a time (`fileParallelism: false`) with their own bounded per-test timeout to
+          // still catch a genuinely hung subprocess — this is isolation, not a retry or a raised
+          // global timeout.
           sequence: { groupOrder: 1 },
           fileParallelism: false,
           testTimeout: 30_000,

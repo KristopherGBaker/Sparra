@@ -3,14 +3,13 @@ import path from "node:path";
 import process from "node:process";
 
 import {
-  mapBounded,
-  runUnitsConcurrently,
+  runUnit,
   type ParentSummary,
   type RoleRunner,
   type RunRoleSpec,
   type RunUnitConfig,
   type RunUnitResult,
-  type UnitJob,
+  type UnitJobResult,
 } from "../../conductors/core/index.ts";
 import { runRole as coreRunRole } from "../../conductors/core/index.ts";
 import { newRunId, type Ctx } from "../context.ts";
@@ -51,6 +50,8 @@ import type { RecoveryCaps } from "./recovery.ts";
 import { runUnitHybrid, runUnitLlm, strikeContractAssertion, type ConductRoundRecord, type ConductUnitDeps, type ConductUnitResult } from "./unitRunner.ts";
 import type { ConductRunState, ConductUnit, UnitOutcome, UnitStateEntry } from "./types.ts";
 import { runScriptHooks } from "../scriptHooks.ts";
+import { runScheduled } from "./schedule.ts";
+import { stackDependencies, type StackGit } from "./stack.ts";
 import { writeStopReport, type StopReportInput } from "../stopReport.ts";
 import {
   ConductLearningWriter,
@@ -64,7 +65,9 @@ import type { appendLearning } from "../memory.ts";
 /**
  * `src/conduct/run.ts` — the conductor core: decompose a prompt into units, then per
  * unit negotiate → generate → cross-model evaluate → decide, all through `conductors/core`
- * (`runUnit` via `runUnitsConcurrently`, over an injected `RoleRunner`). Filesystem is the source
+ * (`runUnit` over an injected `RoleRunner`), units started by the dependency-aware ready-set
+ * scheduler (`./schedule.ts`; a dependent runs only after its dependencies are accepted, stacked on
+ * their work by `./stack.ts`, else it is `blocked`). Filesystem is the source
  * of truth: `.sparra/conduct/<runId>/run.json` + per-unit briefs/contracts are written incrementally
  * and atomically, so a crashed run is both inspectable AND resumable in place (`resumeConduct` /
  * `sparra conduct --resume <runId>`). By default nothing lands anywhere — every unit generates on its
@@ -166,9 +169,12 @@ export interface ConductDeps {
   committerSessionFn?: (p: RunSessionParams) => Promise<RunResult>;
   /** Unit-worktree teardown seam (default real `removeUnitWorktree`). */
   removeUnitWorktreeFn?: typeof removeUnitWorktree;
-  /** RESUME: worktree reuse/recreate seam (default real `ensureUnitWorktree`). Used only by
-   *  `resumeConduct` to reuse-or-recreate each unit's stable-named worktree before re-entry. */
+  /** Worktree reuse/recreate seam (default real `ensureUnitWorktree`). Used by `resumeConduct` to
+   *  reuse-or-recreate each unit's stable-named worktree before re-entry, and by dependency stacking
+   *  to cut a dependent's worktree from its dependency's branch. */
   ensureUnitWorktreeFn?: typeof ensureUnitWorktree;
+  /** Injectable git seam for dependency stacking (branch probe / merge / abort). */
+  stackGit?: Partial<StackGit>;
 
   // ── U3 cross-unit learning seam ──
   /** The `appendLearning` used by the coordinator's ONE serialized learning writer at every unit
@@ -256,7 +262,7 @@ function unitSummaries(r: RunUnitResult): ParentSummary[] {
 /**
  * A brain-and-deterministic-path-agnostic normalization of a finished unit — the SINGLE shape the
  * shared finalization choke point ({@link finalizeUnit}) consumes, so BOTH the deterministic
- * `runUnitsConcurrently` branch and the brain (`runUnitHybrid`/`runUnitLlm`) branch route unit
+ * scheduled-`runUnit` branch and the brain (`runUnitHybrid`/`runUnitLlm`) branch route unit
  * finalization + stop-report writing through ONE function (no path can bypass reporting).
  */
 interface UnitFinalization {
@@ -471,6 +477,133 @@ function emitTerminalLearning(
   return writer.write(learning, unitLearningDedup({ runId, unitId: entry.id, outcome: entry.outcome }));
 }
 
+/** The per-run context dependency scheduling shares across both paths (blocked finalization +
+ *  stacking). */
+interface DepRunCtx {
+  ctx: Ctx;
+  deps: ConductDeps;
+  runId: string;
+  runDir: string;
+  state: ConductRunState;
+  writer: RunStateWriter;
+  entryByUnit: Map<string, UnitStateEntry>;
+  learningWriter: ConductLearningWriter;
+  finalizeCtx: UnitFinalizeCtx;
+  /** Serializes stacking (dependency commits + worktree adds) across concurrently-starting units. */
+  stackChain: { tail: Promise<unknown> };
+}
+
+function makeDepRunCtx(
+  ctx: Ctx,
+  deps: ConductDeps,
+  p: Pick<DepRunCtx, "runId" | "runDir" | "state" | "writer" | "entryByUnit" | "learningWriter">,
+): DepRunCtx {
+  return {
+    ctx,
+    deps,
+    ...p,
+    finalizeCtx: {
+      runDir: p.runDir,
+      maxRounds: ctx.config.build.maxRoundsPerItem,
+      writeStopReportFn: deps.writeStopReportFn ?? writeStopReport,
+    },
+    stackChain: { tail: Promise.resolve() },
+  };
+}
+
+/**
+ * Finalize a unit as `blocked` (never run): through the shared {@link finalizeUnit} choke point (no
+ * stop report — `blocked` is not a stop outcome, mirroring build), `blockedBy` naming the blocker(s),
+ * a terminal learning through the ONE writer, and the best-effort `onUnitComplete` hook.
+ */
+async function blockUnit(dc: DepRunCtx, entry: UnitStateEntry, blockedBy: string[], reason?: string): Promise<void> {
+  await finalizeUnit(entry, { outcome: "blocked", rounds: [] }, dc.finalizeCtx);
+  delete entry.error;
+  entry.blockedBy = blockedBy;
+  if (reason) entry.blockedReason = reason;
+  else delete entry.blockedReason;
+  await dc.writer.write(dc.state);
+  const why = reason ?? `blocked by ${blockedBy.join(", ") || "an unresolved dependency"} (dependency not accepted)`;
+  warn(`conduct: unit ${entry.id} not run — ${why}.`);
+  await emitTerminalLearning(dc.learningWriter, dc.runId, entry, { rounds: 0, error: why });
+  const runHooks = dc.deps.runScriptHooksFn ?? runScriptHooks;
+  await runHooks("onUnitComplete", { unit: entry.id, runId: dc.runId, runDir: dc.runDir, status: entry.outcome }, dc.ctx.config);
+}
+
+/**
+ * Before a unit with dependencies starts: stack its worktree on the dependencies' accepted work
+ * (`./stack.ts`, serialized across units). Returns `true` to proceed; `false` when the unit was
+ * already finalized here — `blocked` on a stacking merge conflict, `error` if stacking threw.
+ */
+async function prepareUnitStack(dc: DepRunCtx, unit: ConductUnit): Promise<boolean> {
+  const entry = dc.entryByUnit.get(unit.id);
+  if (!entry || unit.dependsOn.length === 0) return true;
+  const depEntries = unit.dependsOn
+    .map((id) => dc.entryByUnit.get(id))
+    .filter((e): e is UnitStateEntry => !!e && e.outcome === "accepted");
+  const run = dc.stackChain.tail.then(() =>
+    stackDependencies(
+      dc.ctx,
+      {
+        runId: dc.runId,
+        runDir: dc.runDir,
+        unitId: unit.id,
+        deps: depEntries,
+        ...(hasHoldout(dc.ctx) ? { holdoutPaths: [dc.ctx.paths.holdout, dc.ctx.paths.frozenHoldout] } : {}),
+      },
+      {
+        ...(dc.deps.stackGit ? { git: dc.deps.stackGit } : {}),
+        ...(dc.deps.commitGit ? { commitGit: dc.deps.commitGit } : {}),
+        ...(dc.deps.committerSessionFn ? { committerSessionFn: dc.deps.committerSessionFn } : {}),
+        ...(dc.deps.ensureUnitWorktreeFn ? { ensureUnitWorktreeFn: dc.deps.ensureUnitWorktreeFn } : {}),
+        ...(dc.deps.removeUnitWorktreeFn ? { removeUnitWorktreeFn: dc.deps.removeUnitWorktreeFn } : {}),
+      },
+    ),
+  );
+  dc.stackChain.tail = run.catch(() => {});
+  try {
+    const res = await run;
+    await dc.writer.write(dc.state); // persist any dependency `committedSha` the stacking commit set
+    if (res.ok) {
+      detail(`conduct: unit ${unit.id} — ${res.note}.`);
+      return true;
+    }
+    await blockUnit(dc, entry, res.blockedBy, res.reason);
+    return false;
+  } catch (e) {
+    const error = `stacking dependencies failed: ${e instanceof Error ? e.message : String(e)}`;
+    await finalizeUnit(entry, { outcome: "error", error, rounds: [] }, dc.finalizeCtx);
+    await dc.writer.write(dc.state);
+    await emitTerminalLearning(dc.learningWriter, dc.runId, entry, { rounds: 0, error });
+    const runHooks = dc.deps.runScriptHooksFn ?? runScriptHooks;
+    await runHooks("onUnitComplete", { unit: unit.id, runId: dc.runId, runDir: dc.runDir, status: entry.outcome }, dc.ctx.config);
+    return false;
+  }
+}
+
+/** Drive `units` through the ready-set scheduler: `runUnitFn` executes + finalizes one runnable unit;
+ *  a unit whose dependency settled non-accepted is finalized `blocked` instead. The graph is the FULL
+ *  run (a resume's already-settled units count by their persisted outcome). */
+async function scheduleUnits(
+  dc: DepRunCtx,
+  units: ConductUnit[],
+  concurrency: number,
+  runUnitFn: (unit: ConductUnit) => Promise<void>,
+): Promise<void> {
+  const unitById = new Map(units.map((u) => [u.id, u] as const));
+  await runScheduled({
+    graph: dc.state.units.map((u) => ({ id: u.id, dependsOn: unitById.get(u.id)?.dependsOn ?? u.dependsOn ?? [] })),
+    ids: units.map((u) => u.id),
+    concurrency,
+    outcomeOf: (id) => dc.entryByUnit.get(id)?.outcome,
+    run: (id) => runUnitFn(unitById.get(id)!),
+    block: async (id, blockedBy) => {
+      const entry = dc.entryByUnit.get(id);
+      if (entry) await blockUnit(dc, entry, blockedBy);
+    },
+  });
+}
+
 /**
  * Run the full conduct flow. Pure over its injected deps (no live model / spawn / network when a
  * fake `runRole` + `runSessionFn` are supplied). Returns the final state; `run.json` is also
@@ -561,6 +694,7 @@ export async function runConduct(
       outcome: opts.dryRun ? "dry-run" : "pending",
       briefPath,
       contractPath: path.join(unitDir, "contract.md"),
+      dependsOn: [...unit.dependsOn],
     };
     state.units.push(entry);
     entryByUnit.set(unit.id, entry);
@@ -597,6 +731,7 @@ export async function runConduct(
     ctx.paths,
     deps.appendLearningFn ? { appendLearningFn: deps.appendLearningFn } : {},
   );
+  const depRun = makeDepRunCtx(ctx, deps, { runId, runDir, state, writer, entryByUnit, learningWriter });
 
   if (opts.brain) {
     // 3b/4b/5b. Conductor-brain path: hybrid/llm per-unit orchestration + the decision engine.
@@ -620,6 +755,7 @@ export async function runConduct(
       shadow,
       seqRef,
       learningWriter,
+      depRun,
     });
     if (brainResult.gateAborted) {
       state.status = "error";
@@ -629,10 +765,11 @@ export async function runConduct(
       return { runId, runDir, state };
     }
   } else {
-    // 4. Deterministic path (U1): one bounded-concurrent core `runUnit` per unit.
+    // 4. Deterministic path (U1): one core `runUnit` per unit, started by the dependency-aware
+    // ready-set scheduler (bounded by --concurrency; a dependent waits for its accepted dependencies).
     //
     // onUnitStart (gate): fired for EVERY unit in a SEQUENTIAL loop up front, BEFORE
-    // `runUnitsConcurrently` is ever called — unlike the brain path (which fires it per unit at the
+    // the scheduler is ever started — unlike the brain path (which fires it per unit at the
     // top of each unit's own concurrent iteration), so a required gate failure on any one unit
     // aborts the WHOLE batch before any unit's actual work begins (no partial concurrent progress
     // to reconcile). A failure marks the offending unit `error`, the run `error`, persists, fires
@@ -651,29 +788,26 @@ export async function runConduct(
       }
     }
 
-    const jobs: UnitJob[] = units.map((unit) => ({
-      id: unit.id,
-      config: buildUnitConfig(ctx, unit, runId, runDir, opts, sparraBin, strategy),
-    }));
-    info(`conduct: running ${jobs.length} unit(s), concurrency ${opts.concurrency}.`);
-    const results = await runUnitsConcurrently({ runRole: trackedRunRole }, jobs, {
-      concurrency: opts.concurrency,
-    });
-    const finalizeCtx: UnitFinalizeCtx = {
-      runDir,
-      maxRounds: ctx.config.build.maxRoundsPerItem,
-      writeStopReportFn: deps.writeStopReportFn ?? writeStopReport,
-    };
-    for (const res of results) {
-      const entry = entryByUnit.get(res.id);
-      if (!entry) continue;
-      // Route BOTH the scheduler-error and the completed result through the shared choke point so a
+    info(`conduct: running ${units.length} unit(s), concurrency ${opts.concurrency}.`);
+    await scheduleUnits(depRun, units, opts.concurrency, async (unit) => {
+      const entry = entryByUnit.get(unit.id);
+      if (!entry) return;
+      if (!(await prepareUnitStack(depRun, unit))) return;
+      const config = buildUnitConfig(ctx, unit, runId, runDir, opts, sparraBin, strategy);
+      let res: UnitJobResult;
+      try {
+        res = { id: unit.id, result: await runUnit({ runRole: trackedRunRole }, config) };
+      } catch (e) {
+        res = { id: unit.id, error: e instanceof Error ? e.message : String(e) };
+      }
+      // Route BOTH the unit-error and the completed result through the shared choke point so a
       // terminal non-pass unit always gets a stop report (no direct deterministic caller can bypass it).
       const finalization: UnitFinalization =
         "error" in res
           ? { outcome: "error", error: res.error, rounds: [] }
           : finalizationFromRunUnitResult(res.result);
-      await finalizeUnit(entry, finalization, finalizeCtx);
+      await finalizeUnit(entry, finalization, depRun.finalizeCtx);
+      await writer.write(state);
       // Terminal learning routed through the ONE writer like every other terminal (after finalizeUnit
       // so the entry's outcome is settled): a scheduler-level exception carries the error message as
       // the failure reason (no `blocking` available); a completed unit its final summary.
@@ -687,8 +821,8 @@ export async function runConduct(
         });
       }
       // onUnitComplete (best-effort): fired after each result is finalized/errored.
-      await runHooks("onUnitComplete", { unit: res.id, runId, runDir, status: entry?.outcome }, ctx.config);
-    }
+      await runHooks("onUnitComplete", { unit: res.id, runId, runDir, status: entry.outcome }, ctx.config);
+    });
   }
 
   // Drain the learning queue so every terminal/decision line is durable before the run finalizes.
@@ -700,16 +834,19 @@ export async function runConduct(
 
   state.status = "completed";
   await writer.write(state);
-  const accepted = state.units.filter((u) => u.outcome === "accepted");
-  ok(
-    `conduct: run ${runId} complete — ${accepted.length}/${state.units.length} unit(s) accepted. ` +
-      `Artifacts under ${runDir}.`,
-  );
+  ok(`conduct: run ${runId} complete — ${unitTally(state)}. Artifacts under ${runDir}.`);
   // Name each successfully-written stop report so a terminal non-pass unit's diagnostic artifact is
   // discoverable straight from the run-END output (never left log-only).
   reportWrittenStopReports(state);
   await fireRunComplete(state.status);
   return { runId, runDir, state };
+}
+
+/** The run summary's unit tally: `N/M unit(s) accepted`, plus `, K blocked` when any unit was blocked. */
+function unitTally(state: ConductRunState): string {
+  const accepted = state.units.filter((u) => u.outcome === "accepted").length;
+  const blocked = state.units.filter((u) => u.outcome === "blocked").length;
+  return `${accepted}/${state.units.length} unit(s) accepted` + (blocked ? `, ${blocked} blocked` : "");
 }
 
 /** Format a short, human-readable suffix (`": \`cmd\` exited N"`) from a script-hook gate failure —
@@ -720,9 +857,10 @@ function describeGateFailure(outcome: { gateFailure?: { command: string; exitCod
   return `: \`${gf.command}\` exited ${gf.exitCode ?? "?"}${gf.timedOut ? " (timed out)" : ""}`;
 }
 
-/** The unit outcomes a `--resume` RE-ENTERS (mid-flight or errored). Everything else — `accepted`,
+/** The unit outcomes a `--resume` RE-ENTERS (mid-flight, errored, or blocked — a blocked unit runs
+ *  once its dependencies are accepted, else it is blocked again). Everything else — `accepted`,
  *  `dry-run`, and the deliberate terminals (`abandoned`/`exhausted`/`inconclusive`/…) — is skipped. */
-const RESUMABLE_OUTCOMES: ReadonlySet<UnitOutcome> = new Set(["pending", "running", "error"]);
+const RESUMABLE_OUTCOMES: ReadonlySet<UnitOutcome> = new Set(["pending", "running", "error", "blocked"]);
 
 /** Options for `sparra conduct --resume` (a subset of `ConductOptions` — the rest is loaded from the
  *  persisted `run.json`). */
@@ -772,13 +910,15 @@ export async function resumeConduct(
   if (!isSafeRunId(runId) || !exists(statePath)) return { status: "unknown-run", runId, runDir };
 
   const state = JSON.parse(fs.readFileSync(statePath, "utf8")) as ConductRunState;
+  // A run.json from before dependencies existed has no `dependsOn`: every unit is independent.
+  for (const u of state.units) if (!Array.isArray(u.dependsOn)) u.dependsOn = [];
   const now = () => new Date().toISOString();
   const writer = new RunStateWriter(runDir);
 
   const reenter = state.units.filter((u) => RESUMABLE_OUTCOMES.has(u.outcome));
   if (reenter.length === 0) {
     ok(
-      `conduct --resume ${runId}: nothing to do — no pending/running/error unit to continue ` +
+      `conduct --resume ${runId}: nothing to do — no pending/running/error/blocked unit to continue ` +
         `(${state.units.filter((u) => u.outcome === "accepted").length}/${state.units.length} accepted).`,
     );
     return { status: "nothing-to-do", runId, runDir, state };
@@ -871,6 +1011,7 @@ export async function resumeConduct(
     title: entry.title,
     summary: "",
     brief: exists(entry.briefPath) ? fs.readFileSync(entry.briefPath, "utf8") : "",
+    dependsOn: [...(entry.dependsOn ?? [])],
   }));
 
   // Per-unit re-entry plan + reuse/recreate the stable-named worktrees (only for units we re-run).
@@ -888,6 +1029,15 @@ export async function resumeConduct(
         : {}),
     });
     const wtName = `${runId}-${entry.id}`;
+    // A unit with dependencies whose worktree was never created (e.g. it was blocked) is NOT cut from
+    // HEAD here — stacking creates it on its dependencies' work right before the unit starts.
+    if ((entry.dependsOn ?? []).length > 0 && !entry.worktree) {
+      entry.outcome = "pending";
+      delete entry.error;
+      delete entry.blockedBy;
+      delete entry.blockedReason;
+      continue;
+    }
     try {
       // RESUME reuses each stable worktree, but VERIFIES it is still a live tree on the expected
       // branch (`reverifyReuse`): a stale registry entry (dir removed, or now on another branch) is
@@ -900,9 +1050,11 @@ export async function resumeConduct(
           `(${e instanceof Error ? e.message : String(e)}); the generator role will (re)create it.`,
       );
     }
-    // Re-enter clean: clear the prior error and reset to pending so the tracked runner flips it.
+    // Re-enter clean: clear the prior error/block and reset to pending so the tracked runner flips it.
     entry.outcome = "pending";
     delete entry.error;
+    delete entry.blockedBy;
+    delete entry.blockedReason;
   }
   await writer.write(state);
 
@@ -930,6 +1082,7 @@ export async function resumeConduct(
     seqRef,
     learningWriter,
     resumePlanByUnit,
+    depRun: makeDepRunCtx(ctx, deps, { runId, runDir, state, writer, entryByUnit, learningWriter }),
   });
   await learningWriter.drain();
   if (brainResult.gateAborted) {
@@ -953,11 +1106,7 @@ export async function resumeConduct(
 
   state.status = "completed";
   await writer.write(state);
-  const accepted = state.units.filter((u) => u.outcome === "accepted");
-  ok(
-    `conduct --resume ${runId}: continued — ${accepted.length}/${state.units.length} unit(s) accepted. ` +
-      `Artifacts under ${runDir}.`,
-  );
+  ok(`conduct --resume ${runId}: continued — ${unitTally(state)}. Artifacts under ${runDir}.`);
   reportWrittenStopReports(state);
   return { status: "resumed", runId, runDir, state };
 }
@@ -1244,6 +1393,8 @@ interface BrainRunParams {
   /** RESUME only: per-unit re-entry plan (skip-contract state + seed verdict paths). Absent on a
    *  fresh run — every unit negotiates from scratch and seeds no prior verdicts. */
   resumePlanByUnit?: Map<string, UnitResumePlan>;
+  /** Dependency scheduling context (blocked finalization + stacking), shared with the caller. */
+  depRun: DepRunCtx;
 }
 
 /** RESUME: how one unit re-enters on `conduct --resume`. */
@@ -1292,21 +1443,23 @@ function buildShadowJudge(ctx: Ctx, deps: ConductDeps): ShadowJudge | undefined 
 }
 
 /** What `runBrainUnits` reports back to its caller: a required `onUnitStart` gate failure on any
- *  one unit (first by INPUT order — `mapBounded` preserves that, not completion order), so
+ *  one unit (first by INPUT order, not completion order), so
  *  `runConduct`/`resumeConduct` can abort the run instead of proceeding to landing/"completed". */
 export interface BrainUnitsResult {
   gateAborted?: { unitId: string; message: string };
 }
 
 /**
- * The conductor-brain path: run each unit's hybrid/llm orchestration bounded-concurrently, wiring the
+ * The conductor-brain path: run each unit's hybrid/llm orchestration through the dependency-aware
+ * ready-set scheduler (bounded-concurrent; dependents wait for accepted dependencies, blocked when one
+ * settles non-accepted), wiring the
  * decision engine (park/timeout/auto) at each judgment point and recording every decision into
  * `run.json`. The brain + decision-sequence counter are supplied by `runConduct` (shared with the
  * landing phase).
  *
  * Also fires the per-unit `onUnitStart` (gate)/`onUnitComplete` (best-effort) script hooks (U2) at
  * the top/bottom of EACH unit's own iteration — unlike the deterministic path's up-front sequential
- * `onUnitStart` loop, here units run bounded-CONCURRENTLY (`mapBounded`), so a gate failure on one
+ * `onUnitStart` loop, here units run bounded-CONCURRENTLY (`runScheduled`), so a gate failure on one
  * unit does not stop units already in flight; it marks the offending unit `error` and reports
  * `gateAborted` back to the caller, which then aborts the whole run (never lands / never
  * "completed") once this call settles.
@@ -1340,6 +1493,9 @@ async function runBrainUnits(
       await p.writer.write(p.state);
       return { gateAborted: { unitId: unit.id, message } };
     }
+
+    // Stack on the dependencies' accepted work (a conflict finalizes the unit `blocked` here).
+    if (!(await prepareUnitStack(p.depRun, unit))) return {};
 
     const plan = p.resumePlanByUnit?.get(unit.id);
     const unitDir = path.join(p.runDir, unit.id);
@@ -1545,9 +1701,13 @@ async function runBrainUnits(
   };
 
   info(`conduct: running ${p.units.length} unit(s) in ${opts.brain} mode, concurrency ${opts.concurrency}.`);
-  const results = await mapBounded(p.units, runOne, { concurrency: opts.concurrency });
-  // First gate abort by INPUT order (mapBounded preserves it) — deterministic regardless of which
-  // concurrent unit's hook actually settled first.
-  const gateAborted = results.find((r) => r.gateAborted)?.gateAborted;
+  const aborts = new Map<string, { unitId: string; message: string }>();
+  await scheduleUnits(p.depRun, p.units, opts.concurrency, async (unit) => {
+    const r = await runOne(unit);
+    if (r.gateAborted) aborts.set(unit.id, r.gateAborted);
+  });
+  // First gate abort by INPUT order — deterministic regardless of which concurrent unit's hook
+  // actually settled first.
+  const gateAborted = p.units.map((u) => aborts.get(u.id)).find((a) => a);
   return gateAborted ? { gateAborted } : {};
 }

@@ -32,8 +32,8 @@ sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only line
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--max-units N` | `4` | Clamp the decomposition to at most N units (head kept, order preserved). A small prompt may legitimately yield a single unit. Must be a positive integer. |
-| `--concurrency N` | `2` | Bounded number of units run at once (`runUnitsConcurrently`). Within a unit, roles stay sequential. Must be a positive integer. |
+| `--max-units N` | `4` | Clamp the decomposition to at most N units (head kept, order preserved; a kept unit's `dependsOn` edge to a dropped unit is stripped, with a warning naming it). A small prompt may legitimately yield a single unit. Must be a positive integer. |
+| `--concurrency N` | `2` | Bounded number of units run at once by the ready-set scheduler — independent units overlap up to N; a unit with `dependsOn` waits until its dependencies are accepted (see [Dependencies, scheduling & stacking](#dependencies-scheduling--stacking)). Within a unit, roles stay sequential. Must be a positive integer. |
 | `--budget <usd>` | (config) | Per-role-run USD cap (`--budget` on each `role run`). `0` = unlimited, per the existing role-run convention. Negative/non-numeric is rejected. |
 | `--max-turns <n>` | (config) | Per-role-run turn cap. Must be a positive integer. |
 | `--brain <hybrid\|llm>` | `hybrid` | Conductor-brain mode (see below). `hybrid` = deterministic loop + LLM at judgment points; `llm` = the brain drives turn-by-turn. Invalid values are rejected before any spend. |
@@ -42,7 +42,7 @@ sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only line
 | `--merge` | off | **Implies `--commit`.** Integrate each accepted unit's branch into a **safe target** — a run branch `sparra/<runId>` when conduct started from the default branch, or the current **non-default** branch otherwise; **never** the default branch (unless `--land` below is also used). Prefers **rebase + fast-forward**, falling back to a **merge commit**. A merge conflict or a dirty target **parks** a `merge-blocked` decision (`skip-unit` / `abort-merge`) through the same decision engine. On a **successful** merge the unit worktree is **torn down** (existing rm-worktree machinery); `run.json` records `mergedInto`. Merges are **serialized** across concurrently-completing units. |
 | `--land` | off | **Implies `--merge`.** ALSO requires `conduct.landToDefault: true` in config — a **double gate**; `--land` without it is a hard, actionable error naming the missing knob and NOTHING lands (never a silent downgrade to `--merge`). When both are set, fast-forwards the **default branch itself** to the run branch's tip, but ONLY on a run that **started on the default branch**, is **fully clean** (every unit terminal `accepted`, no unresolved parked decision, no unit's merge-to-run-branch parked), and where the run branch is a **true fast-forward** of the (re-resolved) default tip. Any miss **parks** a `land-blocked` decision and leaves the default branch untouched — never a merge commit, never `--force`. `--land` itself **never pushes anywhere** — see `--push` below for the separate opt-in that does. See [Landing to the default branch (`--land`)](#landing-to-the-default-branch---land) below. |
 | `--push` | off | **Implies `--land`** (you can only push what you landed; transitively implies `--merge`/`--commit` too). ALSO requires `conduct.push: true` in config — a **second, separate double gate** from `--land`'s own; `--push` without it is a hard, actionable error naming the missing knob and NOTHING pushes (never a silent downgrade to a push-less `--land`). When both are set, runs immediately after a **SUCCESSFUL** `--land`: a plain, non-force `git push` of the just-landed default branch to its configured upstream — never `--force`, no `--ff-only` (not a valid `git push` option; a non-force push is inherently fast-forward-only, since git rejects a non-fast-forward remote update by default). A push failure (offline, a divergent/non-ff remote, no upstream configured) is **always non-fatal** — the completed land is **never rolled back** — and `run.json` records the outcome (`pushed`) durably either way. See [Pushing the landed default branch (`--push`)](#pushing-the-landed-default-branch---push) below. |
-| `--dry-run` | off | Decompose + write briefs only — **no role spend beyond the decomposer**. |
+| `--dry-run` | off | Decompose + write briefs only — **no role spend beyond the decomposer**. Each unit line shows its dependencies (`deps=<ids>`, or `deps=-` when independent). |
 
 ## Conductor-brain modes
 
@@ -159,10 +159,52 @@ A malformed flag (missing value, non-numeric, non-positive `--max-units`/`--conc
 or negative `--budget`) is rejected **before any model spend** — the command exits non-zero naming the
 offending flag and creates no run directory.
 
+## Dependencies, scheduling & stacking
+
+The decomposer gives each unit a `dependsOn` list — the ids of units whose code it genuinely needs.
+It is validated with the same policies as the build phase (`src/build/depGraph.ts`): an edge to an
+unknown unit or to the unit itself is dropped, a duplicate unit id keeps its first occurrence, a cycle
+is broken deterministically, and the `--max-units` clamp never leaves an edge to a dropped unit — each
+defect logged as a named `conduct unit graph: …` warning. The sanitized `dependsOn` is persisted on
+every `run.json` unit entry (`[]` when independent; a run.json from before dependencies existed loads
+with every unit independent).
+
+- **Ready-set scheduling (both the deterministic and the brain path).** A unit starts only once every
+  unit it depends on is `accepted`; independent units still run concurrently up to `--concurrency`.
+- **`blocked`.** A unit whose dependency ended non-accepted (`exhausted`, `abandoned`, `error`,
+  `inconclusive`, `grade-not-independent`, or itself `blocked`) is **never run**: it is recorded with
+  outcome `blocked` and `blockedBy: [<dependency ids>]` (transitively — a dependent of a blocked unit is
+  blocked by it). No deadlock: when nothing is runnable and nothing is in flight, every remaining unit
+  is resolved as blocked. A blocked unit writes **no stop report** (it never ran), gets one memory line
+  naming its blocker, fires `onUnitComplete` with `status: "blocked"`, shows as `[blocked] … blocked-by=<ids>`
+  in `conduct --status`, and is counted in the run summary (`N/M unit(s) accepted, K blocked`).
+- **Stacking.** A dependent generates on a tree that already contains its dependencies' accepted work.
+  Right before it starts, each accepted dependency's uncommitted WIP is **committed onto the
+  dependency's OWN `sparra/<runId>-<depId>` branch** (the same commit path as `--commit`: committer
+  role or template per `git.agentCommits`, holdout excluded, `Sparra-Unit:` trailer; `run.json` records
+  the dependency's `committedSha`). The dependent's unit worktree `<runId>-<unitId>` is then cut from
+  the first dependency's branch, and every other dependency's branch is merged into the dependent's
+  fresh branch. A merge **conflict** aborts the merge and force-removes the fresh worktree (never a
+  half-merged tree) and the dependent is `blocked` with `blockedBy: [<conflicting dependency>]` and the
+  reason `merge conflict stacking <dep> onto <first dep>` (`blockedReason`). If the implicit dependency
+  commit itself **fails** (the commit reports failure, throws, or leaves some of the accepted WIP
+  uncommitted), stacking fails too: the dependent is `blocked` by that dependency with a reason naming
+  it and the commit failure (`implicit commit of dependency <dep>'s accepted WIP failed …`) — it is
+  never created from the dependency's stale tip, and its WIP stays uncommitted (a `--resume` retries).
+  This implicit commit is the
+  **one exception to "nothing is committed without `--commit`"**: it happens only for a dependency that
+  has a dependent about to run, and only on that dependency's own unit branch — never the default
+  branch, never the run's merge target. An accepted unit with no dependent stays uncommitted WIP.
+- **Landing a stack.** `--merge`/`--land` process accepted units in dependency order (a dependency before
+  its dependent). A dependency already committed by stacking reuses that commit, so each unit's work
+  lands exactly once.
+
 ## Commit, merge, land & push landing (`--commit` / `--merge` / `--land` / `--push`)
 
 By default `conduct` is **report-only**: it leaves every accepted unit on its own `sparra/<name>`
-worktree and touches no history, and it **never touches any remote**. Four STRICTLY OPT-IN tiers, each
+worktree and touches no history (except the implicit dependency commit onto a dependency's own unit
+branch described under [stacking](#dependencies-scheduling--stacking)), and it **never touches any
+remote**. Four STRICTLY OPT-IN tiers, each
 implying the one before it, widen what happens **after** a unit is accepted:
 
 | Tier | Flag | Touches | Gate |
@@ -202,11 +244,12 @@ implying the one before it, widen what happens **after** a unit is accepted:
   - On a **successful** merge the unit worktree is **torn down** via the existing rm-worktree
     machinery (force-removed only once its branch is merged into the target), and `run.json` records
     `mergedInto`.
-  - Merges into the shared target are **serialized** across concurrently-completing units — no lost
-    update, no duplicate.
+  - Merges into the shared target are **serialized** across concurrently-completing units, in
+    **dependency order** (a dependency before its stacked dependent) — no lost update, no duplicate.
 
-Without any of the four flags, behavior is **byte-identical to today** (no commit, no merge, no land,
-no push, no teardown, and `run.json` unit entries carry neither `committedSha` nor `mergedInto`).
+Without any of the four flags there is no merge, no land, no push, no teardown, and no commit except
+the implicit dependency commit [stacking](#dependencies-scheduling--stacking) makes (only then does a
+unit entry carry `committedSha`; none carries `mergedInto`).
 
 ### Landing to the default branch (`--land`)
 
@@ -316,6 +359,7 @@ sparra conduct --resume conduct-2026-07-13T03-12-36   # any trailing prompt argu
 | `accepted` | **Skipped** — no role runs. |
 | `dry-run` | **Skipped** — no role runs. |
 | `pending` / `running` / `error` | **Re-entered** at the correct stage (below). |
+| `blocked` | **Re-entered** once readiness is recomputed from the persisted outcomes: if every dependency is (or, re-run this resume, becomes) `accepted`, it runs — stacked on their work, `blockedBy` cleared; otherwise it is `blocked` again without running. |
 | deliberate terminals (`abandoned` / `exhausted` / `inconclusive` / `grade-not-independent` / `contract-not-agreed`) | **Skipped** — the run already reached a decision for them. |
 
 A re-entered unit picks up at the right stage:
@@ -328,6 +372,9 @@ Its **unit worktree** is **reused** when the stable `<runId>-<unitId>` tree is v
 (directory present, checked out on the expected `sparra/<name>` branch — its prior WIP is intact) and
 **recreated/repaired under the same identity** otherwise (a stale registry entry pointing at a removed
 directory is pruned and the tree re-created, re-attaching a surviving branch so committed WIP is kept).
+A unit with dependencies that never got a worktree (e.g. it was `blocked`) is **not** pre-created from
+HEAD — stacking cuts it from its dependencies' branches right before it starts. Re-entered units run
+through the same ready-set scheduler as a fresh run, so a dependent still waits for its dependencies.
 
 The `runId` itself is validated as an **opaque, single-segment identifier** before any path is built
 from it — a `../`, separator, or otherwise-unsafe id is rejected as an unknown run (exit 1, zero side
@@ -362,7 +409,8 @@ sparra conduct --list [--json]
 - **`--status <runId>`** prints a header (`runId`, `status`, `brain`, decision surface, `createdAt`/
   `updatedAt`, the run's `prompt` truncated to **one line**, a `landedInto` line when the run landed
   with `--land`, and a `pushed` line — ok/failed + note — when `--push` ran this run), then one line
-  **per unit** (id + title + outcome + `score` + `cost` + `branch` + a
+  **per unit** (id + title + outcome + `blocked-by=<ids>` and the block reason for a `blocked` unit +
+  `deps=<ids>` when it has dependencies + `score` + `cost` + `branch` + a
   **short** `committedSha` + `mergedInto` when the unit landed), and finally any **still-parked
   decisions** (each with its `seq`, question, and a
   `conduct --decide <runId> <seq> <answer>` hint). **`--attempts`** additionally dumps each unit's
@@ -370,7 +418,8 @@ sparra conduct --list [--json]
   initial/patch/pivot, decision, `score`/`verdict`-or-`unevaluated`, reason, `a<seq>`→`a<seq>` lineage
   ref) read from `.sparra/conduct/<runId>/<unitId>/attempts.jsonl` (metadata only, holdout-safe). The
   default (flagless) output stays compact. `--json` emits the `run.json` fields plus a
-  `pendingDecisions` array (the shared allowlist projection) instead. An **unknown** or **unsafe**
+  `pendingDecisions` array (the shared allowlist projection) instead — unit entries carry
+  `dependsOn` and, when blocked, `blockedBy`. An **unknown** or **unsafe**
   `runId` exits **1** naming it, with **no** side effects.
 - **`--list`** enumerates the run dirs under `.sparra/conduct/` that pass the `isSafeRunId` guard **and**
   contain a `run.json`, **newest-first by `updatedAt`** — one line each: `runId`, `status`,
@@ -390,7 +439,7 @@ transcripts, but a completed unit's **outcome** is published in a bounded, struc
 later-started unit — and every future build/conduct run against the project — reads back.
 
 - **One line per unit terminal outcome** (accepted / exhausted / abandoned / error /
-  grade-not-independent / inconclusive), carrying the **run id, unit id, title, exact outcome token,
+  grade-not-independent / inconclusive / blocked — a `NOTE` naming the blocking dependency), carrying the **run id, unit id, title, exact outcome token,
   rounds used, and score** (`weightedTotal`, or a literal `score n/a` when no evaluator score exists);
   a non-accepted line also carries the **dominant failure reason** (from the parent-safe `blocking`
   summaries, or the error message). `accepted` → a `PASSED` learning; a budget/limit terminal →
@@ -414,8 +463,10 @@ Everything lands under `.sparra/conduct/<runId>/` (the filesystem is the source 
 
 ```
 .sparra/conduct/<runId>/
-  run.json                 # units, per-unit outcome + score + cost + branch + worktree + verdictPaths, status
-                           #   + committedSha/mergedInto when landed with --commit/--merge
+  run.json                 # units, per-unit outcome + dependsOn + score + cost + branch + worktree + verdictPaths, status
+                           #   + blockedBy (+ blockedReason) on a `blocked` unit
+                           #   + committedSha/mergedInto when landed with --commit/--merge (committedSha
+                           #     also when a dependency was committed to stack a dependent on it)
                            #   + landedInto ("<defaultBranch>@<sha>") when landed with --land
                            #   + pushed ({ok, branch?, note}) when --push ran (success, failure, or
                            #     "no land happened" — durable for EVERY requested-push path)
@@ -446,8 +497,9 @@ timestamp per resume.
   The conduct process never reads or inlines holdout content; conductor-visible state (`run.json`,
   the in-memory state) carries only holdout-safe `ParentSummary`-derived fields. Generator, contract,
   and decomposer specs never receive a holdout path.
-- **Git safety.** By default (no `--commit`/`--merge`/`--land`/`--push`) `conduct` never commits,
-  merges, lands, or pushes — it never touches the repo's **default branch or its remote**: each unit
+- **Git safety.** By default (no `--commit`/`--merge`/`--land`/`--push`) `conduct` never commits
+  (save the one implicit dependency commit below), merges, lands, or pushes — it never touches the
+  repo's **default branch or its remote**: each unit
   generates on its **own persistent** `sparra/<name>` unit worktree and `run.json` reports each accepted
   unit's branch + worktree, left for you. The opt-in `--commit`/`--merge` flags commit accepted WIP onto
   its own `sparra/<name>` branch and integrate accepted branches into a **safe target that is never the
@@ -459,6 +511,11 @@ timestamp per resume.
   ONLY through the further opt-in, SEPARATELY double-gated `--push` (see
   [Pushing the landed default branch](#pushing-the-landed-default-branch---push)) — a plain, non-force,
   fast-forward-only `git push`, non-fatal on any failure, never invoked without a successful `--land`.
+- **The one implicit commit (dependency stacking).** Without `--commit`, the only commit `conduct`
+  ever makes is the [stacking](#dependencies-scheduling--stacking) commit: an accepted unit's WIP
+  committed onto **its own** `sparra/<runId>-<unitId>` branch, and only when a dependent unit is about
+  to start on it. It never touches the default branch, the run's merge target, or any remote, and an
+  accepted unit with no dependent is left as uncommitted WIP exactly as before.
 
 ## Script hooks fire points
 
@@ -470,7 +527,7 @@ the seven events at these boundaries:
 | `onRunStart` | Right after the run-START announcement, **before** decomposition. | **Gate.** A `required: true` hook that fails/times out aborts the run before any role spend — `status` is persisted `"error"` and `onRunComplete` does **not** fire (the run never truly started). |
 | `onRunComplete` | On **every** terminal return of the run — the no-units-decomposed error, `--dry-run`, and the normal completed path. | Best-effort. Carries the run's final `status` (`"error"` / `"dry-run"` / `"completed"`). |
 | `onUnitStart` | Before a unit's build work begins. Deterministic path (no `--brain`): fired for **every** unit in a sequential loop **up front**, before the concurrent batch starts. Brain path (`--brain hybrid\|llm`): fired at the top of **each unit's own** (bounded-concurrent) iteration. | **Gate.** A `required: true` failure marks that unit `"error"`, sets the run `status` to `"error"`, persists it, fires `onRunComplete` (`status:"error"`) exactly once, and returns immediately — the unit batch never runs (deterministic path) or the run never lands/completes (brain path). A gated run can never report `"completed"`. |
-| `onUnitComplete` | After a unit's outcome is finalized (accepted / error / abandoned / exhausted / …). | Best-effort. Carries `status: <the unit's terminal outcome>`. |
+| `onUnitComplete` | After a unit's outcome is finalized (accepted / error / abandoned / exhausted / blocked / …). | Best-effort. Carries `status: <the unit's terminal outcome>` (`"blocked"` for a unit never run because a dependency was not accepted). |
 | `onDecisionParked` | Every time the decision engine **parks** a judgment point (writes `<seq>.request.json` and waits) — on the build-loop decision paths, a `--resume` recovery re-surface, a `--merge` landing block, and a `--land` landing block. | Best-effort **after-event** — fired on **every** park with **no config gate**; a hook failure/timeout only warns and never blocks the parked decision from being answered. Receives `decisionSeq` (`SPARRA_HOOK_DECISION_SEQ`), `decisionKind` (`SPARRA_HOOK_DECISION_KIND`), and the decision `question` — the latter **only** on stdin JSON, never in an env var. Alongside it, a stable `conduct: decision-parked <runId> <seq>` line is printed to stdout (runId + seq **only**, never the question) for the HTTP bridge to parse into a `decision_parked` event. |
 
 `--resume` re-entry only gets the **per-unit** hooks (it reuses the same brain-path machinery
@@ -483,11 +540,12 @@ side (`orient`/`plan`/`prototype`/`freeze`/`build`/`reflect`/`batch`).
 ## What it reuses
 
 `conduct` does **not** reimplement the loop. It composes the host-agnostic `conductors/core`:
-`runUnit` (via `runUnitsConcurrently`), `negotiateContract` (extended with an optional
+`runUnit` (started by the dependency-aware ready-set scheduler in `src/conduct/schedule.ts`, which
+reuses `src/build/depGraph.ts`'s `readiness`), `negotiateContract` (extended with an optional
 contract-generator so the contract is drafted, not assumed), `runBuildCycle`, `decideFromEvaluation`,
 the `RoleRunner` seam, and the `ParentSummary` allowlist. Roles run as `sparra role run … --json`
 subprocesses; the spawned bin defaults to this repo's own `bin/sparra.mjs` and honors `SPARRA_BIN`.
 
 ## Stop reports (terminal non-pass units)
 
-A conduct unit ending exhausted, abandoned, or error writes a structured stop report under conduct/<runId>/<unitId>/stop.md; its path is recorded on the run.json entry (stopReport) and shown by conduct --status. An exhausted report names the concrete maxRounds cap. Written at the single shared unit-finalization choke point (brain AND deterministic paths). Best-effort + holdout-safe.
+A conduct unit ending exhausted, abandoned, or error writes a structured stop report under conduct/<runId>/<unitId>/stop.md; its path is recorded on the run.json entry (stopReport) and shown by conduct --status. An exhausted report names the concrete maxRounds cap. Written at the single shared unit-finalization choke point (brain AND deterministic paths). Best-effort + holdout-safe. A `blocked` unit (never run — a dependency was not accepted) writes no stop report; its `blockedBy` names the dependency whose own stop report explains the failure.

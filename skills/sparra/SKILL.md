@@ -103,7 +103,11 @@ resumes in dependency order — `passed`, `abandoned` and `budget_exceeded` item
 
 **Headless conductor (`sparra conduct "<prompt>"`).** Drives the whole conductor pattern from ONE
 prompt (no `sparra init` needed): decompose → per-unit contract-negotiate → generate → cross-model
-evaluate → decide, all through the isolated `role run … --json` machinery. By default (no
+evaluate → decide, all through the isolated `role run … --json` machinery. Units carry a validated
+`dependsOn`: independents run concurrently, a dependent starts only after its dependencies are
+accepted — stacked on their work (their WIP is committed onto THEIR OWN unit branch, the one implicit
+commit) — and a unit whose dependency wasn't accepted is `blocked` (`blockedBy` names it; `--resume`
+re-runs it once the dependency accepts). Otherwise, by default (no
 `--commit`/`--merge`/`--land`/`--push`) nothing is committed, merged, landed, or pushed — each unit
 just builds on its own `sparra/<name>` worktree. The opt-in landing flags chain: `--commit` →
 `--merge` (integrates accepted branches onto a run/feature branch, never the default branch) →
