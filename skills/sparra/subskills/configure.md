@@ -16,8 +16,8 @@ prompt (no `sparra init` needed): decompose → per unit contract-negotiate → 
 evaluate → decide, all through the isolated `role run … --json` machinery. Flags:
 `--max-units N` (default 4), `--concurrency N` (default 2), `--budget <usd>` (0 = unlimited),
 `--max-turns <n>`, `--dry-run` (decompose + briefs only, no role spend beyond the decomposer), plus the
-opt-in landing flags `--commit` (commit an accepted unit's WIP onto its `sparra/<name>` branch — message
-carries the unit's score + conduct `runId`), `--merge` (implies `--commit`: integrate accepted
+opt-in landing flags `--commit` (commit an accepted unit's WIP onto its `sparra/<name>` branch — the
+`Sparra-Unit` trailer carries the unit's score, conduct `runId` and a contract hash `contract sha256:<12-hex>`), `--merge` (implies `--commit`: integrate accepted
 branches into a safe target — a run branch `sparra/<runId>` when started on the default branch, else the
 current branch, **never** the default branch — rebase+ff preferred with a merge-commit fallback,
 conflicts/dirty target parked, merged worktrees torn down; `run.json` records `committedSha`/`mergedInto`),

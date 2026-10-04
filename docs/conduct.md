@@ -21,6 +21,7 @@ sparra conduct --decide <runId> <seq> <answer> [--note "…"]
 sparra conduct --resume <runId> [--commit] [--merge] [--land] [--push] [--auto]   # continue a crashed/interrupted run in place
 sparra conduct --status <runId> [--attempts] [--json]           # read-only projection of one run (zero spend; --attempts dumps the per-round ledger)
 sparra conduct --list [--json]                                  # read-only list of all runs (zero spend)
+sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only lineage of ONE unit (zero spend; see docs/phases.md)
 ```
 
 > A prompt is **required to start a fresh run only**. The **promptless forms** — `--resume`, `--status`,
@@ -37,7 +38,7 @@ sparra conduct --list [--json]                                  # read-only list
 | `--max-turns <n>` | (config) | Per-role-run turn cap. Must be a positive integer. |
 | `--brain <hybrid\|llm>` | `hybrid` | Conductor-brain mode (see below). `hybrid` = deterministic loop + LLM at judgment points; `llm` = the brain drives turn-by-turn. Invalid values are rejected before any spend. |
 | `--auto` | off | Never park a decision — the brain decides everything (`surface: "auto"` for the run). |
-| `--commit` | off | After a unit is **accepted**, commit its worktree WIP onto its own `sparra/<name>` branch — the `committer` role (when `git.agentCommits: "agent"`) or a deterministic template message (`"template"`), mirroring `src/build`'s `commitItem` (incl. holdout exclusion). The message carries the unit's **score** and the conduct **`runId`**. `run.json` records `committedSha`. Worktree + branch are kept. |
+| `--commit` | off | After a unit is **accepted**, commit its worktree WIP onto its own `sparra/<name>` branch — the `committer` role (when `git.agentCommits: "agent"`) or a deterministic template message (`"template"`), mirroring `src/build`'s `commitItem` (incl. holdout exclusion). Every commit ends with one `Sparra-Unit: <id> · conduct <runId>[ · score N] · contract sha256:<12-hex>` trailer — the unit's score, the conduct `runId`, and a contract hash of the contract it was graded against (read back by `sparra trace`). `run.json` records `committedSha`. Worktree + branch are kept. |
 | `--merge` | off | **Implies `--commit`.** Integrate each accepted unit's branch into a **safe target** — a run branch `sparra/<runId>` when conduct started from the default branch, or the current **non-default** branch otherwise; **never** the default branch (unless `--land` below is also used). Prefers **rebase + fast-forward**, falling back to a **merge commit**. A merge conflict or a dirty target **parks** a `merge-blocked` decision (`skip-unit` / `abort-merge`) through the same decision engine. On a **successful** merge the unit worktree is **torn down** (existing rm-worktree machinery); `run.json` records `mergedInto`. Merges are **serialized** across concurrently-completing units. |
 | `--land` | off | **Implies `--merge`.** ALSO requires `conduct.landToDefault: true` in config — a **double gate**; `--land` without it is a hard, actionable error naming the missing knob and NOTHING lands (never a silent downgrade to `--merge`). When both are set, fast-forwards the **default branch itself** to the run branch's tip, but ONLY on a run that **started on the default branch**, is **fully clean** (every unit terminal `accepted`, no unresolved parked decision, no unit's merge-to-run-branch parked), and where the run branch is a **true fast-forward** of the (re-resolved) default tip. Any miss **parks** a `land-blocked` decision and leaves the default branch untouched — never a merge commit, never `--force`. `--land` itself **never pushes anywhere** — see `--push` below for the separate opt-in that does. See [Landing to the default branch (`--land`)](#landing-to-the-default-branch---land) below. |
 | `--push` | off | **Implies `--land`** (you can only push what you landed; transitively implies `--merge`/`--commit` too). ALSO requires `conduct.push: true` in config — a **second, separate double gate** from `--land`'s own; `--push` without it is a hard, actionable error naming the missing knob and NOTHING pushes (never a silent downgrade to a push-less `--land`). When both are set, runs immediately after a **SUCCESSFUL** `--land`: a plain, non-force `git push` of the just-landed default branch to its configured upstream — never `--force`, no `--ff-only` (not a valid `git push` option; a non-force push is inherently fast-forward-only, since git rejects a non-fast-forward remote update by default). A push failure (offline, a divergent/non-ff remote, no upstream configured) is **always non-fatal** — the completed land is **never rolled back** — and `run.json` records the outcome (`pushed`) durably either way. See [Pushing the landed default branch (`--push`)](#pushing-the-landed-default-branch---push) below. |
@@ -173,9 +174,18 @@ implying the one before it, widen what happens **after** a unit is accepted:
 
 - **`--commit`** commits the unit's worktree WIP onto its `sparra/<name>` branch (mirroring the build
   loop's `commitItem`: `committer`-role plan when `git.agentCommits: "agent"`, else a deterministic
-  template commit — with the holdout excluded from the diff/plan/commit). The message carries the
-  unit's **score** and the conduct **`runId`**. `run.json` gets `committedSha`. The worktree/branch
-  are **kept**.
+  template commit — with the holdout excluded from the diff/plan/commit). Every commit ends with
+  exactly one provenance trailer (an agent-authored trailer line is replaced, never duplicated):
+
+  ```
+  Sparra-Unit: <id> · conduct <runId>[ · score N] · contract sha256:<12-hex>
+  ```
+
+  `<12-hex>` is the first 12 lowercase hex of SHA-256 over the unit's contract
+  file's raw bytes (`<runDir>/<unit>/contract.md`, no text decoding) at commit time — the contract hash `sparra trace` compares against
+  the on-disk contract to flag a later edit. An unreadable contract omits the segment (never an
+  invented hash); older hashless trailers still parse. The `--merge` merge-commit fallback carries the
+  same trailer. `run.json` gets `committedSha`. The worktree/branch are **kept**.
 - **`--merge`** (implies `--commit`) then integrates each committed branch into a **safe target**:
   - started **on the default branch** → a new/reused **run branch `sparra/<runId>`** in a sibling
     worktree (cut from the default tip; the default branch is never modified);

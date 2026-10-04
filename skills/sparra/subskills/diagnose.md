@@ -13,13 +13,29 @@ it, then to the fix.
 
 From the project root (the dir you ran `sparra` in):
 
-1. **`.sparra/state.json`** — the phase machine + per-item state. Start here.
+1. **`sparra trace <target> [--json]`** — start here when you have ONE commit, item, or unit in
+   hand. Zero-spend and read-only: resolves a commit-ish (via its `Sparra-Item`/`Sparra-Unit`
+   trailer), a build item id, or a conduct unit id (`<id>@<runId>` when the id is reused across runs
+   — an ambiguous id exits 1 listing every candidate) and joins its lineage in one view: kind, run,
+   title, plan/brief, contract path + whether the on-disk contract still matches the `contract
+   sha256:` hash recorded in the commit trailer (`match`/`mismatch`/`unknown`), every ledger round
+   (decision, score, verdict path, cost), outcome, total cost, stop report path, provably-attributed
+   session ids (+backend — resume handles), and the commits carrying its trailer. Anything it can't
+   prove is listed under `missing` (never invented) — e.g. an older build run's title/contract are
+   cycle-global and not borrowed from the current cycle. Paths/metadata only; open the artifacts
+   it names with the steps below.
+   ```bash
+   sparra trace HEAD            # why does this commit exist, what did it cost?
+   sparra trace unit-002@conduct-20261004-1200 --json
+   ```
+
+2. **`.sparra/state.json`** — the phase machine + per-item state. Start here for a whole run.
    ```bash
    node -e "const s=require('./.sparra/state.json');console.log('phase:',s.phase,'mode:',s.mode);console.log('workspace:',s.build.workspaceNote||'-');if(s.build.waitingUntil)console.log('PAUSED on limit until',new Date(s.build.waitingUntil).toLocaleString());if(s.build.limitedRoles&&Object.keys(s.build.limitedRoles).length)console.log('limited backends:',s.build.limitedRoles);for(const[k,v]of Object.entries(s.build.items||{}))console.log(' ',k,JSON.stringify({status:v.status,round:v.round,pivots:v.pivots,lastScore:v.lastScore,cost:+(v.costUsd||0).toFixed(3),tok:v.tokensUsed}))"
    ```
    `costUsd` is `$0` for Codex roles (it reports tokens) — look at `tokensUsed`. `waitingUntil`/`limitedRoles` appear when `build.autoRestart` paused the run on a provider limit (see signatures). `build.unitWorktrees` (name→`{dir,branch,src}`) is the registry of **persistent per-unit generator worktrees** (`run_role`'s `unitWorktree`); a stale entry whose `dir` is gone means a teardown was interrupted — dispose it with `sparra role rm-worktree --name <name> [--force]`. The inverse (a live worktree whose registry entry a concurrent writer dropped — the registry is a full-file state.json read-modify-write) now **self-heals**: `ensureUnitWorktree` reconciles from `git worktree list` and re-adopts a dir that is a live worktree on exactly `sparra/<name>`, so the old "target path already exists and is not a registered unit worktree" false-refusal no longer fires for your own tree.
 
-2. **`.sparra/workitems/items.json`** — the decomposition. Check the *shape*: how many items,
+3. **`.sparra/workitems/items.json`** — the decomposition. Check the *shape*: how many items,
    and whether any are setup/verification-only (a smell — see signatures). Each item carries
    `id`/`title`/`summary`/`dependsOn`/`rationale` and the optional `gen` (hybrid routing) and
    `relevantPaths` (files whose CODEBASE_MAP sections the generator/contract prefer over the
@@ -28,7 +44,7 @@ From the project root (the dir you ran `sparra` in):
    node -e "const a=require('./.sparra/workitems/items.json');console.log('count',a.length);a.forEach(i=>console.log(' -',i.id,'|',i.title,'| deps',JSON.stringify(i.dependsOn),'| paths',JSON.stringify(i.relevantPaths||[])))"
    ```
 
-3. **`.sparra/contracts/<id>.contract.md`** — the full generator↔evaluator negotiation for
+4. **`.sparra/contracts/<id>.contract.md`** — the full generator↔evaluator negotiation for
    an item, with the agreed (or force-converged) contract at the bottom (`## AGREED CONTRACT`).
    Count rounds and whether it actually agreed:
    ```bash
@@ -39,7 +55,7 @@ From the project root (the dir you ran `sparra` in):
    critiques (verification holes, gameable assertions) are healthy; nitpicking toolchain
    trivia is not (and the prompt is meant to prevent it).
 
-4. **`.sparra/verdicts/<run>/<id>.r<n>.verdict.md`** — per-round grade: weighted total vs
+5. **`.sparra/verdicts/<run>/<id>.r<n>.verdict.md`** — per-round grade: weighted total vs
    threshold, per-criterion scores, **failed assertions with evidence**, blocking issues, and a
    `<details>` block with the raw evaluator output. This tells you *why* an item failed a round.
    Autonomous build verdicts live in a **run-scoped** subdir (so runs reusing item ids never
@@ -68,7 +84,7 @@ From the project root (the dir you ran `sparra` in):
    for conduct, on the unit's `run.json` entry (`stopReport`) + `conduct --status`. Holdout-safe
    (redacted Verdict fields only); absent for accepted items and for older pre-feature runs.
 
-5. **`.sparra/traces/<run>/NN-<role>.md` / `.sparra/traces/role-run-*/NN-role-run-*.md`** —
+6. **`.sparra/traces/<run>/NN-<role>.md` / `.sparra/traces/role-run-*/NN-role-run-*.md`** —
    full role transcripts as markdown. The most recent file (by mtime) shows current activity.
    Read these when the verdict/contract summary isn't enough — e.g. to see what the generator
    actually did, or how a non-evaluator exercised the artifact. Evaluator role-run traces may
@@ -85,16 +101,16 @@ From the project root (the dir you ran `sparra` in):
    baseline, regressions flagged). A `MEASURE` line in `memory.md` summarizes each run. Reflect
    reads this dir, so measured regressions inform prompt improvement.
 
-6. **`.sparra/environment.md`** — optional environment notes injected into writer prompts. Read it
+7. **`.sparra/environment.md`** — optional environment notes injected into writer prompts. Read it
    when tools fail before project code loads (cache/user dirs, headless app setup, writable HOME).
 
-7. **`.sparra/memory.md`** — durable cross-run learnings (pivots, budget halts, pass/fail, measure).
+8. **`.sparra/memory.md`** — durable cross-run learnings (pivots, budget halts, pass/fail, measure).
    Roles read this each item; a wrong/misleading entry can bias new work. Written by the **build** and
    **reflect** phases **and** by `sparra conduct` — which appends one holdout-safe line per unit terminal
    outcome (accepted/exhausted/abandoned/error/grade-not-independent/inconclusive) plus pivot/
    generalize-spec decisions, so later units and future runs learn from a conduct run's outcomes.
 
-8. **`CHANGELOG.md`** / **`.sparra/proposals/`** — recorded deviations (in-scope) and
+9. **`CHANGELOG.md`** / **`.sparra/proposals/`** — recorded deviations (in-scope) and
    out-of-scope ideas logged for the human (brownfield).
 
 ## Item statuses

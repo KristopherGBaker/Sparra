@@ -10,6 +10,20 @@ init → [orient] → plan ⇄ prototype → freeze → build → reflect
 
 The **only** edge that advances toward building is the human-run `freeze`. Nothing auto-advances.
 
+**Tracing any output back — `sparra trace <target> [--json]`.** A zero-spend, read-only lineage join
+for ONE build item or conduct unit (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git;
+its `Sparra-Item`/`Sparra-Unit` trailer names the item/unit), a build item id, or a conduct unit id —
+qualify as `<id>@<runId>` when the id is reused across runs (an ambiguous id exits 1 listing every
+`<id>@<runId> (build item|conduct unit)` candidate). It reports kind, run, title, plan/brief reference,
+the contract path + its on-disk hash vs the `contract sha256:<12-hex>` recorded in the commit trailer
+(`match`/`mismatch`/`unknown`), the per-round attempt-ledger lineage (round, kind, decision, score,
+verdict, verdict path, cost), outcome, total cost, stop report path, provably-attributed session ids
+(+backend), and every commit carrying its trailer. Pieces that can't be proven to belong to the
+requested run (e.g. an older build run's cycle-global title/contract/state, or contract-role sessions
+that run at the repo root) are `null` and listed under `missing` — never borrowed or invented. Paths and
+metadata only: never verdict/contract/brief/trace/holdout bodies. `--json` emits one object; works
+without `sparra init`.
+
 ---
 
 ## Phase 0 — ORIENT (existing projects only)

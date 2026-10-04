@@ -109,7 +109,7 @@ sparra status        # where am I? what's next?
 sparra resume        # continue any phase from disk
 ```
 
-`sparra build --step` pauses at each checkpoint for human steering; `sparra help` lists everything else (`batch`, `finish`, `clean`, `prompts audit`, `measure`, …). → [docs/phases.md](docs/phases.md)
+`sparra build --step` pauses at each checkpoint for human steering; `sparra help` lists everything else (`batch`, `finish`, `clean`, `prompts audit`, `measure`, `sparra trace <commit|id>` — one commit/item/unit's full lineage, zero-spend, …). → [docs/phases.md](docs/phases.md)
 
 ## Key ideas
 

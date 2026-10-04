@@ -20,7 +20,7 @@ import {
   revParse,
 } from "../util/git.ts";
 import { defaultUnitWorktreeDir, removeUnitWorktree } from "../build/unitWorktree.ts";
-import { commitUnit, type ConductCommitGit } from "./commit.ts";
+import { commitUnit, conductTrailer, type ConductCommitGit } from "./commit.ts";
 import { buildDecisionRequest, type DecisionRecord, type JudgmentKind } from "./decision.ts";
 import { resolveDecision, type DecisionEngineDeps, type TtySeam } from "./decisionEngine.ts";
 import { shadowEngineDeps, type ShadowJudge } from "./shadowJudge.ts";
@@ -310,7 +310,13 @@ async function commitAcceptedUnit(
     return undefined;
   }
   const res = await commitUnit(ctx, {
-    unit: { id: entry.id, title: entry.title, ...(entry.score !== undefined ? { score: entry.score } : {}) },
+    unit: {
+      id: entry.id,
+      title: entry.title,
+      ...(entry.score !== undefined ? { score: entry.score } : {}),
+      // The graded contract → the trailer's `contract sha256:` segment (`sparra trace` reads it back).
+      ...(entry.contractPath ? { contractPath: entry.contractPath } : {}),
+    },
     runId: deps.runId,
     worktreeDir,
     ...(deps.holdoutPaths ? { holdoutPaths: deps.holdoutPaths } : {}),
@@ -345,8 +351,7 @@ async function mergeUnitIntoTarget(
 
   const message =
     `merge: land conduct unit ${entry.id} into ${target.branch}\n\n` +
-    `${entry.title}\n\nSparra-Unit: ${entry.id} · conduct ${deps.runId}` +
-    (entry.score !== undefined ? ` · score ${entry.score}` : "");
+    `${entry.title}\n\n${conductTrailer(entry, deps.runId)}`;
 
   // Prefer rebase+ff: replay the unit branch on top of the target, then fast-forward the target.
   const rebased = gi.rebaseBranch(worktreeDir, target.branch);

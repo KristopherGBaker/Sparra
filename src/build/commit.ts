@@ -9,6 +9,8 @@ import { readOnlyGuard } from "../sdk/guard.ts";
 import { extractJsonWhere } from "../util/extract.ts";
 import { changedFiles, workingDiff, commitPaths } from "../util/git.ts";
 import { mergedBuildEnv } from "./env.ts";
+import { readBytesSync } from "../util/io.ts";
+import { contractTrailerSegment, stripSparraTrailers, type ReadContract } from "../lineage.ts";
 
 /**
  * Commit an accepted item onto the Sparra branch. Two modes (config `git.agentCommits`):
@@ -18,22 +20,37 @@ import { mergedBuildEnv } from "./env.ts";
  *                 never runs git) and appends a tracking trailer. Anything the plan misses is
  *                 swept into a final template commit, and any failure falls back to "template".
  * The committer is read-only and confined to the workspace — it never sees the holdout.
+ *
+ * Every commit ends with exactly ONE tracking trailer:
+ *   `Sparra-Item: <id> · build <runId> · contract sha256:<12-hex>`
+ * where `<12-hex>` is the short content hash of the contract the item was graded against
+ * (`contractHashOf` in `src/lineage.ts`; `sparra trace` parses it back to detect a later contract edit).
+ * An unreadable contract omits the segment — a hash is never invented.
  */
 
-const trailer = (item: WorkItem, runId: string): string => `Sparra-Item: ${item.id} · build ${runId}`;
+/** The item's tracking trailer, with the contract hash when `contractFile` is readable. */
+export function buildTrailer(item: WorkItem, runId: string, contractFile?: string, readContract?: ReadContract): string {
+  return `Sparra-Item: ${item.id} · build ${runId}${contractTrailerSegment(contractFile, readContract)}`;
+}
 
-/** A deterministic Conventional-Commit from the item metadata (no model). */
-export function templateCommitMessage(item: WorkItem, deviations: Deviation[], runId: string): string {
+/** A deterministic Conventional-Commit from the item metadata (no model). `contractFile` (optional)
+ *  adds the contract-hash segment to the trailer. */
+export function templateCommitMessage(
+  item: WorkItem,
+  deviations: Deviation[],
+  runId: string,
+  contractFile?: string,
+  readContract?: ReadContract,
+): string {
   const subject = `feat: ${item.title.charAt(0).toLowerCase()}${item.title.slice(1)}`.replace(/\.\s*$/, "");
   const inScope = deviations.filter((d) => d.scope !== "out-of-scope");
   const lines = [item.summary.trim(), ...(inScope.length ? ["", ...inScope.map((d) => `- ${d.summary}`)] : [])].filter(Boolean);
-  return `${subject}\n\n${lines.join("\n")}\n\n${trailer(item, runId)}\n`;
+  return `${subject}\n\n${lines.join("\n")}\n\n${buildTrailer(item, runId, contractFile, readContract)}\n`;
 }
 
-const withTrailer = (message: string, item: WorkItem, runId: string): string => {
-  const t = trailer(item, runId);
-  return message.includes(t) ? message.trim() + "\n" : `${message.trim()}\n\n${t}\n`;
-};
+/** Normalize an agent-authored message: drop any trailer line it already carries (an old hashless or
+ *  forged one) and append the single enriched trailer. */
+const withTrailer = (message: string, trailer: string): string => `${stripSparraTrailers(message)}\n\n${trailer}\n`;
 
 /** Injectable git seam (real git by default; fakes in tests). */
 export interface CommitGit {
@@ -52,12 +69,21 @@ export interface CommitItemArgs {
   traceSeq: number;
   runSessionFn?: (p: RunSessionParams) => Promise<RunResult>;
   git?: Partial<CommitGit>;
+  /** Reads the item's contract (`ctx.paths.contractFile(item.id)`) for the trailer's contract hash
+   *  (default: real fs). Unreadable → the hash segment is omitted. */
+  readContract?: ReadContract;
 }
 
 export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: boolean; commits: number }> {
   const { item, deviations, runId, workspaceDir, traceDir, traceSeq } = args;
   const gi: CommitGit = { ...realGit, ...args.git };
   const run = args.runSessionFn ?? runSession;
+  // Hash the graded contract ONCE so every commit of this item carries the same trailer.
+  const contractFile = ctx.paths.contractFile(item.id);
+  const contractBytes = (args.readContract ?? readBytesSync)(contractFile);
+  const readOnce: ReadContract = () => contractBytes;
+  const template = (): string => templateCommitMessage(item, deviations, runId, contractFile, readOnce);
+  const trailer = buildTrailer(item, runId, contractFile, readOnce);
 
   // Never include the holdout in the diff, the plan, or any commit — even if it's a changed
   // tracked file in the workspace (branch/inplace strategy). It's evaluator-only machinery.
@@ -72,7 +98,7 @@ export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: 
 
   // Single commit of all (non-holdout) changes from the item metadata — template mode + fallback.
   const commitAllChanged = (): { ok: boolean; commits: number } => {
-    const cr = gi.commitPaths(workspaceDir, changed, templateCommitMessage(item, deviations, runId));
+    const cr = gi.commitPaths(workspaceDir, changed, template());
     return { ok: cr.ok, commits: cr.ok ? 1 : 0 };
   };
 
@@ -124,7 +150,7 @@ export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: 
   for (const g of groups) {
     const files = g.files.filter((f) => changedSet.has(f) && !committed.has(f));
     if (!files.length) continue;
-    const cr = gi.commitPaths(workspaceDir, files, withTrailer(g.message, item, runId));
+    const cr = gi.commitPaths(workspaceDir, files, withTrailer(g.message, trailer));
     if (cr.ok) {
       n++;
       files.forEach((f) => committed.add(f));
@@ -134,7 +160,7 @@ export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: 
   // Sweep anything the plan missed or failed to commit into a final template commit (lose nothing).
   const leftover = changed.filter((f) => !committed.has(f));
   if (leftover.length) {
-    const cr = gi.commitPaths(workspaceDir, leftover, templateCommitMessage(item, deviations, runId));
+    const cr = gi.commitPaths(workspaceDir, leftover, template());
     if (cr.ok) n++;
   }
   return { ok: n > 0, commits: n };

@@ -237,6 +237,12 @@ the symptom to a cause. The full per-artifact guide and the failure-signature ta
 **[subskills/diagnose.md](subskills/diagnose.md)** — read it whenever a run stalls, fails,
 goes over budget, or produces a surprising verdict.
 
+First step when you hold ONE commit, item, or unit: **`sparra trace <commit|id|id@runId> [--json]`**
+(zero-spend, read-only) joins its whole lineage — contract path + `contract sha256:` match vs the
+commit trailer, every ledger round with verdict paths + cost, outcome, total cost, stop report,
+provable session ids (+backend), and the commits carrying its trailer; unprovable pieces are listed
+as `missing`. Then open the artifacts it names.
+
 Quick triage (from the project's `.sparra/`):
 ```bash
 node -e "const s=require('./.sparra/state.json');console.log('phase',s.phase);for(const[k,v]of Object.entries(s.build.items||{}))console.log(k,v.status,'r'+v.round,'score',v.lastScore,'$'+(v.costUsd||0).toFixed(2),(v.tokensUsed||0)+'tok')"

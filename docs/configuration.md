@@ -86,7 +86,8 @@ git:
                               # worktree/branch (never your main branch / in-place)
   agentCommits: agent         # agent → the `committer` role splits the diff into atomic
                               # conventional commit(s), harness executes (model never runs
-                              # git), Sparra-Item trailer appended, sweep + template fallback.
+                              # git), one Sparra-Item trailer appended (carries the item's
+                              # contract hash: `contract sha256:<12-hex>`), sweep + template fallback.
                               # template → one deterministic commit from item title/summary.
   provisionDeps:              # copy the repo's deps into the worktree so verify/eval can run there
     enabled: true             # false → skip (e.g. you provision node_modules yourself)

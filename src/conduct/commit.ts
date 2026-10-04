@@ -7,6 +7,8 @@ import { readOnlyGuard } from "../sdk/guard.ts";
 import { extractJsonWhere } from "../util/extract.ts";
 import { changedFiles, workingDiff, commitPaths, revParse } from "../util/git.ts";
 import { mergedBuildEnv } from "../build/env.ts";
+import { readBytesSync } from "../util/io.ts";
+import { contractTrailerSegment, stripSparraTrailers, type ReadContract } from "../lineage.ts";
 
 /**
  * `src/conduct/commit.ts` — commit an ACCEPTED conduct unit's worktree WIP onto its own
@@ -18,9 +20,13 @@ import { mergedBuildEnv } from "../build/env.ts";
  *    runs git), and anything the plan misses is swept into a final template commit; any failure
  *    falls back to `template`.
  *
- * The commit message carries the unit's SCORE and the conduct `runId` (provenance), and the holdout
- * path is excluded from the diff/plan/commit exactly as `commitItem` does. The committer is
- * read-only and confined to the unit worktree — it never sees the holdout.
+ * Every commit ends with exactly ONE provenance trailer carrying the unit's SCORE, the conduct `runId`
+ * and the short content hash of the contract the unit was graded against:
+ *   `Sparra-Unit: <id> · conduct <runId>[ · score N] · contract sha256:<12-hex>`
+ * (`contractHashOf` in `src/lineage.ts`; `sparra trace` parses it back). An unreadable contract omits
+ * the segment — a hash is never invented. The holdout path is excluded from the diff/plan/commit
+ * exactly as `commitItem` does. The committer is read-only and confined to the unit worktree — it
+ * never sees the holdout.
  */
 
 /** The unit metadata a commit is authored from (a subset of `UnitStateEntry`, so callers pass the
@@ -32,28 +38,31 @@ export interface CommitUnitMeta {
   score?: number;
   /** Optional one-line summary (the unit's brief title line); shown in the commit body. */
   summary?: string;
+  /** The contract the unit was graded against — hashed into the trailer's `contract sha256:` segment. */
+  contractPath?: string;
 }
 
-/** The conduct commit trailer: unit id + conduct run + score (distinct from build's `Sparra-Item`). */
-export function conductTrailer(unit: CommitUnitMeta, runId: string): string {
+/** The conduct commit trailer: unit id + conduct run + score + contract hash (distinct from build's
+ *  `Sparra-Item`). `readContract` is the fs seam for the hash (default: real fs). */
+export function conductTrailer(unit: CommitUnitMeta, runId: string, readContract?: ReadContract): string {
   const score = unit.score !== undefined ? ` · score ${unit.score}` : "";
-  return `Sparra-Unit: ${unit.id} · conduct ${runId}${score}`;
+  return `Sparra-Unit: ${unit.id} · conduct ${runId}${score}${contractTrailerSegment(unit.contractPath, readContract)}`;
 }
 
 /** A deterministic Conventional-Commit message from the unit metadata (no model). */
-export function templateUnitCommitMessage(unit: CommitUnitMeta, runId: string): string {
+export function templateUnitCommitMessage(unit: CommitUnitMeta, runId: string, readContract?: ReadContract): string {
   const subject = `feat: ${unit.title.charAt(0).toLowerCase()}${unit.title.slice(1)}`.replace(/\.\s*$/, "");
   const body = (unit.summary ?? "").trim();
-  const lines = [subject, "", ...(body ? [body, ""] : []), conductTrailer(unit, runId)].filter(
+  const lines = [subject, "", ...(body ? [body, ""] : []), conductTrailer(unit, runId, readContract)].filter(
     (l, i, a) => !(l === "" && a[i - 1] === ""),
   );
   return lines.join("\n") + "\n";
 }
 
-/** Ensure `message` ends with the conduct trailer (agent-authored messages may omit it). */
-function withConductTrailer(message: string, unit: CommitUnitMeta, runId: string): string {
-  const t = conductTrailer(unit, runId);
-  return message.includes(`Sparra-Unit: ${unit.id}`) ? message.trim() + "\n" : `${message.trim()}\n\n${t}\n`;
+/** Normalize an agent-authored message: drop any trailer line it already carries (an old hashless or
+ *  forged one) and append the single enriched conduct trailer. */
+function withConductTrailer(message: string, trailer: string): string {
+  return `${stripSparraTrailers(message)}\n\n${trailer}\n`;
 }
 
 /** Injectable git seam (real git by default; fakes in tests). */
@@ -77,6 +86,9 @@ export interface CommitUnitArgs {
   traceDir: string;
   runSessionFn?: (p: RunSessionParams) => Promise<RunResult>;
   git?: Partial<ConductCommitGit>;
+  /** Reads `unit.contractPath` for the trailer's contract hash (default: real fs). Unreadable → the
+   *  hash segment is omitted. */
+  readContract?: ReadContract;
 }
 
 export interface CommitUnitResult {
@@ -96,6 +108,11 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
   const { unit, runId, worktreeDir } = args;
   const gi: ConductCommitGit = { ...realGit, ...args.git };
   const run = args.runSessionFn ?? runSession;
+  // Hash the graded contract ONCE so every commit of this unit carries the same trailer.
+  const contractBytes = unit.contractPath ? (args.readContract ?? readBytesSync)(unit.contractPath) : null;
+  const readOnce: ReadContract = () => contractBytes;
+  const template = (): string => templateUnitCommitMessage(unit, runId, readOnce);
+  const trailer = conductTrailer(unit, runId, readOnce);
 
   // Never include the holdout in the diff, the plan, or any commit — even if it's a changed tracked
   // file in the worktree. It's evaluator-only machinery (mirrors `commitItem`).
@@ -112,7 +129,7 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
 
   // Single commit of all (non-holdout) changes from the unit metadata — template mode + fallback.
   const commitAllChanged = (): CommitUnitResult => {
-    const cr = gi.commitPaths(worktreeDir, changed, templateUnitCommitMessage(unit, runId));
+    const cr = gi.commitPaths(worktreeDir, changed, template());
     return cr.ok ? { ok: true, commits: 1, ...(tip() ? { sha: tip() } : {}) } : { ok: false, commits: 0 };
   };
 
@@ -166,7 +183,7 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
   for (const g of groups) {
     const files = g.files.filter((f) => changedSet.has(f) && !committed.has(f));
     if (!files.length) continue;
-    const cr = gi.commitPaths(worktreeDir, files, withConductTrailer(g.message, unit, runId));
+    const cr = gi.commitPaths(worktreeDir, files, withConductTrailer(g.message, trailer));
     if (cr.ok) {
       n++;
       files.forEach((f) => committed.add(f));
@@ -176,7 +193,7 @@ export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<Commit
   // Sweep anything the plan missed or failed to commit into a final template commit (lose nothing).
   const leftover = changed.filter((f) => !committed.has(f));
   if (leftover.length) {
-    const cr = gi.commitPaths(worktreeDir, leftover, templateUnitCommitMessage(unit, runId));
+    const cr = gi.commitPaths(worktreeDir, leftover, template());
     if (cr.ok) n++;
   }
   return n > 0 ? { ok: true, commits: n, ...(tip() ? { sha: tip() } : {}) } : { ok: false, commits: 0 };

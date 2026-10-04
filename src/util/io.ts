@@ -18,6 +18,15 @@ export async function readText(file: string): Promise<string | null> {
   }
 }
 
+/** Raw file bytes, or null when unreadable (no UTF-8 decoding — for hashing). */
+export function readBytesSync(file: string): Buffer | null {
+  try {
+    return fs.readFileSync(file);
+  } catch {
+    return null;
+  }
+}
+
 export function readTextSync(file: string): string | null {
   try {
     return fs.readFileSync(file, "utf8");

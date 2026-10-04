@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 import { loadCtxForRole, type Ctx } from "../src/context.ts";
 import { runConduct, resumeConduct, type ConductDeps, type ConductOptions } from "../src/conduct/run.ts";
@@ -24,6 +25,7 @@ import { defaultUnitWorktreeDir } from "../src/build/unitWorktree.ts";
 import {
   addNamedWorktree,
   branchExists,
+  commitPaths,
   isDirty,
   mergeOrRebaseInProgress,
   rebaseBranch,
@@ -1304,6 +1306,114 @@ describe("conduct --resume (real git)", () => {
       spy.mockRestore();
       if (prev === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
       else process.env.SPARRA_LOG_IN_TESTS = prev;
+      cleanup(repo);
+    }
+  });
+});
+
+describe("U4: the landing adapter threads the graded contract's hash into the trailer (real git)", () => {
+  const sha12 = (b: Buffer | string): string => createHash("sha256").update(b).digest("hex").slice(0, 12);
+  const trailerLines = (msg: string): string[] => msg.split("\n").filter((l) => /^\s*Sparra-(?:Item|Unit):/.test(l));
+
+  /** `fakeRunner` + the contract-generator persisting its contract to the REAL `--contract` path
+   *  (`<runDir>/<unit>/contract.md`); `deleteContract` removes it before generation (negative case). */
+  function contractRunner(deleteContract = false): (spec: RunRoleSpec) => Promise<ParentSummary> {
+    const inner = fakeRunner((u, wt) => fs.writeFileSync(path.join(wt, `f-${u}.txt`), `${u}\n`), { score: 90 });
+    return async (spec: RunRoleSpec) => {
+      const kind = kindOf(spec.args);
+      const contract = argVal(spec.args, "--contract");
+      if (kind === "contract-generator" && contract) fs.writeFileSync(contract, "## Item\nU4 contract\n## Assertions\n1. a\n");
+      if (kind === "generator" && contract && deleteContract) fs.rmSync(contract, { force: true });
+      return inner(spec);
+    };
+  }
+
+  /** commitGit spy: record every WIP commit message, then delegate to the REAL `commitPaths`. */
+  function recordingCommitGit(messages: string[]) {
+    return {
+      commitPaths: (root: string, files: string[], message: string) => {
+        messages.push(message);
+        return commitPaths(root, files, message);
+      },
+    };
+  }
+
+  it("A2(f): commitAcceptedUnit threads entry.contractPath — WIP commit + committedSha carry contract sha256 of contract.md", GIT_IT, async () => {
+    const repo = makeRepo();
+    const extra: string[] = [];
+    try {
+      const messages: string[] = [];
+      const ctx = await makeCtx(repo);
+      const res = await runConduct(ctx, OPTS({ merge: true }), {
+        runRole: contractRunner(),
+        runSessionFn: decomposerFn([{ id: "unit-001", title: "Unit one", summary: "one" }]),
+        commitGit: recordingCommitGit(messages),
+        now: () => Date.now(),
+        sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(ms, 1))),
+      });
+      extra.push(path.join(path.dirname(repo), `${path.basename(repo)}-merge-${res.runId}`));
+      const entry = res.state.units[0]!;
+      if (entry.worktree) extra.push(defaultUnitWorktreeDir(repo, entry.worktree));
+      expect(entry.outcome).toBe("accepted");
+      expect(entry.contractPath).toBe(path.join(conductRunDir(ctx.paths.dir, res.runId), "unit-001", "contract.md"));
+      const h = sha12(fs.readFileSync(entry.contractPath!));
+      const want = `Sparra-Unit: unit-001 · conduct ${res.runId} · score 90 · contract sha256:${h}`;
+      expect(messages.length).toBeGreaterThan(0);
+      for (const m of messages) expect(trailerLines(m)).toEqual([want]);
+      // The landed commit (post-rebase surviving tip) carries the same enriched trailer.
+      expect(trailerLines(g(repo, ["log", "-1", "--format=%B", entry.committedSha!]))).toEqual([want]);
+    } finally {
+      cleanup(repo, ...extra);
+    }
+  });
+
+  it("A2(f) negative: the unit's contract deleted before commit → commit still created, trailer present, no contract segment", GIT_IT, async () => {
+    const repo = makeRepo();
+    const extra: string[] = [];
+    try {
+      const messages: string[] = [];
+      const ctx = await makeCtx(repo);
+      const res = await runConduct(ctx, OPTS({ merge: true }), {
+        runRole: contractRunner(true),
+        runSessionFn: decomposerFn([{ id: "unit-001", title: "Unit one", summary: "one" }]),
+        commitGit: recordingCommitGit(messages),
+        now: () => Date.now(),
+        sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(ms, 1))),
+      });
+      extra.push(path.join(path.dirname(repo), `${path.basename(repo)}-merge-${res.runId}`));
+      const entry = res.state.units[0]!;
+      if (entry.worktree) extra.push(defaultUnitWorktreeDir(repo, entry.worktree));
+      expect(entry.contractPath).toBeTruthy();
+      expect(fs.existsSync(entry.contractPath!)).toBe(false);
+      expect(entry.committedSha).toMatch(/^[0-9a-f]{40}$/);
+      const want = `Sparra-Unit: unit-001 · conduct ${res.runId} · score 90`;
+      expect(messages.length).toBeGreaterThan(0);
+      for (const m of messages) expect(trailerLines(m)).toEqual([want]);
+      expect(trailerLines(g(repo, ["log", "-1", "--format=%B", entry.committedSha!]))).toEqual([want]);
+    } finally {
+      cleanup(repo, ...extra);
+    }
+  });
+
+  it("A2(g): the merge-commit fallback message carries the enriched Sparra-Unit trailer", GIT_IT, async () => {
+    const repo = makeRepo();
+    try {
+      g(repo, ["checkout", "-b", "feature"]);
+      const ctx = await makeCtx(repo);
+      const res = await runConduct(ctx, OPTS({ merge: true }), {
+        runRole: contractRunner(),
+        runSessionFn: decomposerFn([{ id: "unit-001", title: "Unit one", summary: "one" }]),
+        landingGit: { rebaseBranch: () => ({ ok: false, out: "forced rebase failure" }) },
+        now: () => Date.now(),
+        sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(ms, 1))),
+      });
+      const entry = res.state.units[0]!;
+      expect(entry.mergedInto).toBe("feature");
+      const h = sha12(fs.readFileSync(entry.contractPath!));
+      const mergeMsg = g(repo, ["log", "--merges", "-1", "--format=%B", "feature"]);
+      expect(mergeMsg).toContain("merge: land conduct unit unit-001 into feature");
+      expect(trailerLines(mergeMsg)).toEqual([`Sparra-Unit: unit-001 · conduct ${res.runId} · score 90 · contract sha256:${h}`]);
+    } finally {
       cleanup(repo);
     }
   });
