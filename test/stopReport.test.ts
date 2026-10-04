@@ -31,6 +31,7 @@ function baseInput(over: Partial<StopReportInput> = {}): StopReportInput {
     reason: "cost $1.250 crossed maxBudgetUsdPerItem $1.00 (during evaluate)",
     bestScore: 71.5,
     bestRound: 1,
+    workspaceRound: 2,
     rounds: 2,
     pivots: 1,
     costUsd: 1.25,

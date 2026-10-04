@@ -10,7 +10,8 @@ import type { AssertionId } from "./build/types.ts";
  * blocked/inconclusive, human/conductor abandon, error), we do NOT reduce that to a status enum and
  * one memory line. Instead we write a human-readable Markdown artifact that states, plainly: WHY it
  * stopped (which cap tripped + its configured value, or rounds exhausted, or the error), the best
- * score achieved and in which round, rounds/pivots/spend, where the work lives and whether anything
+ * score achieved and in which round, which round's code the workspace now holds (the build loop's
+ * best-round ratchet may have restored an earlier round), rounds/pivots/spend, where the work lives and whether anything
  * is committed, the unresolved blocking items + genuinely-failed assertions from the MOST RECENT
  * redacted verdict (with a pointer to it), and a mechanical next action.
  *
@@ -53,6 +54,11 @@ export interface StopReportInput {
   bestScore: MaybeNumber;
   /** The round in which the best score was achieved. */
   bestRound: MaybeNumber;
+  /** The round whose code the workspace holds NOW (build: after the best-round ratchet's terminal
+   *  restore — not necessarily the last round). Conduct passes `unknown`. */
+  workspaceRound: MaybeNumber;
+  /** Optional qualifier rendered after the workspace round (restored-from ref, unevaluated, refused/failed restore). */
+  workspaceNote?: string;
   /** Rounds used. */
   rounds: number;
   /** Pivots used. */
@@ -119,6 +125,7 @@ export function renderStopReport(input: StopReportInput): string {
     `- **Outcome:** ${input.outcome}\n` +
     `- **Reason for stopping:** ${input.reason}\n` +
     `- **Best score:** ${num(input.bestScore)} (round ${num(input.bestRound)})\n` +
+    `- **Workspace holds:** round ${num(input.workspaceRound)}${input.workspaceNote ? ` (${input.workspaceNote})` : ""}\n` +
     `- **Rounds used:** ${input.rounds}\n` +
     `- **Pivots used:** ${input.pivots}\n` +
     `- **Spend:** ${money(input.costUsd)} / ${num(input.tokensUsed)} tokens\n\n` +

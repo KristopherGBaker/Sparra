@@ -71,39 +71,56 @@ export type ResetResult = { reset: true } | { reset: false; reason: string };
 export function maybeResetWorkspace(input: ResetGateInput, deps: ResetDeps = realResetDeps()): ResetResult {
   if (!input.resetWorkspaceEnabled) return { reset: false, reason: "pivot.resetWorkspace is off" };
   if (!input.autoCommit) return { reset: false, reason: "git.autoCommit is off (HEAD is not the item-start state)" };
-  if (!input.recordedBranch) return { reset: false, reason: "no recorded Sparra branch (in-place run)" };
+  const refusal = workspaceOwnershipRefusal(input, deps);
+  if (refusal) return { reset: false, reason: refusal };
+
+  deps.restoreTracked(input.workspaceDir!); // throws on failure — caller halts, never generates on a dirty tree
+  deps.cleanUntracked(input.workspaceDir!);
+  return { reset: true };
+}
+
+/** The ownership facts every destructive workspace op (pivot reset, best-round restore) gates on. */
+export interface OwnershipGateInput {
+  workspaceDir: string | undefined;
+  persistedWorkspaceDir: string | undefined;
+  recordedBranch: string | undefined;
+  branchPrefix: string;
+}
+
+/** The live-git reads the ownership gate needs (a subset of {@link ResetDeps}). */
+export type OwnershipDeps = Pick<ResetDeps, "isGitRepo" | "hasHead" | "currentBranch">;
+
+/**
+ * The shared Sparra-ownership gate: a recorded, Sparra-prefixed branch; the workspace IS the
+ * persisted build workspace; and a live anchor (git tree with a HEAD, not detached, on exactly the
+ * recorded branch). Returns the refusing gate's reason, or `null` when every gate holds. Shared by
+ * {@link maybeResetWorkspace} and the best-round restore (`build/snapshot.ts`), which deliberately
+ * does NOT also require `git.autoCommit` (a full-tree snapshot restore doesn't need HEAD == item start).
+ */
+export function workspaceOwnershipRefusal(input: OwnershipGateInput, deps: OwnershipDeps): string | null {
+  if (!input.recordedBranch) return "no recorded Sparra branch (in-place run)";
   // Ownership: the recorded branch must be Sparra's own (git.branchPrefix). A matching live
   // branch is NOT enough — a corrupted state.json recording "main" would otherwise pass every
   // other gate and reset the user's branch.
-  if (!input.branchPrefix) return { reset: false, reason: "no Sparra branch prefix configured (cannot verify branch ownership)" };
+  if (!input.branchPrefix) return "no Sparra branch prefix configured (cannot verify branch ownership)";
   if (!input.recordedBranch.startsWith(input.branchPrefix)) {
-    return {
-      reset: false,
-      reason: `recorded branch "${input.recordedBranch}" is not Sparra-owned (missing branch prefix "${input.branchPrefix}")`,
-    };
+    return `recorded branch "${input.recordedBranch}" is not Sparra-owned (missing branch prefix "${input.branchPrefix}")`;
   }
   const ws = input.workspaceDir;
-  if (!ws || ws !== input.persistedWorkspaceDir) {
-    return { reset: false, reason: "workspace is not the persisted build workspace" };
-  }
-  // Live anchor, verified at reset time (config/state alone is not enough — the tree may have
+  if (!ws || ws !== input.persistedWorkspaceDir) return "workspace is not the persisted build workspace";
+  // Live anchor, verified at op time (config/state alone is not enough — the tree may have
   // been switched, detached, or torn down since the branch was recorded).
-  if (!deps.isGitRepo(ws)) return { reset: false, reason: "workspace is not a git tree" };
-  if (!deps.hasHead(ws)) return { reset: false, reason: "workspace has no HEAD" };
+  if (!deps.isGitRepo(ws)) return "workspace is not a git tree";
+  if (!deps.hasHead(ws)) return "workspace has no HEAD";
   const cur = deps.currentBranch(ws);
-  if (cur === null || cur === "HEAD") return { reset: false, reason: "workspace HEAD is detached" };
+  if (cur === null || cur === "HEAD") return "workspace HEAD is detached";
   // Belt-and-braces ownership on the LIVE branch too (the equality check below makes this
   // implied by the recorded-branch gate, but the destructive path states it explicitly).
   if (!cur.startsWith(input.branchPrefix)) {
-    return { reset: false, reason: `workspace branch "${cur}" is not Sparra-owned (missing branch prefix "${input.branchPrefix}")` };
+    return `workspace branch "${cur}" is not Sparra-owned (missing branch prefix "${input.branchPrefix}")`;
   }
-  if (cur !== input.recordedBranch) {
-    return { reset: false, reason: `workspace branch "${cur}" ≠ recorded Sparra branch "${input.recordedBranch}"` };
-  }
-
-  deps.restoreTracked(ws); // throws on failure — caller halts, never generates on a dirty tree
-  deps.cleanUntracked(ws);
-  return { reset: true };
+  if (cur !== input.recordedBranch) return `workspace branch "${cur}" ≠ recorded Sparra branch "${input.recordedBranch}"`;
+  return null;
 }
 
 /** Run git scoped to `dir` via `-C` (never the process cwd). */

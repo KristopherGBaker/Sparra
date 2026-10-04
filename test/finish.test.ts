@@ -56,6 +56,7 @@ function fakeDeps(over: Partial<FinishDeps> = {}): FinishDeps {
     branchExists: vi.fn(() => true),
     currentBranch: vi.fn(() => null),
     confirm: vi.fn(() => false),
+    pruneSnapshotRefs: vi.fn(() => ({ ok: true as const, deleted: [] })),
     ...over,
   };
 }

@@ -18,6 +18,7 @@ import {
   branchExists,
   currentBranch,
 } from "../util/git.ts";
+import { pruneSnapshotRefs, type PruneResult } from "../build/snapshot.ts";
 
 /** Side-effecting git/gh/fs seam so `finish` is testable with NO live git/gh/network calls. */
 export interface FinishDeps {
@@ -37,6 +38,8 @@ export interface FinishDeps {
   currentBranch: typeof currentBranch;
   /** Interactive confirmation for the irreversible `--merge` land. Default refuses (require `--yes`). */
   confirm: () => boolean;
+  /** Delete every best-round ratchet snapshot ref (`refs/sparra/snapshots/**` only) on teardown. */
+  pruneSnapshotRefs: (dir: string) => PruneResult;
 }
 
 const defaultDeps: FinishDeps = {
@@ -53,6 +56,7 @@ const defaultDeps: FinishDeps = {
   branchExists,
   currentBranch,
   confirm: () => false,
+  pruneSnapshotRefs: (dir) => pruneSnapshotRefs(dir),
 };
 
 export interface FinishOpts {
@@ -271,6 +275,11 @@ export async function cmdFinish(
       b.build.workspaceDir = undefined;
       b.build.workspaceNote = undefined;
       await store.save();
+      // The build workspace is gone — its best-round snapshot refs have nothing left to restore into.
+      // Only the `refs/sparra/snapshots/**` namespace is ever touched.
+      const pr = d.pruneSnapshotRefs(ctx.root);
+      if (!pr.ok) warn(`Could not delete snapshot refs (${pr.reason}) — \`sparra clean --yes\` removes them.`);
+      else if (pr.deleted.length) ok(`Deleted ${pr.deleted.length} snapshot ref(s) under refs/sparra/snapshots/.`);
     } else {
       warn(`Teardown incomplete — leaving build.branch/workspaceDir intact so you can safely retry (e.g. with --force).`);
     }

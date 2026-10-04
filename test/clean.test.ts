@@ -28,6 +28,8 @@ function fakeDeps(over: Partial<CleanDeps> = {}): CleanDeps {
     deleteBranch: vi.fn(() => ({ ok: true, out: "" })),
     defaultBranch: vi.fn(() => "main"),
     currentBranch: vi.fn(() => "main"),
+    listSnapshotRefs: vi.fn(() => []),
+    pruneSnapshotRefs: vi.fn(() => ({ ok: true as const, deleted: [] })),
     ...over,
   };
 }

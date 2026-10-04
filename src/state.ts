@@ -1,6 +1,7 @@
 import { readJson, writeJson, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 import type { AssertionId } from "./build/types.ts";
+import type { WorkspaceRestore } from "./build/attemptLedger.ts";
 
 export type Mode = "greenfield" | "existing";
 
@@ -98,6 +99,19 @@ export interface ItemState {
    *  it is deliberately NOT part of `acceptanceComplete`, so a measure-disabled project still
    *  completes acceptance and resumes correctly. */
   acceptance?: { reconciled?: boolean; committed?: boolean; memoryAppended?: boolean; measured?: boolean };
+
+  /** Best-round ratchet (`build.roundSnapshots`, see build/snapshot.ts + build/bestRound.ts). Durable
+   *  so a resumed item still restores its best round. Additive; absent when the knob is off / on
+   *  older runs. */
+  ratchet?: {
+    /** One entry per EVALUATED round: its rankable facts + the snapshot ref (null = snapshot failed). */
+    rounds: { round: number; ref: string | null; verdict: "pass" | "fail"; failedAssertions: number; blockingCount: number; weightedTotal: number }[];
+    /** The evaluated round whose output the workspace holds right now; null once a later generation
+     *  (or a pivot reset) replaced it with not-yet-evaluated output. */
+    treeRound: number | null;
+    /** The terminal restore outcome (set on a terminal non-pass). */
+    restore?: WorkspaceRestore;
+  };
 }
 
 export interface SparraState {

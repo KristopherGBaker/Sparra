@@ -17,8 +17,10 @@ import { appendText, readTextSync } from "../util/io.ts";
  * DURABILITY: one JSONL file per item/unit (`ATTEMPT_LEDGER_BASENAME`) under a run-scoped dir on disk
  * (the filesystem is Sparra's source of truth — `state.json` is mutable + gitignored, so the ledger is
  * a first-class artifact). Records are append-only: a later append never rewrites an earlier byte, and
- * a crash/replay of an already-recorded round is a no-op (dedup on the round number), so an interrupted
- * loop that re-drives a persisted round decision produces no duplicate and never overwrites history.
+ * a crash/replay of an already-recorded round is a no-op (dedup on the round number; a TERMINAL record
+ * carrying a `restore` outcome dedupes on round + decision instead, so it still lands after the round's
+ * earlier continue/pivot record), so an interrupted loop that re-drives a persisted round decision
+ * produces no duplicate and never overwrites history.
  */
 
 /** The artifact filename (a single pinned basename, used for both loops). */
@@ -68,7 +70,24 @@ export interface AttemptLedgerRecord {
   /** Cumulative (or per-round) USD cost when available, else null. */
   cost: number | null;
   at: string;
+  /** Best-round ratchet: the round's workspace snapshot ref (`refs/sparra/snapshots/…`), null when the
+   *  round has none (unevaluated, or the snapshot failed); absent when `build.roundSnapshots` is off. */
+  snapshotRef?: string | null;
+  /** Terminal records only (terminal-fail / terminal-inconclusive / budget-halt): what the ratchet did
+   *  to the workspace — which round's code it now holds. */
+  restore?: WorkspaceRestore;
 }
+
+/** The terminal best-round restore outcome (redacted-source: rounds, refs and git/gate reasons only).
+ *  `restored` = the workspace now holds `round`'s snapshot; `none` = no restore needed/possible
+ *  (`round` = the evaluated round the tree already holds, or null with a `reason` when none was
+ *  evaluated); `refused` = an ownership gate refused; `failed` = the restore op errored (the tree may
+ *  be partially restored — never reported as restored). `round` on refused/failed = the target. */
+export type WorkspaceRestore =
+  | { kind: "restored"; round: number; ref: string }
+  | { kind: "none"; round: number | null; reason?: string }
+  | { kind: "refused"; round: number; reason: string }
+  | { kind: "failed"; round: number; reason: string };
 
 /** The caller-supplied fields for one append; lineage/attemptId are computed from the existing ledger. */
 export interface AttemptInput {
@@ -81,6 +100,9 @@ export interface AttemptInput {
   reason?: string;
   cost?: number | null;
   at?: string;
+  /** Omit when the ratchet is off (the field is then absent from the record). */
+  snapshotRef?: string | null;
+  restore?: WorkspaceRestore;
 }
 
 /** The on-disk ledger path for a BUILD item (`.sparra/runs/<runId>/<itemId>/attempts.jsonl`). */
@@ -142,6 +164,10 @@ function computeLineage(
  *  - dedup on the round number: if a record for `input.round` already exists, this is a no-op (an
  *    identical replay after a crash makes no duplicate; a CONFLICTING later decision leaves the
  *    existing record UNCHANGED — history is never rewritten). Returns the existing record.
+ *  - exception: a TERMINAL input (carries `restore`) is not shadowed by the round's earlier NON-terminal
+ *    record (e.g. the continue/pivot record of a round a pre-round budget halt then lands on). It dedupes
+ *    only against an existing record of that round that is itself terminal or has the same decision, so
+ *    a replayed terminal append still makes no duplicate.
  *  - otherwise computes attemptId/parentAttemptId/lineage from the existing ledger and appends one
  *    JSON line, leaving every earlier byte intact.
  * Best-effort: a persistence hiccup never breaks the loop (the ledger is inspectable telemetry, not a
@@ -150,7 +176,9 @@ function computeLineage(
  */
 export async function appendAttempt(file: string, input: AttemptInput): Promise<AttemptLedgerRecord> {
   const existing = readAttemptLedger(file);
-  const dup = existing.find((r) => r.round === input.round);
+  const dup = existing.find(
+    (r) => r.round === input.round && (!input.restore || r.restore !== undefined || r.decision === input.decision),
+  );
   if (dup) return dup; // already recorded this round — never overwrite, never duplicate.
 
   const { attemptId, parentAttemptId, lineage } = computeLineage(existing, input.kind);
@@ -167,6 +195,8 @@ export async function appendAttempt(file: string, input: AttemptInput): Promise<
     reason: cleanReason(input.reason),
     cost: input.cost ?? null,
     at: input.at ?? new Date().toISOString(),
+    ...(input.snapshotRef !== undefined ? { snapshotRef: input.snapshotRef } : {}),
+    ...(input.restore ? { restore: input.restore } : {}),
   };
   await appendText(file, JSON.stringify(record) + "\n");
   return record;
@@ -192,9 +222,26 @@ export function renderAttemptLine(r: AttemptLedgerRecord): string {
       : "unevaluated";
   const lineageRef = r.parentAttemptId ? `${r.parentAttemptId}→${r.attemptId}` : `${r.attemptId} (root)`;
   const costPart = r.cost !== null ? ` $${r.cost.toFixed(3)}` : "";
+  const snapPart = r.snapshotRef ? ` snap=${r.snapshotRef}` : "";
+  const restorePart = r.restore ? ` · ${renderRestore(r.restore, r.round)}` : "";
   return (
-    `r${r.round} ${r.kind} [${lineageRef} L${r.lineage}] ${evalPart} → ${r.decision}${costPart} — ${r.reason}`
+    `r${r.round} ${r.kind} [${lineageRef} L${r.lineage}] ${evalPart} → ${r.decision}${costPart}${snapPart} — ${r.reason}${restorePart}`
   );
+}
+
+/** One compact phrase for a terminal restore outcome (`workspace→r<N>` = the round the tree holds;
+ *  `lastRound` = the terminal record's round, held unevaluated when no round was ever evaluated). */
+export function renderRestore(x: WorkspaceRestore, lastRound: number): string {
+  switch (x.kind) {
+    case "restored":
+      return `workspace→r${x.round} (restored ${x.ref})`;
+    case "none":
+      return x.round === null ? `workspace→r${lastRound} (unevaluated)` : `workspace→r${x.round}`;
+    case "refused":
+      return `restore refused: ${x.reason}`;
+    case "failed":
+      return `restore FAILED: ${x.reason}`;
+  }
 }
 
 /** True when the ledger file exists on disk (a fast presence check for surfacing). */

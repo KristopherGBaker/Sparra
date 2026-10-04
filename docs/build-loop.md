@@ -270,16 +270,72 @@ kept or abandoned" is inspectable data, not something you reconstruct from trace
 - **reconstructable lineage**: `attemptId` = `a<seq>` (append ordinal), `parentAttemptId`, and an
   integer `lineage` — a **patch** descends from the prior round (same `lineage`, `parentAttemptId` =
   prior `attemptId`); a **pivot** opens a **new descent line** (`lineage` = max + 1, `parentAttemptId`
-  = null). Records are never rewritten: a crash/replay of an already-recorded round is a no-op.
+  = null). Records are never rewritten: a crash/replay of an already-recorded round is a no-op (a
+  terminal record carrying `restore` dedupes on round + decision, so a halt landing on a round that
+  already has a continue/pivot record still writes its own terminal record, once).
+- **`snapshotRef`** — the round's [best-round ratchet](#best-round-ratchet-buildroundsnapshots) snapshot
+  (`refs/sparra/snapshots/<run>/<item>/r<N>`), `null` when the round has none (unevaluated, or the
+  snapshot failed); absent when `build.roundSnapshots` is off. The terminal record (`terminal-fail` /
+  `terminal-inconclusive` / `budget-halt`) also carries **`restore`** — which round's code the
+  workspace now holds (`restored` / `none` / `refused` / `failed`).
 
 It is **always-on** (like verdicts), holdout-safe by construction, and best-effort (a persistence
 hiccup never gates the loop). Inspect it with **`sparra status --attempts`** (a compact per-round line
-per item; the default flagless `sparra status` stays compact). The conduct loop keeps the equivalent
-per-unit ledger — see [conduct.md](conduct.md).
+per item, with ` snap=<ref>` per round and `workspace→r<N>` / `restore refused: …` /
+`restore FAILED: …` on the terminal line; the default flagless `sparra status` stays compact). The
+conduct loop keeps the equivalent per-unit ledger — see [conduct.md](conduct.md).
+
+## Best-round ratchet (`build.roundSnapshots`)
+
+Keep only improvements: a failed item ends holding its **best** attempt, not its last. On by default
+(`build.roundSnapshots: true`; `false` disables snapshots, refs and restore entirely — no tuning knobs).
+
+- **Per-round snapshot.** Right after every *evaluated* round (before the patch/pivot decision), the
+  full workspace — tracked changes **and** untracked non-ignored files — is written as a commit under
+  the hidden, Sparra-owned ref **`refs/sparra/snapshots/<runId>/<itemId>/r<N>`**. HEAD, the branch,
+  the index and the working tree are untouched (an absent temp `GIT_INDEX_FILE` initialised from HEAD
+  + `add -A` + `write-tree` + `commit-tree` + `update-ref`). The holdout files are never captured.
+  The workspace must be its git toplevel (an isolated worktree, or an in-place run at the repo root).
+  A snapshot failure warns and the round continues — it never fails the item (the round just can't be
+  restored later; its ledger `snapshotRef` is `null`).
+- **Ranking** (pure, `src/build/bestRound.ts`) over the evaluated rounds: a **passing verdict** beats
+  a failing one; then **fewer failed assertions** (un-run and Jev-judged env-blocked `envBlock` auto-band
+  assertions don't count — the same exclusion the pivot streaks apply); then **fewer blocking items**;
+  then the **higher weighted total**; a full tie → the **later** round. Unevaluated rounds are never
+  candidates. (An all-un-run inconclusive round has zero counted failures, so it can rank well — its
+  blocking items and score break the tie.)
+- **Restore on a terminal non-pass.** When the item ends `failed` (rounds exhausted, incl.
+  inconclusive) or `budget_exceeded` (any halt phase — pre-round, generate, evaluate, review, rerun-gate,
+  second-opinion), the best round with a snapshot is restored **unless the tree already holds it**
+  (best = the last evaluated round *and* no unevaluated generation ran after it — a pre-evaluation
+  halt leaves unevaluated output in the tree, so even the last evaluated round is restored). The
+  restore makes the working tree + untracked files match the snapshot exactly (files the snapshot
+  lacks are deleted); HEAD, the branch, the index and **ignored files** are untouched, so `git status`
+  shows the best round's changes relative to HEAD. It re-verifies the resulting full tree and never
+  reports a half-restore as restored.
+- **Gates.** The restore reuses the pivot reset's Sparra-ownership gate (`workspaceOwnershipRefusal`
+  in `src/build/reset.ts`): a recorded, `git.branchPrefix`-prefixed branch, the persisted build
+  workspace, a live git tree with a HEAD, not detached, on exactly the recorded branch — but **not**
+  `git.autoCommit` (a full-tree snapshot doesn't need HEAD == item start). A refusal (e.g. an in-place
+  run) means no restore, with the reason logged + recorded; the snapshot refs remain for a manual
+  `git restore --source=<ref> --worktree -- .`. A failing restore op warns loudly ("the tree may be
+  partially restored") and is recorded as `restore failed` — never as restored, never a crash.
+- **Pivots unchanged.** A pivot still resets to the item-start state; earlier lineages survive only as
+  snapshot refs and stay eligible for the final restore.
+- **Surfacing.** The terminal ledger record's `restore`, `sparra status --attempts`, and the stop
+  report's **`Workspace holds: round N`** line all state which round's code the workspace now holds.
+- **Cleanup.** An item's refs are pruned once it passes **and** is actually committed (`commitItem`
+  made ≥1 commit); an uncommitted accept (autoCommit off / commit skipped) keeps them. `sparra clean
+  --yes` deletes every `refs/sparra/snapshots/**` ref (dry-run lists them), and `sparra finish
+  --teardown` prunes the namespace once the workspace is torn down. Nothing outside the namespace is
+  ever touched. Inspect a snapshot with `git for-each-ref refs/sparra/snapshots` and
+  `git show <ref>:<path>` / `git diff HEAD <ref>`.
+- **Conduct units: not yet.** The ratchet is build-loop only — `sparra conduct` units are out of
+  scope for now (a follow-up); their stop reports render the workspace round as `unknown`.
 
 ## Calibration (matching your taste)
 Drop reference files into `.sparra/calibration/good/` (aim for this) and `.sparra/calibration/slop/` (avoid this). With `rubric.useCalibration` on, the evaluator reads them before scoring originality/craft.
 
 ## Stop reports (terminal non-pass)
 
-Every terminal NON-PASS item writes a structured stop report under reports/<run>/<id>.stop.md (budget_exceeded, rounds-exhausted failed/inconclusive, human abandoned): the stop reason (tripped cap + value, or rounds exhausted), best score+round, rounds/pivots/spend, artifact location + committed/uncommitted state, the latest verdict redacted blocking + failed assertions + pointer, and a next action. Named in the terminal warn() and by sparra status. Best-effort + holdout-safe.
+Every terminal NON-PASS item writes a structured stop report under reports/<run>/<id>.stop.md (budget_exceeded, rounds-exhausted failed/inconclusive, human abandoned): the stop reason (tripped cap + value, or rounds exhausted), best score+round, **which round's code the workspace holds** (`Workspace holds: round N` — after the [best-round ratchet](#best-round-ratchet-buildroundsnapshots)'s restore, not necessarily the last round), rounds/pivots/spend, artifact location + committed/uncommitted state, the latest verdict redacted blocking + failed assertions + pointer, and a next action. Named in the terminal warn() and by sparra status. Best-effort + holdout-safe.

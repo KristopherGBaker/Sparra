@@ -19,8 +19,10 @@ import type { ReviewOutput } from "../build/review.ts";
 import type { Deviation } from "../build/generate.ts";
 import { updateStreaksAndDecide, updateAssertionStreaks, assertionsToEscalate } from "../build/pivot.ts";
 import { maybeResetWorkspace } from "../build/reset.ts";
+import { snapshotRound, restoreSnapshot, pruneSnapshotRefs, type SnapshotResult } from "../build/snapshot.ts";
+import { roundOutcomeFromVerdict, selectBestRound } from "../build/bestRound.ts";
 import { recordAttempt, attemptFailure, renderPriorAttempts, APPROACH_CAP } from "../build/attempts.ts";
-import { buildAttemptLedgerPath, recordAttemptLedger, type AttemptKind, type AttemptInput } from "../build/attemptLedger.ts";
+import { buildAttemptLedgerPath, recordAttemptLedger, type AttemptKind, type AttemptInput, type WorkspaceRestore } from "../build/attemptLedger.ts";
 import { renderPatchFeedback, renderPivotFeedback, renderBlockedFeedback } from "../build/feedback.ts";
 import { budgetExceeded, tokensExceeded, remainingBudget, costUsdOrZero, zeroCostTokenFallbackExceeded } from "../build/budget.ts";
 import { waitForLimit } from "../build/autoRestart.ts";
@@ -45,10 +47,10 @@ import {
 import type { LimitHit } from "../sdk/backend.ts";
 import { appendLearning, readMemory, hasLearning, hasTechniqueNote, distillTechnique } from "../memory.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
-import type { AssertionId, WorkItem } from "../build/types.ts";
+import type { AssertionId, Verdict, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import type { RoleConfig } from "../config.ts";
-import { writeStopReport, type StopReportInput } from "../stopReport.ts";
+import { writeStopReport, type StopReportInput, type MaybeNumber } from "../stopReport.ts";
 import { readiness, validateDepGraph } from "../build/depGraph.ts";
 
 /** Injectable seams so the build orchestration is testable without the SDK/git. */
@@ -80,6 +82,11 @@ export interface BuildDeps {
   /** Best-effort structured stop-report writer for terminal non-pass outcomes. Injectable so a test
    *  can force a write failure and assert the outcome is unchanged and the report is NOT claimed. */
   writeStopReport: typeof writeStopReport;
+  /** Best-round ratchet (`build.roundSnapshots`, see build/snapshot.ts): the per-round workspace
+   *  snapshot to a hidden ref, the terminal best-round restore, and the post-commit ref prune. */
+  snapshotRound: typeof snapshotRound;
+  restoreSnapshot: typeof restoreSnapshot;
+  pruneSnapshotRefs: typeof pruneSnapshotRefs;
 }
 
 const defaultDeps: BuildDeps = {
@@ -103,6 +110,9 @@ const defaultDeps: BuildDeps = {
   execVerifyCommand: runVerifyCommand,
   measureAccepted: measureAcceptedItem,
   writeStopReport,
+  snapshotRound,
+  restoreSnapshot,
+  pruneSnapshotRefs,
 };
 
 /** Provider account a role runs against — the granularity a rate/usage limit applies to.
@@ -307,7 +317,7 @@ export async function cmdBuild(
   const writeBuildStop = async (
     st: ItemState,
     item: WorkItem,
-    args: { outcome: string; reason: string; nextAction: string },
+    args: { outcome: string; reason: string; nextAction: string; workspace?: { round: MaybeNumber; note?: string } },
   ): Promise<void> => {
     const input: StopReportInput = {
       scope: "build",
@@ -316,6 +326,10 @@ export async function cmdBuild(
       reason: args.reason,
       bestScore: st.bestScore ?? "unknown",
       bestRound: st.bestRound ?? "unknown",
+      // Which round's code the tree holds now (the ratchet may have restored an earlier round);
+      // without a ratchet outcome it is the last round run.
+      workspaceRound: args.workspace?.round ?? st.round ?? "unknown",
+      ...(args.workspace?.note ? { workspaceNote: args.workspace.note } : {}),
       rounds: st.round ?? 0,
       pivots: st.pivots ?? 0,
       costUsd: st.costUsd ?? "unknown",
@@ -328,6 +342,115 @@ export async function cmdBuild(
     };
     const res = await d.writeStopReport({ filePath: ctx.paths.stopReportFile(runId, item.id), input, warn });
     if (res.written) warn(`${item.id}: stop report → ${res.path}`);
+  };
+
+  // ── Best-round ratchet (`build.roundSnapshots`; build/snapshot.ts + build/bestRound.ts). Every
+  // evaluated round is snapshotted to `refs/sparra/snapshots/<runId>/<itemId>/r<N>` (HEAD/branch/
+  // index/worktree untouched); a terminal non-pass (rounds exhausted / budget halt) restores the
+  // BEST round's snapshot when the tree doesn't already hold it. Snapshot/restore failures never fail
+  // the item — they warn and are recorded truthfully (ledger + stop report). Holdout files are never
+  // captured into (or touched by) a snapshot. ──
+  const ratchetOn = ctx.config.build.roundSnapshots;
+  const holdoutPaths = [ctx.paths.holdout, ctx.paths.frozenHoldout];
+  const snapshotWarned = new Set<string>();
+
+  const snapshotEvaluatedRound = async (st: ItemState, item: WorkItem, verdict: Verdict): Promise<void> => {
+    if (!ratchetOn) return;
+    let res: SnapshotResult;
+    try {
+      res = d.snapshotRound({ workspaceDir, runId, itemId: item.id, round: st.round, exclude: holdoutPaths });
+    } catch (e) {
+      res = { ok: false, reason: (e as Error).message };
+    }
+    if (!res.ok) {
+      const key = `${item.id}\0${res.reason}`;
+      if (!snapshotWarned.has(key)) {
+        snapshotWarned.add(key);
+        warn(`${item.id}: round ${st.round} workspace snapshot failed (the round continues; it can't be restored later): ${res.reason}`);
+      }
+    }
+    const ratchet = (st.ratchet ??= { rounds: [], treeRound: null });
+    ratchet.rounds = ratchet.rounds.filter((r) => r.round !== st.round);
+    ratchet.rounds.push({ ...roundOutcomeFromVerdict(st.round, verdict), ref: res.ok ? res.ref : null });
+    ratchet.treeRound = st.round;
+    await ctx.store.save();
+  };
+
+  // A generation (or pivot reset) replaced the tree's evaluated content with not-yet-evaluated output.
+  const markTreeUnevaluated = (st: ItemState): void => {
+    if (st.ratchet) st.ratchet.treeRound = null;
+  };
+
+  /** The ledger `snapshotRef` for a round: the ref, null when none (absent field when the knob is off). */
+  const snapshotRefFor = (st: ItemState, round: number): { snapshotRef?: string | null } =>
+    ratchetOn ? { snapshotRef: st.ratchet?.rounds.find((r) => r.round === round)?.ref ?? null } : {};
+
+  // Terminal non-pass: pick the best evaluated round and restore its snapshot when the tree doesn't
+  // already hold it. Returns the ledger outcome + which round the workspace holds afterwards.
+  const settleWorkspace = async (
+    st: ItemState,
+    item: WorkItem,
+  ): Promise<{ restore?: WorkspaceRestore; workspace: { round: MaybeNumber; note?: string } }> => {
+    if (!ratchetOn) return { workspace: { round: st.round } };
+    const ratchet = (st.ratchet ??= { rounds: [], treeRound: null });
+    const holdsUnevaluated = ratchet.treeRound === null;
+    let restore: WorkspaceRestore;
+    let workspace: { round: MaybeNumber; note?: string };
+    // Eligible: rounds with a snapshot, plus the round the tree already holds (no restore needed).
+    const best = selectBestRound(ratchet.rounds.filter((r) => r.ref !== null || r.round === ratchet.treeRound));
+    if (!best) {
+      const reason = ratchet.rounds.length ? "no snapshot of any evaluated round" : "no evaluated round";
+      restore = { kind: "none", round: null, reason };
+      workspace = { round: st.round, note: `unevaluated — ${reason} to restore` };
+    } else if (best.round === ratchet.treeRound) {
+      restore = { kind: "none", round: best.round };
+      workspace = { round: best.round, note: "best evaluated round; no restore needed" };
+    } else {
+      const ref = ratchet.rounds.find((r) => r.round === best.round)!.ref!;
+      const held = holdsUnevaluated ? "unevaluated output; " : "";
+      try {
+        const rr = d.restoreSnapshot({
+          workspaceDir,
+          persistedWorkspaceDir: b.build.workspaceDir,
+          recordedBranch: b.build.branch,
+          branchPrefix: ctx.config.git.branchPrefix, // ownership gate — never restore onto a non-Sparra branch
+          ref,
+          exclude: holdoutPaths,
+        });
+        if (rr.restored) {
+          ratchet.treeRound = best.round;
+          restore = { kind: "restored", round: best.round, ref };
+          workspace = { round: best.round, note: `best round, restored from ${ref}` };
+          info(`${item.id}: workspace restored to its best round (r${best.round}) from ${ref}.`);
+        } else {
+          restore = { kind: "refused", round: best.round, reason: rr.reason };
+          workspace = { round: st.round, note: `${held}best round ${best.round} NOT restored — restore refused: ${rr.reason}` };
+          detail(`${item.id}: best round r${best.round} not restored (${rr.reason}); inspect it with \`git show ${ref}\`.`);
+        }
+      } catch (e) {
+        const reason = (e as Error).message.slice(0, 300);
+        ratchet.treeRound = null; // state unknown after a failed restore — never claim a round
+        restore = { kind: "failed", round: best.round, reason };
+        workspace = { round: st.round, note: `restore failed (target round ${best.round}; the tree may be PARTIALLY restored): ${reason}` };
+        warn(
+          `${item.id}: restore of best round r${best.round} FAILED — the workspace may be partially restored; recover with \`git restore\`/\`git clean\` or re-run the restore from ${ref}: ${reason}`
+        );
+      }
+    }
+    ratchet.restore = restore;
+    await ctx.store.save();
+    return { restore, workspace };
+  };
+
+  // An accepted item that was ACTUALLY committed no longer needs its round snapshots.
+  const pruneItemSnapshots = (st: ItemState, item: WorkItem): void => {
+    if (!st.ratchet?.rounds.some((r) => r.ref)) return;
+    try {
+      const pr = d.pruneSnapshotRefs(workspaceDir, { runId, itemId: item.id });
+      if (!pr.ok) warn(`${item.id}: could not prune round snapshot refs (\`sparra clean --yes\` removes them later): ${pr.reason}`);
+    } catch (e) {
+      warn(`${item.id}: could not prune round snapshot refs (\`sparra clean --yes\` removes them later): ${(e as Error).message}`);
+    }
   };
 
   // Auto-restart / fallback state (the "heartbeat"). limitedUntil tracks which backends are in
@@ -497,6 +620,9 @@ export async function cmdBuild(
       if (decision === "commit" && autoCommit) {
         const cr = await d.commitItem(ctx, { item, deviations, runId, workspaceDir, traceDir, traceSeq: nextSeq() });
         detail(cr.commits ? `committed ${item.id} (${cr.commits} commit${cr.commits > 1 ? "s" : ""}) → ${b.build.branch}` : `commit skipped (${item.id})`);
+        // Ratchet cleanup ONLY after an actual commit — an uncommitted/skipped accept keeps its
+        // snapshots (the refs are then removed by `sparra clean --yes` / `finish --teardown`).
+        if (cr.commits > 0) pruneItemSnapshots(st, item);
       } else if (parked) {
         detail(`${item.id}: commit skipped by human (item stays passed).`);
       }
@@ -676,7 +802,9 @@ export async function cmdBuild(
     // The last round produced NO behavioral signal (exercise blocked OR every assertion un-run) — so a
     // terminal record is `terminal-inconclusive` (null verdict), not a behavioral `terminal-fail`.
     let lastRoundInconclusive = false;
-    const ledger = (input: AttemptInput) => recordAttemptLedger(attemptLedgerFile, input);
+    // Every record carries its round's ratchet snapshot ref (null when none; absent when the knob is off).
+    const ledger = (input: AttemptInput) =>
+      recordAttemptLedger(attemptLedgerFile, { ...snapshotRefFor(st, input.round), ...input });
     const ledgerEvaluated = (decision: AttemptInput["decision"], reason: string) =>
       ledger({
         round: st.round,
@@ -726,10 +854,14 @@ export async function cmdBuild(
         detail: `halted (${phase}) at ${which}; spent $${(st.costUsd ?? 0).toFixed(3)} / ${st.tokensUsed ?? 0} tokens; best score ${st.lastScore ?? 0} in ${st.round} round(s).`,
         at: stamp(),
       });
+      // Best-round ratchet: restore the best evaluated round (every halt phase — a pre-evaluation halt
+      // leaves unevaluated output in the tree, so even the last evaluated round is restored).
+      const settled = await settleWorkspace(st, item);
       // Ledger the budget halt: a POST-evaluation halt carries this round's score/verdict (roundEval
       // set); a PRE-evaluation halt (halt after generation, before grading) carries null eval fields —
-      // never fabricated. Dedup on round leaves any already-recorded outcome for this round untouched.
+      // never fabricated. The terminal record (it carries `restore`) lands even when this round already has a continue/pivot record.
       await ledger({
+        ...(settled.restore ? { restore: settled.restore } : {}),
         round: st.round,
         kind: roundKind,
         decision: "budget-halt",
@@ -749,6 +881,7 @@ export async function cmdBuild(
         outcome: "budget_exceeded",
         reason: `${which} — crossed cap ${capDesc} (during ${phase})`,
         nextAction: `Resume with a raised cap (${capDesc.split(" ")[0]}), or split the item into smaller pieces.`,
+        workspace: settled.workspace,
       });
     };
 
@@ -974,6 +1107,7 @@ export async function cmdBuild(
           await ctx.store.save();
           throw new Error(`${item.id}: pivot workspace reset failed — halting rather than generating on a dirty tree: ${msg}`);
         }
+        if (rr.reset) markTreeUnevaluated(st); // earlier lineages survive only as snapshot refs
         if (rr.reset) detail(`${item.id}: workspace reset to the item-start state for the fresh restart.`);
         else detail(`${item.id}: fresh restart without a workspace reset (${rr.reason}).`);
       }
@@ -999,6 +1133,7 @@ export async function cmdBuild(
       st.generatorSessionId = gen.sessionId;
       st.generatorBackend = genKey;
       st.lastReport = gen.report.slice(0, APPROACH_CAP); // durable, for a human pivot on resume
+      markTreeUnevaluated(st); // the tree now holds this generation's (not yet evaluated) output
       await ctx.store.save();
 
       const gl = await onLimit(st, genPick.role, gen.limitHit, `${item.id} generate`);
@@ -1155,6 +1290,9 @@ export async function cmdBuild(
         verdict: ev.verdict.verdict === "pass" ? "pass" : "fail",
         verdictPath: ctx.paths.verdictFile(item.id, st.round, runId),
       };
+      // Best-round ratchet: snapshot this evaluated round's full workspace BEFORE any decision (a
+      // pivot reset below must not lose it — earlier lineages stay restorable via their refs).
+      await snapshotEvaluatedRound(st, item, ev.verdict);
       // Best score/round across ALL evaluated rounds (not just the terminal round), plus the latest
       // verdict's redacted unresolved items — durable so a terminal non-pass stop report renders the
       // best attempt and the FRESHEST blocking/evidence without re-reading the verdict file. UN-RUN
@@ -1606,9 +1744,12 @@ export async function cmdBuild(
       }
       // Alongside the failed/inconclusive line: the config-gated transferable technique from history.
       await maybeDistillTechnique(st, item, "failed");
+      // Best-round ratchet: end holding the BEST round's code, not the last round's.
+      const settled = await settleWorkspace(st, item);
       // Ledger the terminal outcome for the final round: an INCONCLUSIVE (blocked/all-un-run) item
       // carries no behavioral verdict (null); a genuine behavioral FAIL carries the last grade.
       await ledger({
+        ...(settled.restore ? { restore: settled.restore } : {}),
         round: st.round,
         kind: roundKind,
         decision: lastRoundInconclusive ? "terminal-inconclusive" : "terminal-fail",
@@ -1628,11 +1769,13 @@ export async function cmdBuild(
             outcome: "inconclusive",
             reason: `exercise BLOCKED (inconclusive — could not run; environment, not the artifact) and never verified within build.maxRoundsPerItem ${maxR} round(s)`,
             nextAction: "Fix the exercise environment so the contract can be verified, then resume the item.",
+            workspace: settled.workspace,
           }
         : {
             outcome: "failed",
             reason: `did not pass within build.maxRoundsPerItem ${maxR} round(s)`,
             nextAction: `Pivot the approach or split the item; raise build.maxRoundsPerItem (currently ${maxR}) to allow more rounds.`,
+            workspace: settled.workspace,
           });
     }
     await ctx.store.save();

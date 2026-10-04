@@ -86,7 +86,7 @@ sparra prompts sync    # adopt STALE only (safe); --role <r> or --all force-over
 sparra prompts audit   # concision + readability review of role prompts (cut redundancy, format for fast parsing — not terseness) → prompts/audit/<role>.md; --apply tightens in place behind a coverage guard PLUS an independent prompt-audit-verifier pass (re-derives the original's rules; skips if any are missing)
 sparra status          # where am I / what's next
 sparra new "<title>"   # next feature, same project: archive this cycle → fresh plan
-sparra clean           # prune stale sparra worktrees/branches (dry-run; --yes acts, --force unmerged)
+sparra clean           # prune stale sparra worktrees/branches + snapshot refs (dry-run; --yes acts, --force unmerged)
 sparra resume          # continue whatever phase, from .sparra/state.json
 ```
 
@@ -256,7 +256,10 @@ Then, by symptom: a `blocked` item (`sparra status` shows `blocked by <id>`) wro
 diagnose the named dependency instead; a stop-report-bearing terminal NON-PASS item/unit (`budget_exceeded`/`failed`/inconclusive/`abandoned`,
 conduct `exhausted`/`error`) → its **stop report** first — `reports/<run>/<id>.stop.md` (build) or
 `conduct/<run>/<unit>/stop.md` (conduct; its path is on the unit's `run.json` + `conduct --status`):
-the stop reason (tripped cap + value / rounds exhausted / error), best score+round, spend, artifact
+the stop reason (tripped cap + value / rounds exhausted / error), best score+round, **which round's
+code the workspace holds** (`Workspace holds: round N` — a failed/over-budget build item's workspace
+holds round N, not the last round, after the best-round ratchet restores its best snapshot from
+`refs/sparra/snapshots/<run>/<id>/r<N>`), spend, artifact
 location, unresolved blocking + failed assertions, and a next action; decomposition shape →
 `workitems/items.json`; contract not converging → `contracts/<id>.contract.md`; low/failing score →
 `verdicts/<run>/<id>.r<n>.verdict.md` (run-scoped subdir; interactive evaluator runs persist

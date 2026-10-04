@@ -402,6 +402,14 @@ export interface SparraConfig {
      * `memory.distillTechnique` / docs/build-loop.md.
      */
     distillTechnique: boolean;
+    /**
+     * Best-round ratchet: snapshot the full workspace after every evaluated round to a hidden ref
+     * (`refs/sparra/snapshots/<runId>/<itemId>/r<N>` — HEAD/branch/index/worktree untouched) and, on
+     * a terminal non-pass (`failed` rounds-exhausted or `budget_exceeded`), restore the workspace to
+     * the BEST round's snapshot (ownership-gated like the pivot reset). On by default; `false`
+     * disables it entirely (no snapshots, no refs, no restore). See docs/build-loop.md.
+     */
+    roundSnapshots: boolean;
   };
 
   format: {
@@ -787,6 +795,8 @@ export function defaultConfig(): SparraConfig {
       preflightVerify: false,
       // Off by default: opting in appends one distilled, transferable technique note per item terminal.
       distillTechnique: false,
+      // On by default: a failed/over-budget item ends holding its BEST round's code, not its last.
+      roundSnapshots: true,
     },
     format: { enabled: true, command: "", autodetect: true },
     // Off by default: measure runs the project's OWN QA harness after accept (signal, non-blocking).

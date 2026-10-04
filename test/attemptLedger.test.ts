@@ -138,6 +138,39 @@ describe("attemptLedger — append-only + crash/replay dedup", () => {
   });
 });
 
+describe("attemptLedger — terminal (restore-carrying) records vs the per-round dedupe", () => {
+  const restore = { kind: "restored", round: 1, ref: "refs/sparra/snapshots/r/i/r1" } as const;
+  it("lands after the round's earlier non-terminal record; a replayed identical terminal append dedupes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "led-"));
+    const file = path.join(dir, ATTEMPT_LEDGER_BASENAME);
+    await appendAttempt(file, { round: 1, kind: "initial", decision: "continue-patch", reason: "first" });
+    await appendAttempt(file, { round: 2, kind: "patch", decision: "pivot", reason: "second" });
+    const halt = { round: 2, kind: "patch", decision: "budget-halt", reason: "halt", restore } as const;
+    const rec = await appendAttempt(file, halt);
+    expect(rec.restore).toEqual(restore);
+    expect(rec.attemptId).toBe("a3");
+    expect(readAttemptLedger(file).filter((r) => r.round === 2).map((r) => r.decision)).toEqual(["pivot", "budget-halt"]);
+
+    // Replay (crash/resume): same round + same decision → no duplicate; byte-identical file.
+    const before = fs.readFileSync(file, "utf8");
+    await appendAttempt(file, halt);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    // A conflicting later TERMINAL append for the round is also left unchanged (history never rewritten).
+    await appendAttempt(file, { ...halt, decision: "terminal-fail", restore: { kind: "none", round: 2 } });
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a non-terminal append (no restore) still dedupes on round alone — conduct semantics unchanged", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "led-"));
+    const file = path.join(dir, ATTEMPT_LEDGER_BASENAME);
+    await appendAttempt(file, { round: 1, kind: "initial", decision: "continue-patch", reason: "first" });
+    await appendAttempt(file, { round: 1, kind: "initial", decision: "budget-halt", reason: "halt" });
+    expect(readAttemptLedger(file)).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe("attemptLedger — rendering + missing-file", () => {
   it("renders an unevaluated marker when score/verdict are null; missing ledger reads []", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "led-"));

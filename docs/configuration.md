@@ -244,6 +244,14 @@ build:
                               #   marked (`technique:`), holdout-redacted `note`, within the existing
                               #   memory caps. Deterministic (no model call), never the score/bookkeeping,
                               #   once per item across resume; false (default) = no distilled-technique note appended
+  roundSnapshots: true        # best-round ratchet: snapshot the full workspace after every evaluated round
+                              #   to a hidden ref refs/sparra/snapshots/<run>/<item>/r<N> (HEAD/branch/
+                              #   index/worktree untouched) and, when an item ends failed (rounds
+                              #   exhausted) or budget_exceeded, restore the BEST round's snapshot
+                              #   (ownership-gated like the pivot reset, minus git.autoCommit) — the item
+                              #   ends holding its best attempt, not its last. Refs are pruned once an
+                              #   accepted item is committed, and by `sparra clean --yes` / `finish
+                              #   --teardown`. false = no snapshots, no refs, no restore. See build-loop.md
   extraReadDirs: []           # extra dirs the build may READ (e.g. ["~/.cache/models"]) — for big
                               # assets you don't want in git; pre-stage once, no commit, no network
 
@@ -444,7 +452,8 @@ your-project/
    ├─ interactive/<run>/<item>/  # human-in-the-loop steering folders (`build --step`):
    │                   #   pause.md (redacted), decision.json, feedback.md — see build-loop.md
    ├─ reports/<run>/<item>.stop.md  # STOP REPORT — a terminal non-pass BUILD item's structured
-   │                   #   halt record (stop reason + tripped cap/value, best score+round, spend,
+   │                   #   halt record (stop reason + tripped cap/value, best score+round, which
+   │                   #   round's code the workspace holds after the best-round ratchet, spend,
    │                   #   artifact location, unresolved blocking + failed assertions, next action).
    │                   #   Holdout-safe (redacted Verdict fields only); absent for accepted items.
    │                   #   Conduct's equivalent lives at conduct/<run>/<unit>/stop.md.
@@ -461,10 +470,19 @@ your-project/
    ├─ traces/<run>/    # full transcripts per role, as markdown
    ├─ runs/            # batch summaries + per-item ATTEMPT LEDGER:
    │  └─ <run>/<item>/attempts.jsonl  # append-only per-round record (round, kind initial/patch/pivot,
-   │                   #   decision, score/verdict, redacted reason, cost, lineage) — reconstructable
+   │                   #   decision, score/verdict, redacted reason, cost, lineage, snapshotRef +
+   │                   #   the terminal record's best-round `restore`) — reconstructable
    │                   #   attempt history; inspect with `sparra status --attempts`
    └─ cycles/<n-slug>/ # archived past plan→build cycles (PLAN, HOLDOUT, contracts, verdicts, …) — see `sparra new` / `sparra finish`
 ```
+
+**Git refs (outside `.sparra/`).** The best-round ratchet (`build.roundSnapshots`) stores one commit
+per evaluated round under the hidden, Sparra-owned ref namespace
+**`refs/sparra/snapshots/<runId>/<itemId>/r<N>`** — in the repo's shared ref store (visible from every
+worktree), never on a branch, never pushed by a plain `git push`. List them with
+`git for-each-ref refs/sparra/snapshots`; read one with `git show <ref>:<path>`. They are pruned per
+item once it is committed, and wholesale by `sparra clean --yes` / `sparra finish --teardown`; Sparra
+never writes or deletes any ref outside this namespace.
 
 ### Durable vs. volatile `.sparra/` (sharing config across machines)
 

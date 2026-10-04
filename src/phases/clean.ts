@@ -10,6 +10,7 @@ import {
   defaultBranch,
   currentBranch,
 } from "../util/git.ts";
+import { listSnapshotRefs, pruneSnapshotRefs, type PruneResult } from "../build/snapshot.ts";
 
 /** Read+side-effecting git seam so `clean` is testable with NO live git calls. */
 export interface CleanDeps {
@@ -20,6 +21,10 @@ export interface CleanDeps {
   deleteBranch: typeof deleteBranch;
   defaultBranch: typeof defaultBranch;
   currentBranch: typeof currentBranch;
+  /** Every best-round ratchet snapshot ref (`refs/sparra/snapshots/**` only). */
+  listSnapshotRefs: (dir: string) => string[];
+  /** Delete every `refs/sparra/snapshots/**` ref — never any ref outside that namespace. */
+  pruneSnapshotRefs: (dir: string) => PruneResult;
 }
 
 const defaultDeps: CleanDeps = {
@@ -30,6 +35,8 @@ const defaultDeps: CleanDeps = {
   deleteBranch,
   defaultBranch,
   currentBranch,
+  listSnapshotRefs: (dir) => listSnapshotRefs(dir),
+  pruneSnapshotRefs: (dir) => pruneSnapshotRefs(dir),
 };
 
 export interface CleanOpts {
@@ -54,10 +61,15 @@ export interface CleanResult {
   deletedBranches: string[];
   /** Unmerged candidate branches skipped because `--force` was absent. */
   skipped: string[];
+  /** Best-round ratchet snapshot refs found (`refs/sparra/snapshots/**`). */
+  snapshotRefs: string[];
+  /** Snapshot refs actually deleted (only in `--yes` mode). */
+  deletedSnapshotRefs: string[];
 }
 
 /**
- * Prune stale Sparra git worktrees + branches left behind by finished/abandoned runs.
+ * Prune stale Sparra git worktrees + branches left behind by finished/abandoned runs, plus the
+ * build loop's best-round ratchet snapshot refs (`refs/sparra/snapshots/**` — never any other ref).
  *
  * Safety invariants (enforced in code, not just docs): never removes the main checkout
  * (`ctx.root`); never deletes the default branch or the currently checked-out branch; never
@@ -95,6 +107,8 @@ export async function cmdClean(
   }
   // Unmerged branches are deletable ONLY with --force; otherwise they are skipped.
   const skipped = opts.force ? [] : [...unmergedBranches];
+  // Best-round ratchet snapshot refs (hidden; shared by every worktree of the repo).
+  const snapshotRefs = d.listSnapshotRefs(ctx.root);
 
   const result: CleanResult = {
     dryRun: !opts.yes,
@@ -104,12 +118,14 @@ export async function cmdClean(
     removedWorktrees: [],
     deletedBranches: [],
     skipped,
+    snapshotRefs,
+    deletedSnapshotRefs: [],
   };
 
   // ── Preview (default): report what WOULD happen and touch nothing. ──
   if (!opts.yes) {
-    if (!worktrees.length && !mergedBranches.length && !unmergedBranches.length) {
-      info("No stale Sparra worktrees or branches to prune.");
+    if (!worktrees.length && !mergedBranches.length && !unmergedBranches.length && !snapshotRefs.length) {
+      info("No stale Sparra worktrees, branches or snapshot refs to prune.");
       return result;
     }
     info("Dry run — nothing removed. Re-run with --yes to act.");
@@ -119,6 +135,7 @@ export async function cmdClean(
       if (opts.force) detail(`would delete branch ${b} (unmerged, --force)`);
       else warn(`would SKIP branch ${b} (unmerged — re-run with --force to delete)`);
     }
+    for (const r of snapshotRefs) detail(`would delete snapshot ref ${r}`);
     return result;
   }
 
@@ -156,7 +173,18 @@ export async function cmdClean(
     }
   }
 
-  if (!result.removedWorktrees.length && !result.deletedBranches.length) {
+  // Snapshot refs: only the `refs/sparra/snapshots/**` namespace, never any other ref.
+  if (snapshotRefs.length) {
+    const pr = d.pruneSnapshotRefs(ctx.root);
+    if (pr.ok) {
+      result.deletedSnapshotRefs = pr.deleted;
+      ok(`Deleted ${pr.deleted.length} snapshot ref(s) under refs/sparra/snapshots/.`);
+    } else {
+      warn(`Could not delete snapshot refs (${pr.reason}).`);
+    }
+  }
+
+  if (!result.removedWorktrees.length && !result.deletedBranches.length && !result.deletedSnapshotRefs.length) {
     info("Nothing to prune.");
   }
   return result;

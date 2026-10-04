@@ -419,6 +419,8 @@ async function finalizeUnit(entry: UnitStateEntry, f: UnitFinalization, rc: Unit
     reason: conductStopReason(f, rc.maxRounds),
     bestScore: facts.bestScore ?? "unknown",
     bestRound: facts.bestRound ?? "unknown",
+    // The best-round ratchet is build-loop only (conduct follow-up) — conduct doesn't track it.
+    workspaceRound: "unknown",
     rounds: f.rounds.length,
     pivots: facts.pivots,
     costUsd: entry.cost ?? "unknown",
