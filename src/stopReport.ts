@@ -19,6 +19,9 @@ import type { AssertionId } from "./build/types.ts";
  * fields already redacted by `src/build/evaluate.ts` / the runner, redacted `ParentSummary` fields,
  * and state counters. Never raw evaluator output, traces, or holdout text.
  *
+ * A RUN-cap stop (`build.maxBudgetUsdPerRun` / `build.maxWallClockMinutesPerRun`) additionally writes a
+ * run-level summary (`renderRunStopReport` / `writeRunStopReport` → `reports/<runId>/run.stop.md`).
+ *
  * Best-effort: {@link writeStopReport} never throws to its caller and never mutates the underlying
  * outcome. A write failure warns (naming the failed path) and reports `written: false`, so no caller
  * ever falsely claims the artifact exists.
@@ -168,6 +171,95 @@ export async function writeStopReport(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     warnFn(`stop report NOT written for ${opts.input.id} at ${opts.filePath}: ${msg}`);
+    return { written: false };
+  }
+}
+
+// ── Run-level stop summary ────────────────────────────────────────────────────────────────────────
+
+/** A completed (passed) item in the run stop summary. `pendingSteps` is set only for the item the run
+ *  stopped AFTER accepting (a run cap tripped during its post-accept work): the acceptance steps a
+ *  resume still has to finish (e.g. `commit`, `memory`). */
+export interface RunStopCompletedItem {
+  id: string;
+  pendingSteps?: string[];
+}
+
+export interface RunStopReportInput {
+  runId: string;
+  /** The run cap knob that stopped the build (`build.maxBudgetUsdPerRun` / `build.maxWallClockMinutesPerRun`). */
+  cap: string;
+  /** Its configured value (USD or minutes). */
+  capValue: number;
+  /** The checkpoint phase it tripped at (`generate`, `evaluate`, `post-accept:measure`, …). */
+  haltedAt: string;
+  /** Total run spend (USD) and active wall-clock (ms) — from persisted state, cumulative across resumes. */
+  spentUsd: number;
+  elapsedMs: number;
+  completed: RunStopCompletedItem[];
+  /** The item halted `budget_exceeded` by the run cap (absent when the run stopped after accepting one). */
+  halted?: { id: string; stopReportPath?: string };
+  /** Items never started — still `pending`, resumable. */
+  untouched: string[];
+  /** Other terminal non-pass items (`failed` / `blocked` / `abandoned` / an earlier `budget_exceeded`). */
+  otherTerminal: { id: string; status: string }[];
+  nextAction: string;
+}
+
+/** Whole minutes for a summary line (`7m`); non-finite → `0m`. */
+export function formatMinutes(ms: number): string {
+  return `${Number.isFinite(ms) ? Math.round(Math.max(0, ms) / 60_000) : 0}m`;
+}
+
+function capValueText(cap: string, value: number): string {
+  return cap.includes("Usd") ? `$${value}` : `${value} min`;
+}
+
+/** Render the run stop summary to Markdown. Pure — no I/O, no clock. */
+export function renderRunStopReport(input: RunStopReportInput): string {
+  const list = (lines: string[]) => (lines.length ? lines.join("\n") : "_none_");
+  const completed = list(
+    input.completed.map((c) =>
+      c.pendingSteps
+        ? `- ${c.id} — passed; the run stopped after accepting it (acceptance steps still pending: ${c.pendingSteps.join(", ") || "none"} — \`sparra build\` finishes them)`
+        : `- ${c.id}`
+    )
+  );
+  const halted = input.halted
+    ? `- ${input.halted.id} — budget_exceeded${input.halted.stopReportPath ? ` (stop report: \`${input.halted.stopReportPath}\`)` : ""}`
+    : "_none — the run stopped after accepting an item (see Completed)_";
+  return (
+    `# Run stop report — ${input.runId}\n\n` +
+    `- **Stopped by run cap:** ${input.cap} = ${capValueText(input.cap, input.capValue)}\n` +
+    `- **Tripped at checkpoint:** ${input.haltedAt}\n` +
+    `- **Total spend:** $${(Number.isFinite(input.spentUsd) ? input.spentUsd : 0).toFixed(3)}\n` +
+    `- **Total active wall-clock:** ${formatMinutes(input.elapsedMs)}\n\n` +
+    `## Completed (passed)\n${completed}\n\n` +
+    `## Halted item\n${halted}\n\n` +
+    `## Untouched (pending — resumable)\n${list(input.untouched.map((id) => `- ${id}`))}\n\n` +
+    `## Other terminal items\n${list(input.otherTerminal.map((o) => `- ${o.id} — ${o.status}`))}\n\n` +
+    `## Next action\n${input.nextAction}\n`
+  );
+}
+
+export interface WriteRunStopReportOptions {
+  filePath: string;
+  input: RunStopReportInput;
+  warn?: (msg: string) => void;
+  writeFile?: (filePath: string, content: string) => Promise<void>;
+}
+
+/** Write the run stop summary, best-effort — same never-throw contract as {@link writeStopReport}. */
+export async function writeRunStopReport(
+  opts: WriteRunStopReportOptions,
+): Promise<{ written: boolean; path?: string }> {
+  const warnFn = opts.warn ?? defaultWarn;
+  try {
+    await (opts.writeFile ?? defaultWriteFile)(opts.filePath, renderRunStopReport(opts.input));
+    return { written: true, path: opts.filePath };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    warnFn(`run stop report NOT written for ${opts.input.runId} at ${opts.filePath}: ${msg}`);
     return { written: false };
   }
 }

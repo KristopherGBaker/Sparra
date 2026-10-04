@@ -150,10 +150,16 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   trivial items to a local model. Roles: orienter, planner, decomposer, prototyper,
   contractGenerator, contractEvaluator, generator, evaluator, evaluatorSecond, reviewer, reflector.
 - **`build.maxBudgetUsdPerItem` / `maxTokensPerItem` / `zeroCostTokenCap`** — per-item spend caps;
-  crossing halts the item `BUDGET_EXCEEDED` and the run continues (`0` = no cap). `zeroCostTokenCap`
+  crossing halts the item `BUDGET_EXCEEDED`, and the build proceeds unless a run cap also tripped
+  (`0` = no cap). `zeroCostTokenCap`
   is the fallback when the USD cap is active but cost reports `$0`/unknown. The USD cap is a
   **pre-re-ask** ceiling: a cap death that forfeited its report adds one bounded recovery turn
   (≤ **$4**), so size for `cap + min($4, cap)` (`build.jsonReask: false` makes it absolute).
+- **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
+  run-level caps (all `0` = off): total USD per runId (cumulative across resumes) and ACTIVE
+  wall-clock minutes per item / per run (autoRestart waits count). An item wall-clock trip acts like
+  the per-item USD cap; a RUN cap halts the in-flight item, leaves the rest `pending`, stops with
+  `BUILD STOPPED — run cap` + `.sparra/reports/<run>/run.stop.md`; raise it and `sparra build` resumes.
 - **`build.maxTurnsPerSession`** — per-session turn cap (default 80); `role run`/`eval --max-turns`
   and MCP `run_role`'s `maxTurns` override it per call.
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`.
@@ -279,7 +285,8 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   most build/test gates come back UN-RUN (83% of past verdicts vs 3%); the runner warns when it's missing.
 - **Budgets on a subscription/Codex**: use `maxTokensPerItem`; `zeroCostTokenCap` is only the
   fallback when USD is active but cost is `$0`/unknown and `maxTokensPerItem` is off.
-- **`BUDGET_EXCEEDED` ≠ crash** — the item halts, the run continues to the next item.
+- **`BUDGET_EXCEEDED` ≠ crash** — the item halts; the build proceeds to the next item unless a run cap
+  (`maxBudgetUsdPerRun` / `maxWallClockMinutesPerRun`) stopped it (`BUILD STOPPED — run cap`, resumable).
 - **Contracts are proportionate**: a handful of *observable product-behavior* assertions,
   scaled to the item — not build-setting/toolchain trivia. Over-spec is a review failure too.
 - **The evaluator won't pass a flaky artifact.** An intermittently-failing required check is

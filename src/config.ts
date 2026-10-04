@@ -282,8 +282,9 @@ export interface SparraConfig {
     assertionEscalateAfter: number;
     /**
      * Per-item cumulative USD budget guard. The loop "starts closed": when an
-     * item's accumulated cost crosses this cap it halts as BUDGET_EXCEEDED and the
-     * run moves on to the next item. Set to 0 to explicitly opt out (no cap).
+     * item's accumulated cost crosses this cap it halts as BUDGET_EXCEEDED and — unless a
+     * run cap (`maxBudgetUsdPerRun` / `maxWallClockMinutesPerRun`) tripped at the same
+     * checkpoint — the build proceeds to the next item. Set to 0 to explicitly opt out (no cap).
      *
      * NOTE: total_cost_usd is a notional figure (tokens × list price). On a
      * subscription you're billed in tokens against rate limits, not USD, so this
@@ -301,6 +302,30 @@ export interface SparraConfig {
      * zero/unknown, and `maxTokensPerItem` is off. Same convention: 0 = no fallback cap.
      */
     zeroCostTokenCap: number;
+    /**
+     * Run-level cumulative USD budget: the total spend across ALL items of one `sparra build`
+     * run (summed from the persisted per-item `costUsd`, so a resumed run counts the prior spend
+     * of the same runId). Checked at every per-item budget checkpoint; when it trips, the item in
+     * flight halts BUDGET_EXCEEDED (or, if already accepted, stays passed), the remaining items
+     * stay pending, and the run STOPS with `.sparra/reports/<runId>/run.stop.md`. Raise it and
+     * re-run `sparra build` to resume. 0 = no cap (default).
+     */
+    maxBudgetUsdPerRun: number;
+    /**
+     * Per-item ACTIVE wall-clock cap in minutes (contract negotiation, rounds, and post-accept
+     * work; cumulative across resumes). Behaves like `maxBudgetUsdPerItem`: crossing it before
+     * acceptance halts the item BUDGET_EXCEEDED; crossing it during post-accept work keeps the
+     * accepted item passed and records the trip. Time spent waiting out a provider limit
+     * (`autoRestart`) COUNTS. 0 = no cap (default).
+     */
+    maxWallClockMinutesPerItem: number;
+    /**
+     * Run-level ACTIVE wall-clock cap in minutes for one runId — cumulative across resumes, the
+     * idle gap between processes NOT counted, reset when a new runId is minted (`--fresh` / first
+     * run). Time spent waiting out a provider limit (`autoRestart`) COUNTS. Trips like
+     * `maxBudgetUsdPerRun` (the run stops; remaining items stay pending). 0 = no cap (default).
+     */
+    maxWallClockMinutesPerRun: number;
     /**
      * Environment variables injected into build execution surfaces: agent SDK sessions,
      * evaluator exercise commands, and harness verify/measure commands. Values must be strings.
@@ -771,6 +796,10 @@ export function defaultConfig(): SparraConfig {
       maxBudgetUsdPerItem: 5,
       maxTokensPerItem: 0,
       zeroCostTokenCap: 0,
+      // Run-level caps (total USD per runId; item/run active wall-clock minutes) — off by default.
+      maxBudgetUsdPerRun: 0,
+      maxWallClockMinutesPerItem: 0,
+      maxWallClockMinutesPerRun: 0,
       // Off by default: opting in lets an unattended build sleep for hours waiting out a limit.
       autoRestart: { enabled: false, maxWaitSec: 21600, pollSec: 300, maxRestarts: 20 },
       env: {},

@@ -160,6 +160,31 @@ describe("build.zeroCostTokenCap knob", () => {
   });
 });
 
+describe("run-level budget knobs (maxBudgetUsdPerRun / maxWallClockMinutesPer{Item,Run})", () => {
+  it("default to 0 (off)", () => {
+    const b = defaultConfig().build;
+    expect(b.maxBudgetUsdPerRun).toBe(0);
+    expect(b.maxWallClockMinutesPerItem).toBe(0);
+    expect(b.maxWallClockMinutesPerRun).toBe(0);
+  });
+
+  it("an old config that lacks them deep-merges to 0 and keeps its own per-item caps", () => {
+    const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { maxBudgetUsdPerItem: 5, maxTokensPerItem: 1000 } });
+    expect(merged.build.maxBudgetUsdPerRun).toBe(0);
+    expect(merged.build.maxWallClockMinutesPerItem).toBe(0);
+    expect(merged.build.maxWallClockMinutesPerRun).toBe(0);
+    expect(merged.build.maxBudgetUsdPerItem).toBe(5);
+    expect(merged.build.maxTokensPerItem).toBe(1000);
+  });
+
+  it("an override sets each knob without disturbing its siblings", () => {
+    const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { maxBudgetUsdPerRun: 40, maxWallClockMinutesPerRun: 240 } });
+    expect(merged.build.maxBudgetUsdPerRun).toBe(40);
+    expect(merged.build.maxWallClockMinutesPerRun).toBe(240);
+    expect(merged.build.maxWallClockMinutesPerItem).toBe(0);
+  });
+});
+
 describe("build.assertionEscalateAfter knob (U2)", () => {
   it("defaults to 2", () => {
     expect(defaultConfig().build.assertionEscalateAfter).toBe(2);

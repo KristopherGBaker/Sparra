@@ -90,11 +90,22 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   no file bodies. Omitted → the head-slice (unchanged). Editable in `items.json`. See `docs/build-loop.md`.
 - **`build.maxBudgetUsdPerItem` / `maxTokensPerItem` / `zeroCostTokenCap`** — per-item caps (the USD
   cap is **pre-re-ask**: a capped run may add one ≤ $4 recovery turn — size for `cap + min($4, cap)`);
-  crossing USD/tokens halts the item `BUDGET_EXCEEDED` and the run continues. `0` = no cap.
+  crossing USD/tokens halts the item `BUDGET_EXCEEDED`; the build proceeds unless a run cap also
+  tripped. `0` = no cap.
   `zeroCostTokenCap` applies only when the USD cap is active, cost reports zero/unknown, and
   `maxTokensPerItem` is off. The standalone role surfaces override the USD cap per call:
   `run_role`'s `maxBudgetUsd` / `role run`/`eval`'s `--budget <usd>` (omit = config cap;
   `0` = unlimited).
+- **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
+  run-level caps, all default `0` (off). `maxBudgetUsdPerRun` = total USD across one run's items
+  (resumes count the same runId's prior spend). The wall-clock caps count ACTIVE minutes (idle gap
+  between processes excluded; cumulative across resumes; the run total resets on a new runId) and
+  INCLUDE autoRestart provider-limit waits. Checked at every budget checkpoint incl. contract
+  negotiation, a passing grade and post-accept reconcile/measure/commit. Item wall-clock behaves like
+  the per-item USD cap (post-accept trip: item stays passed, warned + noted). A RUN cap halts the
+  in-flight item (or, post-accept, leaves it passed with steps pending), keeps untouched items
+  `pending`, outranks any interactive pause, prints `BUILD STOPPED — run cap`, writes
+  `.sparra/reports/<run>/run.stop.md`; raise the cap and `sparra build` resumes.
 - **`build.maxTurnsPerSession`** — the per-session turn cap (default 80). `role run`/`eval`'s
   `--max-turns <n>` and MCP `run_role`'s `maxTurns` both override it per call (positive integer;
   omit/invalid = config default — no `0` = unlimited). So an MCP conductor can pre-size a

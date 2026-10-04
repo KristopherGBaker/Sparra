@@ -52,6 +52,9 @@ export interface ItemState {
   costUsd?: number;
   /** Cumulative tokens spent on this item across all rounds (feeds the token budget guard). */
   tokensUsed?: number;
+  /** ACTIVE wall-clock ms spent on this item (contract, rounds, provider-limit waits, post-accept
+   *  work), cumulative across resumes — feeds `build.maxWallClockMinutesPerItem`. Additive. */
+  elapsedMs?: number;
   generatorSessionId?: string;
   /** Backend the stored generatorSessionId belongs to — a session id isn't portable across
    *  providers, so on a fallback to another backend we must start fresh, not resume. */
@@ -114,6 +117,28 @@ export interface ItemState {
   };
 }
 
+/** The run-level cap knobs (`build.*`) that can stop a whole `sparra build` run. */
+export type RunCapKnob = "build.maxBudgetUsdPerRun" | "build.maxWallClockMinutesPerRun";
+
+/** Why and where a run cap stopped the build — persisted for `sparra status` + the run stop report. */
+export interface RunStop {
+  cap: RunCapKnob;
+  /** The configured cap value (USD or minutes). */
+  capValue: number;
+  /** The item in flight when the cap tripped. */
+  haltedItem: string;
+  /** `budget_exceeded` = halted before acceptance; `passed` = it tripped during post-accept work. */
+  haltedItemStatus: "budget_exceeded" | "passed";
+  /** The checkpoint phase it tripped at, e.g. `contract` | `generate` | `evaluate` | `review` |
+   *  `post-accept:reconcile` | `post-accept:measure` | `post-accept:commit`. */
+  haltedAt: string;
+  /** Run spend (USD) and active wall-clock (ms) when the run stopped. */
+  spentUsd: number;
+  elapsedMs: number;
+  /** ISO timestamp of the stop. */
+  at: string;
+}
+
 export interface SparraState {
   version: 1;
   mode: Mode;
@@ -156,6 +181,13 @@ export interface SparraState {
     step?: ("contract" | "round" | "commit" | "item")[];
     /** An active checkpoint the build is paused at, awaiting the human (then resume). */
     paused?: { kind: "contract" | "round" | "commit" | "item"; itemId: string; round: number };
+    /** ACTIVE wall-clock ms spent on this runId (provider-limit waits included), cumulative across
+     *  resumes — the idle gap between processes is NOT counted. Reset to 0 whenever a new runId is
+     *  minted. Feeds `build.maxWallClockMinutesPerRun` and the build summary. */
+    runElapsedMs?: number;
+    /** Set when a RUN cap stopped the build (see phases/build.ts); cleared when `sparra build` next
+     *  starts. Drives the "stopped by run cap" line in `sparra status`. */
+    runStop?: RunStop;
   };
   /** Last SDK session id per role, for resume/fork. */
   sessions: Record<string, string>;

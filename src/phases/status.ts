@@ -58,6 +58,20 @@ export function cmdStatus(ctx: Ctx, opts: { attempts?: boolean } = {}): void {
       }
     }
     if (s.build.runId) detail(`run: ${s.build.runId}  traces: ${path.relative(ctx.root, ctx.paths.traceDir(s.build.runId))}`);
+    // A RUN cap stopped the last build — distinct from normal completion; resumable once raised.
+    const rs = s.build.runStop;
+    if (rs) {
+      const untouched = items.filter(([, it]) => it.status === "pending").length;
+      detail(
+        color.yellow(
+          `stopped by run cap: ${rs.cap} (${rs.capValue}) — halted ${rs.haltedItem}; ${untouched} item(s) untouched; re-run \`sparra build\` after raising the cap`
+        )
+      );
+      if (s.build.runId) {
+        const runReport = ctx.paths.runStopReportFile(s.build.runId);
+        if (exists(runReport)) detail(`run stop report: ${path.relative(ctx.root, runReport)}`);
+      }
+    }
     if (s.build.branch) detail(`branch: ${s.build.branch}`);
     // Auto-restart: show a paused build as "waiting", not hung.
     if (s.build.waitingUntil && s.build.waitingUntil > Date.now()) {

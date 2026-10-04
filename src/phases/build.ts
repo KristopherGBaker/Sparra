@@ -2,7 +2,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { Ctx } from "../context.ts";
 import { newRunId } from "../context.ts";
-import type { ItemState } from "../state.ts";
+import type { ItemState, RunCapKnob, RunStop } from "../state.ts";
 import { banner, color, detail, info, ok, step, warn } from "../util/log.ts";
 import { appendText, exists, readText } from "../util/io.ts";
 import { prepareWorkspace, changedFiles, pullUpstream } from "../util/git.ts";
@@ -24,7 +24,16 @@ import { roundOutcomeFromVerdict, selectBestRound } from "../build/bestRound.ts"
 import { recordAttempt, attemptFailure, renderPriorAttempts, APPROACH_CAP } from "../build/attempts.ts";
 import { buildAttemptLedgerPath, recordAttemptLedger, type AttemptKind, type AttemptInput, type WorkspaceRestore } from "../build/attemptLedger.ts";
 import { renderPatchFeedback, renderPivotFeedback, renderBlockedFeedback } from "../build/feedback.ts";
-import { budgetExceeded, tokensExceeded, remainingBudget, costUsdOrZero, zeroCostTokenFallbackExceeded } from "../build/budget.ts";
+import {
+  budgetExceeded,
+  tokensExceeded,
+  remainingBudget,
+  costUsdOrZero,
+  zeroCostTokenFallbackExceeded,
+  runBudgetExceeded,
+  runSpendUsd,
+  wallClockExceeded,
+} from "../build/budget.ts";
 import { waitForLimit } from "../build/autoRestart.ts";
 import { recordDeviations, reconcilePlan } from "../build/reconcile.ts";
 import { measureAcceptedItem, renderMeasureLearning } from "../build/measure.ts";
@@ -50,7 +59,7 @@ import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 import type { AssertionId, Verdict, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import type { RoleConfig } from "../config.ts";
-import { writeStopReport, type StopReportInput, type MaybeNumber } from "../stopReport.ts";
+import { writeStopReport, writeRunStopReport, formatMinutes, type StopReportInput, type MaybeNumber, type RunStopReportInput } from "../stopReport.ts";
 import { readiness, validateDepGraph } from "../build/depGraph.ts";
 
 /** Injectable seams so the build orchestration is testable without the SDK/git. */
@@ -87,6 +96,11 @@ export interface BuildDeps {
   snapshotRound: typeof snapshotRound;
   restoreSnapshot: typeof restoreSnapshot;
   pruneSnapshotRefs: typeof pruneSnapshotRefs;
+  /** Best-effort run stop summary writer (`.sparra/reports/<runId>/run.stop.md`) for a RUN-cap stop. */
+  writeRunStopReport: typeof writeRunStopReport;
+  /** Epoch-ms clock — the ONLY time source for the wall-clock caps' elapsed accounting (injected in
+   *  tests so they never sleep). The provider-limit windows keep their own `Date.now()`. */
+  now: () => number;
 }
 
 const defaultDeps: BuildDeps = {
@@ -113,6 +127,8 @@ const defaultDeps: BuildDeps = {
   snapshotRound,
   restoreSnapshot,
   pruneSnapshotRefs,
+  writeRunStopReport,
+  now: Date.now,
 };
 
 /** Provider account a role runs against — the granularity a rate/usage limit applies to.
@@ -152,12 +168,26 @@ function freshItemState(): ItemState {
   return { status: "pending", round: 0, pivots: 0, criterionFailStreak: {}, costUsd: 0, tokensUsed: 0 };
 }
 
+/** `cmdBuild`'s result. `runCap` is set only when a RUN cap stopped the build (resumable). */
+export interface BuildResult {
+  passed: number;
+  failed: number;
+  budgetExceeded: number;
+  blocked: number;
+  total: number;
+  runId: string;
+  runCap?: { cap: RunCapKnob; haltedItem: string };
+}
+
 export async function cmdBuild(
   ctx: Ctx,
   opts: { fresh?: boolean; only?: string; workspaceOverride?: string; quiet?: boolean; step?: Step[] } = {},
   depOverrides: Partial<BuildDeps> = {}
-): Promise<{ passed: number; failed: number; budgetExceeded: number; blocked: number; total: number; runId: string }> {
+): Promise<BuildResult> {
   const d: BuildDeps = { ...defaultDeps, ...depOverrides };
+  // Active wall-clock accounting starts at process entry — the idle gap since a prior process is
+  // never counted. `foldElapsed` (below) folds each segment into the run + the active item.
+  let segStart = d.now();
   banner("Phase C · AUTONOMOUS BUILD");
   const b = ctx.store.data;
 
@@ -188,7 +218,37 @@ export async function cmdBuild(
     // A fresh run must not inherit a prior run's interactive mode or a stale pause.
     b.build.step = undefined;
     b.build.paused = undefined;
+    // Run wall-clock is per runId: a new run starts from zero (a resume keeps accumulating).
+    b.build.runElapsedMs = 0;
   }
+  // A prior run-cap stop is history once the build runs again (resume after raising the cap).
+  b.build.runStop = undefined;
+
+  // ── Active wall-clock accounting (`build.maxWallClockMinutesPer{Item,Run}`). Time is measured only
+  // via the injectable `d.now`; each fold adds the segment since the last fold to the run total and
+  // to the item in flight, then re-bases — so a provider-limit wait inside a segment COUNTS. ──
+  let activeItem: ItemState | undefined;
+  const foldElapsed = (): void => {
+    const t = d.now();
+    const delta = Number.isFinite(t - segStart) ? Math.max(0, t - segStart) : 0;
+    segStart = t;
+    b.build.runElapsedMs = (b.build.runElapsedMs ?? 0) + delta;
+    if (activeItem) activeItem.elapsedMs = (activeItem.elapsedMs ?? 0) + delta;
+  };
+  // Single exit choke point after the runId exists: fold the segment accrued since the last fold
+  // (idempotent — re-bases `segStart`, so a repeat fold adds only NEW time) and persist, THEN return.
+  // Every post-runId `cmdBuild` return goes through here so no active time is left unsaved.
+  const finish = async (result: BuildResult): Promise<BuildResult> => {
+    foldElapsed();
+    if (b.build.runStop) b.build.runStop.elapsedMs = b.build.runElapsedMs ?? 0;
+    await ctx.store.save();
+    return result;
+  };
+  // Switch which item accrues elapsed time (undefined = between items: run time only).
+  const setActiveItem = (st: ItemState | undefined): void => {
+    foldElapsed();
+    activeItem = st;
+  };
   const runId = b.build.runId!;
   const traceDir = ctx.paths.traceDir(runId);
   await ctx.store.transition("build", true);
@@ -243,7 +303,7 @@ export async function cmdBuild(
   await ctx.store.save();
   if (allItems.length === 0) {
     await ctx.store.transition("done", true);
-    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId };
+    return finish({ passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId });
   }
   // Dependency order: run items topologically (ties keep decomposer order). `decompose` already
   // validated + warned on the graph; re-validating here is silent and only guarantees an acyclic,
@@ -260,7 +320,7 @@ export async function cmdBuild(
       `Item ${b.build.paused.itemId} is paused at an interactive checkpoint — resume it first ` +
         `(\`sparra build\` without --only) or restart with \`sparra build --fresh\`.`
     );
-    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId };
+    return finish({ passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId });
   }
 
   const nextSeq = () => {
@@ -287,6 +347,78 @@ export async function cmdBuild(
     if (zeroCostTokenCap > 0) return `build.zeroCostTokenCap (${zeroCostTokenCap} tokens)`;
     return "no token cap (build.maxTokensPerItem=0, build.zeroCostTokenCap=0)";
   };
+  // ── Run-level + wall-clock caps. ONE check = the per-item USD/token guard ∪ item wall-clock ∪ run
+  // USD ∪ run wall-clock (priority in that order for the halt reason). Every knob 0 = off. The run
+  // spend is summed from PERSISTED item costs, so a resumed runId counts its prior spend. ──
+  const runUsdCap = ctx.config.build.maxBudgetUsdPerRun ?? 0;
+  const itemWallCap = ctx.config.build.maxWallClockMinutesPerItem ?? 0;
+  const runWallCap = ctx.config.build.maxWallClockMinutesPerRun ?? 0;
+  type ItemTrip = { kind: "budget" | "wall" };
+  type RunTrip = { cap: RunCapKnob; capValue: number };
+  const currentRunSpend = (): number => runSpendUsd(Object.values(b.build.items));
+  const capTrips = (s: ItemState): { item?: ItemTrip; run?: RunTrip } => {
+    const item: ItemTrip | undefined = overBudget(s)
+      ? { kind: "budget" }
+      : wallClockExceeded(itemWallCap, s.elapsedMs ?? 0)
+      ? { kind: "wall" }
+      : undefined;
+    const run: RunTrip | undefined = runBudgetExceeded(runUsdCap, currentRunSpend())
+      ? { cap: "build.maxBudgetUsdPerRun", capValue: runUsdCap }
+      : wallClockExceeded(runWallCap, b.build.runElapsedMs ?? 0)
+      ? { cap: "build.maxWallClockMinutesPerRun", capValue: runWallCap }
+      : undefined;
+    return { item, run };
+  };
+  const runCapDesc = (t: RunTrip): string => (t.cap === "build.maxBudgetUsdPerRun" ? `${t.cap} $${t.capValue}` : `${t.cap} ${t.capValue}`);
+  // The tripped cap: what crossed (`which`) + the config KNOB and its configured value (`capDesc`).
+  const describeTrip = (s: ItemState, trip: ItemTrip | RunTrip): { which: string; capDesc: string } => {
+    if ("cap" in trip) {
+      const capDesc = runCapDesc(trip);
+      return trip.cap === "build.maxBudgetUsdPerRun"
+        ? { which: `run spend $${currentRunSpend().toFixed(3)} ≥ ${capDesc}`, capDesc }
+        : { which: `run active wall-clock ${formatMinutes(b.build.runElapsedMs ?? 0)} ≥ ${capDesc} min`, capDesc };
+    }
+    if (trip.kind === "wall") {
+      const capDesc = `build.maxWallClockMinutesPerItem ${itemWallCap}`;
+      return { which: `item active wall-clock ${formatMinutes(s.elapsedMs ?? 0)} ≥ ${capDesc} min`, capDesc };
+    }
+    // The per-item USD/token guard (which one bound, in priority order).
+    if (tokensExceeded(tokenCap, s.tokensUsed ?? 0)) {
+      return { which: `${s.tokensUsed} tokens ≥ cap ${tokenCap}`, capDesc: `build.maxTokensPerItem ${tokenCap}` };
+    }
+    if (overZeroCostFallback(s)) {
+      return {
+        which: `${s.tokensUsed} tokens ≥ build.zeroCostTokenCap ${zeroCostTokenCap} (USD cap ineffective: zero/unknown reported cost)`,
+        capDesc: `build.zeroCostTokenCap ${zeroCostTokenCap}`,
+      };
+    }
+    return { which: `$${(s.costUsd ?? 0).toFixed(3)} ≥ cap $${cap}`, capDesc: `build.maxBudgetUsdPerItem $${cap.toFixed(2)}` };
+  };
+
+  // Set once a RUN cap trips: the in-flight item is terminalized (or, post-accept, stays passed), the
+  // item loop breaks before any interactive pause or the next item, and the run stops resumably.
+  let runCapped = false;
+  const recordRunStop = async (
+    trip: RunTrip,
+    itemId: string,
+    haltedItemStatus: RunStop["haltedItemStatus"],
+    haltedAt: string
+  ): Promise<void> => {
+    runCapped = true;
+    b.build.runStop = {
+      cap: trip.cap,
+      capValue: trip.capValue,
+      haltedItem: itemId,
+      haltedItemStatus,
+      haltedAt,
+      spentUsd: currentRunSpend(),
+      elapsedMs: b.build.runElapsedMs ?? 0,
+      at: stamp(),
+    };
+    warn(`run cap ${runCapDesc(trip)} crossed (during ${haltedAt} of ${itemId}) — stopping the run; untouched items stay pending.`);
+    await ctx.store.save();
+  };
+
   const warnZeroCostUsdIneffective = (itemId: string, s: ItemState): void => {
     if (cap <= 0 || (s.tokensUsed ?? 0) <= 0 || (s.costUsd ?? 0) > 0) return;
     warn(
@@ -543,14 +675,43 @@ export async function cmdBuild(
   // process kill anywhere between "mark passed" and the reconcile/commit/memory side effects can
   // neither LOSE nor DOUBLE them. Each step is guarded by its durable sub-state flag and
   // persisted the instant the flag flips, so a resume re-drives only the unfinished steps.
-  //   "done"   → all side effects resolved
-  //   "paused" → parked at the commit gate (caller sets pausedRun + breaks; resume finishes it) ──
+  //   "done"       → all side effects resolved
+  //   "paused"     → parked at the commit gate (caller sets pausedRun + breaks; resume finishes it)
+  //   "run-capped" → a RUN cap tripped at a post-accept checkpoint: the item stays passed with its
+  //                  completed step flags, NO pause is written; the caller must skip the item gate
+  //                  and break the item loop (a resume re-drives only the unfinished steps) ──
+  // Post-accept cap checkpoint (after each cost/time-producing acceptance step, BEFORE the next one
+  // and before any commit-gate pause). An ITEM cap here never un-accepts: it is recorded (warn + one
+  // memory note) and acceptance continues. A RUN cap stops the run → true.
+  const postAcceptNoted = new Set<string>();
+  const postAcceptCheck = async (st: ItemState, item: WorkItem, phase: string): Promise<boolean> => {
+    foldElapsed();
+    await ctx.store.save();
+    const trips = capTrips(st);
+    if (trips.item && !postAcceptNoted.has(item.id)) {
+      postAcceptNoted.add(item.id);
+      const { capDesc } = describeTrip(st, trips.item);
+      warn(`${item.id}: ${capDesc} crossed during post-accept (${phase}) — already accepted, stays passed.`);
+      await d.appendLearning(ctx.paths, {
+        item: item.id,
+        kind: "note",
+        detail: `${capDesc} crossed during post-accept (${phase}) — already accepted, stays passed ($${(st.costUsd ?? 0).toFixed(3)}, ${formatMinutes(st.elapsedMs ?? 0)} active).`,
+        at: stamp(),
+      });
+    }
+    if (trips.run) {
+      await recordRunStop(trips.run, item.id, "passed", phase);
+      return true;
+    }
+    return false;
+  };
+
   const finishAcceptance = async (
     st: ItemState,
     item: WorkItem,
     deviations: Deviation[],
     opts: { overrideReason?: string; memoryDetail?: string } = {}
-  ): Promise<"done" | "paused"> => {
+  ): Promise<"done" | "paused" | "run-capped"> => {
     // Mark passed + open the acceptance ledger ATOMICALLY: a crash anywhere after this save is
     // recoverable (status="passed" with an incomplete ledger drives the top-of-loop resume).
     if (st.status !== "passed" || !st.acceptance) {
@@ -572,6 +733,9 @@ export async function cmdBuild(
       acc.reconciled = true;
       await ctx.store.save();
     }
+    // Checked even when reconcile already ran in an earlier process, so a resume that re-enters with
+    // a run cap still exhausted stops here — never at the commit gate below.
+    if (await postAcceptCheck(st, item, "post-accept:reconcile")) return "run-capped";
 
     // 1.5) measure — OPTIONAL, config-gated, exactly once (guarded by `!acc.measured`), positioned
     //      AFTER reconcile and BEFORE the commit. NON-BLOCKING by design: it never changes `status`
@@ -599,6 +763,7 @@ export async function cmdBuild(
       }
       acc.measured = true;
       await ctx.store.save();
+      if (await postAcceptCheck(st, item, "post-accept:measure")) return "run-capped";
     }
 
     // 2) commit — resolved exactly once (committed | human-skipped | N/A).
@@ -617,7 +782,8 @@ export async function cmdBuild(
       }
       // Resolve: gate off → commit (when autoCommit); gate on → honour the human's commit/skip.
       const decision = parked ? await readCommitDecision(ctx, runId, item.id) : "commit";
-      if (decision === "commit" && autoCommit) {
+      const commitRuns = decision === "commit" && autoCommit;
+      if (commitRuns) {
         const cr = await d.commitItem(ctx, { item, deviations, runId, workspaceDir, traceDir, traceSeq: nextSeq() });
         detail(cr.commits ? `committed ${item.id} (${cr.commits} commit${cr.commits > 1 ? "s" : ""}) → ${b.build.branch}` : `commit skipped (${item.id})`);
         // Ratchet cleanup ONLY after an actual commit — an uncommitted/skipped accept keeps its
@@ -635,6 +801,7 @@ export async function cmdBuild(
       // NET effect across the crash is therefore exactly one commit object, never two.
       acc.committed = true;
       await ctx.store.save();
+      if (commitRuns && (await postAcceptCheck(st, item, "post-accept:commit"))) return "run-capped";
     }
 
     // 3) memory (exactly once). The flag alone can't guarantee this: a crash AFTER the append but
@@ -655,18 +822,20 @@ export async function cmdBuild(
 
   // Accept an item on a human decision (--step mode): drive the idempotent finisher (reconcile →
   // commit → memory). Mirrors the autonomous accept minus the review gate — the human IS the gate
-  // here. Returns "commit-paused" when the commit gate deferred the commit (the caller must break).
+  // here. Returns "commit-paused" when the commit gate deferred the commit, or "run-capped" when a run
+  // cap tripped during post-accept work (either way the caller must break, without the item gate).
   const acceptItem = async (
     st: ItemState,
     item: WorkItem,
     deviations: Deviation[],
     overrideReason?: string
-  ): Promise<"done" | "commit-paused"> => {
+  ): Promise<"done" | "commit-paused" | "run-capped"> => {
     const memoryDetail = overrideReason
       ? `human-accepted round ${st.round} OVERRIDING evaluator (score ${st.lastScore ?? 0}): ${overrideReason}`
       : `human-accepted round ${st.round} (score ${st.lastScore ?? 0}).`;
     const res = await finishAcceptance(st, item, deviations, { overrideReason, memoryDetail });
     ok(`${item.id} accepted by human${overrideReason ? " (override)" : ""} in round ${st.round}.`);
+    if (res === "run-capped") return "run-capped";
     if (res === "paused") {
       info(`${item.id}: paused before commit — review ${pauseDirRel(ctx, runId, item.id)}/pause.md, then \`sparra build\`.`);
       return "commit-paused";
@@ -715,6 +884,7 @@ export async function cmdBuild(
   };
 
   for (const item of items) {
+    setActiveItem(undefined); // close the previous item's elapsed segment (between items = run time only)
     const st = (b.build.items[item.id] ??= freshItemState());
     if (st.costUsd == null) st.costUsd = 0;
     if (st.tokensUsed == null) st.tokensUsed = 0;
@@ -726,8 +896,10 @@ export async function cmdBuild(
     // remaining effects here via the idempotent finisher; each runs exactly once. (A legacy
     // passed item predating the ledger has no `acceptance` and is treated as already-finished.) ──
     if (st.status === "passed" && st.acceptance && !acceptanceComplete(st.acceptance)) {
+      setActiveItem(st); // post-accept work counts toward the item's wall-clock too
       const res = await finishAcceptance(st, item, (st.lastDeviations ?? []) as Deviation[], { memoryDetail: passedDetail(st) });
       if (res === "paused") { pausedRun = true; break; } // still waiting on the commit gate
+      if (res === "run-capped") break; // a run cap outranks every interactive pause
       // The item is already passed — fall through to the item gate, then the passed-skip.
       if (await maybeItemGate(item, st)) { pausedRun = true; break; }
     }
@@ -790,6 +962,8 @@ export async function cmdBuild(
       }
     }
     b.build.currentItem = item.id;
+    // The item's elapsed segment starts HERE — before contract negotiation, so contract time counts.
+    setActiveItem(st);
 
     // ── Attempt ledger (U1): the durable, append-only per-round record of what was tried, what it
     // scored, and what the loop decided AFTER grading — with reconstructable lineage (patch descends
@@ -838,15 +1012,13 @@ export async function cmdBuild(
       detail(`${item.id} → local generator (${genRole.model}${genRole.baseUrl ? ` @ ${genRole.baseUrl}` : ""}).`);
     }
 
-    // Halt this item (not the run) when its accumulated cost OR tokens cross the cap.
-    const haltOnBudget = async (phase: string): Promise<void> => {
+    // The ONE terminal handler for a cap halt — per-item USD/token/wall-clock AND run caps alike:
+    // status budget_exceeded, memory line, best-round restore (U3 ratchet), ledger `budget-halt`, stop
+    // report. `trip` names the cap that bound; only the reason / next-action text differ by cap.
+    const haltOnBudget = async (phase: string, trip: ItemTrip | RunTrip = { kind: "budget" }): Promise<void> => {
       st.status = "budget_exceeded";
       await ctx.store.save();
-      const which = tokensExceeded(tokenCap, st.tokensUsed ?? 0)
-        ? `${st.tokensUsed} tokens ≥ cap ${tokenCap}`
-        : overZeroCostFallback(st)
-        ? `${st.tokensUsed} tokens ≥ build.zeroCostTokenCap ${zeroCostTokenCap} (USD cap ineffective: zero/unknown reported cost)`
-        : `$${(st.costUsd ?? 0).toFixed(3)} ≥ cap $${cap}`;
+      const { which, capDesc } = describeTrip(st, trip);
       warn(`${item.id} halted on budget: ${which} (during ${phase}).`);
       await d.appendLearning(ctx.paths, {
         item: item.id,
@@ -871,18 +1043,30 @@ export async function cmdBuild(
         reason: `budget halt (${phase}): ${which}`,
         cost: st.costUsd ?? null,
       });
-      // The tripped cap's config KNOB + its configured value (which one bound, in priority order).
-      const capDesc = tokensExceeded(tokenCap, st.tokensUsed ?? 0)
-        ? `build.maxTokensPerItem ${tokenCap}`
-        : overZeroCostFallback(st)
-        ? `build.zeroCostTokenCap ${zeroCostTokenCap}`
-        : `build.maxBudgetUsdPerItem $${cap.toFixed(2)}`;
+      const knob = capDesc.split(" ")[0];
       await writeBuildStop(st, item, {
         outcome: "budget_exceeded",
         reason: `${which} — crossed cap ${capDesc} (during ${phase})`,
-        nextAction: `Resume with a raised cap (${capDesc.split(" ")[0]}), or split the item into smaller pieces.`,
+        nextAction:
+          "cap" in trip
+            ? `Raise ${knob} (currently ${capDesc.slice(knob!.length + 1)}) and re-run \`sparra build\` — it resumes the untouched items; this item stays budget_exceeded on resume. Run stop summary (when written): ${path.relative(ctx.root, ctx.paths.runStopReportFile(runId))}.`
+            : `Resume with a raised cap (${knob}), or split the item into smaller pieces.`,
         workspace: settled.workspace,
       });
+    };
+
+    // ── The single cap checkpoint, run after EVERY cost/time-producing operation regardless of its
+    // outcome (a passing grade or clean review that crosses a cap halts, never accepts). Folds the
+    // elapsed segment + persists first. An item cap halts only THIS item; a run cap
+    // halts it through the same handler AND stops the run (`runCapped`). True → caller stops the item. ──
+    const checkCaps = async (phase: string): Promise<boolean> => {
+      foldElapsed();
+      await ctx.store.save();
+      const trips = capTrips(st);
+      if (!trips.item && !trips.run) return false;
+      await haltOnBudget(phase, trips.item ?? trips.run!);
+      if (trips.run) await recordRunStop(trips.run, item.id, "budget_exceeded", phase);
+      return true;
     };
 
     // 1) Negotiate the "done" contract.
@@ -891,6 +1075,16 @@ export async function cmdBuild(
     const contract = await d.negotiateContract(ctx, item, traceDir, nextSeq(), priorLearnings, workspaceDir, undefined, d.execVerifyCommand);
     // negotiateContract advanced the global seq via its own writes; bump our counter past it.
     b.build.traceSeq = (b.build.traceSeq ?? 0) + contract.tracesUsed;
+
+    // Contract negotiation is a cap checkpoint (its wall time + any spend it recorded count) — BEFORE
+    // the contract pause, so a tripped cap never parks the item at an interactive checkpoint.
+    if (await checkCaps("contract")) {
+      if (b.build.paused?.itemId === item.id) b.build.paused = undefined; // the item is terminal now
+      await ctx.store.save();
+      if (runCapped) break;
+      if (await maybeItemGate(item, st)) { pausedRun = true; break; }
+      continue;
+    }
 
     // ── Interactive: CONTRACT checkpoint ──
     if (b.build.paused?.itemId === item.id && b.build.paused.kind === "contract") {
@@ -986,6 +1180,7 @@ export async function cmdBuild(
         });
         const accepted = await acceptItem(st, item, (st.lastDeviations ?? []) as Deviation[], wasFail ? res.reason.trim() : undefined);
         if (accepted === "commit-paused") { pausedRun = true; break; }
+        if (accepted === "run-capped") break; // a run cap outranks the item gate
         if (await maybeItemGate(item, st)) { pausedRun = true; break; }
         continue;
       }
@@ -1036,10 +1231,7 @@ export async function cmdBuild(
     }
 
     while (st.round < ctx.config.build.maxRoundsPerItem) {
-      if (overBudget(st)) {
-        await haltOnBudget("pre-round");
-        break;
-      }
+      if (await checkCaps("pre-round")) break;
       st.round += 1;
       // Attempt-ledger bookkeeping for THIS round: `kind` describes the generation about to run
       // (round 1 = initial; a fresh/pivot restart = pivot; otherwise a patch). `roundEval` is cleared
@@ -1136,9 +1328,17 @@ export async function cmdBuild(
       markTreeUnevaluated(st); // the tree now holds this generation's (not yet evaluated) output
       await ctx.store.save();
 
+      // A limit bounce (incl. an autoRestart WAIT, which counts toward the wall-clock caps) is a cap
+      // checkpoint too; a cap that tripped outranks the provider-limit pause.
       const gl = await onLimit(st, genPick.role, gen.limitHit, `${item.id} generate`);
-      if (gl === "halt") { stopRun = true; break; }
-      if (gl === "retry") continue;
+      if (gl === "halt") {
+        if (!(await checkCaps("generate")) || !runCapped) stopRun = true;
+        break;
+      }
+      if (gl === "retry") {
+        if (await checkCaps("generate")) break;
+        continue;
+      }
 
       // ── Budget-death short-circuit (U1). The generator session died on OUR per-role USD budget
       // cap (`error_max_budget_usd`): the SDK enforces the cap only at turn boundaries, so a
@@ -1154,10 +1354,7 @@ export async function cmdBuild(
       //     a fresh pivot must not re-run the pivot's workspace reset, so clear `fresh` — the reset
       //     already ran this round and the next generation resumes with fresh:false.
       if (gen.hitBudget) {
-        if (overBudget(st)) {
-          await haltOnBudget("generate");
-          break;
-        }
+        if (await checkCaps("generate")) break;
         st.round = Math.max(0, st.round - 1); // a budget death isn't a failed attempt — give the round back
         fresh = false;
         await ctx.store.save();
@@ -1185,10 +1382,7 @@ export async function cmdBuild(
         );
       }
 
-      if (overBudget(st)) {
-        await haltOnBudget("generate");
-        break;
-      }
+      if (await checkCaps("generate")) break;
 
       const dev = await d.recordDeviations(ctx, item, gen.deviations);
 
@@ -1215,6 +1409,7 @@ export async function cmdBuild(
         // A bounce fires ONLY on a real behavioral fail (ran + nonzero + not a usage signature).
         // usage (command broken as written) and unsafe/never-ran are NOT gate failures here.
         const preflightFails = preflightOutcomes.filter((o) => o.ran && classifyExec(o) === "behavioral");
+        if (await checkCaps("preflight")) break; // the verify commands' wall time counts
         if (preflightFails.length) {
           st.preflightBounces = (st.preflightBounces ?? 0) + 1;
           noteFailedRound();
@@ -1275,8 +1470,14 @@ export async function cmdBuild(
       st.tokensUsed = (st.tokensUsed ?? 0) + ev.tokens;
 
       const el = await onLimit(st, evalPick.role, ev.limitHit, `${item.id} evaluate`);
-      if (el === "halt") { stopRun = true; break; }
-      if (el === "retry") continue;
+      if (el === "halt") {
+        if (!(await checkCaps("evaluate")) || !runCapped) stopRun = true;
+        break;
+      }
+      if (el === "retry") {
+        if (await checkCaps("evaluate")) break;
+        continue;
+      }
 
       // The evaluator weighed in this round — clear the consecutive preflight-bounce counter so a
       // LATER generation can preflight-bounce again (the cap is one bounce per evaluator round).
@@ -1327,6 +1528,11 @@ export async function cmdBuild(
         for (const id of claimGap.ids) if (!claimGapIds.includes(id)) claimGapIds.push(id);
       }
 
+      // Post-evaluate cap checkpoint — on a PASS as much as a fail, and before the round pause: an
+      // evaluation that pushes the item/run over a cap halts here (the round is already graded and
+      // snapshotted, so the halt record carries its score and the ratchet can restore the best round).
+      if (await checkCaps("evaluate")) break;
+
       // ── Interactive: ROUND checkpoint — defer accept/pivot/continue to the human ──
       if (steps.has("round")) {
         st.lastEvaluatedRound = st.round;
@@ -1376,6 +1582,7 @@ export async function cmdBuild(
                 )
               ).filter((r) => r.status !== "ok")
             : [];
+        if (reruns > 0 && (await checkCaps("rerun-gate"))) break; // the reruns' wall time counts
         if (rerunBad.length) {
           const holdout = await readHoldout(ctx);
           const describe = (r: (typeof rerunBad)[number]) =>
@@ -1395,10 +1602,7 @@ export async function cmdBuild(
             detail: `round ${st.round}: pass demoted by rerun gate — ${rerunBad.map((r) => `${r.command} (${r.status})`).join("; ").slice(0, 200)}`,
             at: stamp(),
           });
-          if (overBudget(st)) {
-            await haltOnBudget("rerun-gate");
-            break;
-          }
+          if (await checkCaps("rerun-gate")) break;
           if (st.round >= ctx.config.build.maxRoundsPerItem) break;
           // Ledger: the evaluator PASSED but the rerun gate demoted — recorded as continue-patch (NOT
           // accept), carrying the evaluator's own pass verdict + score.
@@ -1456,6 +1660,9 @@ export async function cmdBuild(
             st.costUsd = (st.costUsd ?? 0) + ev2Cost;
             st.tokensUsed = (st.tokensUsed ?? 0) + ev2.tokens;
             await ctx.store.save();
+            // Cap checkpoint on EVERY second-opinion outcome — an agreeing re-grade that crosses a
+            // cap halts; it never proceeds to acceptance.
+            if (await checkCaps("second-opinion")) break;
 
             // Demote ONLY on a REAL fail — a produced `fail` verdict that is NOT a provider limit /
             // true-empty completion (both carry `limitHit` at this boundary), whose exercise wasn't
@@ -1480,10 +1687,7 @@ export async function cmdBuild(
                 detail: `round ${st.round}: second-opinion disagreement — ${ev2.verdict.blocking.slice(0, 3).join("; ").slice(0, 200)}`,
                 at: stamp(),
               });
-              if (overBudget(st)) {
-                await haltOnBudget("second-opinion");
-                break;
-              }
+              if (await checkCaps("second-opinion")) break;
               if (st.round >= ctx.config.build.maxRoundsPerItem) break;
               // Ledger: the primary evaluator PASSED but the independent second opinion demoted —
               // recorded as continue-patch (NOT accept), carrying the primary's pass verdict + score.
@@ -1531,6 +1735,8 @@ export async function cmdBuild(
           st.costUsd = (st.costUsd ?? 0) + reviewCost;
           st.tokensUsed = (st.tokensUsed ?? 0) + review.tokens;
           await ctx.store.save();
+          // Cap checkpoint on EVERY review outcome — a clean review that crosses a cap halts.
+          if (await checkCaps("review")) break;
         }
 
         if (!review || review.blocking.length === 0) {
@@ -1552,7 +1758,7 @@ export async function cmdBuild(
             pausedRun = true;
             break;
           }
-          break;
+          break; // "done", or "run-capped" (runCapped is set → the item loop breaks below, no item gate)
         }
 
         // Behaviorally passing but code review blocked → fail the round with review feedback.
@@ -1564,10 +1770,7 @@ export async function cmdBuild(
           detail: `round ${st.round}: code review blocked — ${review.blocking.slice(0, 3).join("; ").slice(0, 200)}`,
           at: stamp(),
         });
-        if (overBudget(st)) {
-          await haltOnBudget("review");
-          break;
-        }
+        if (await checkCaps("review")) break;
         if (st.round >= ctx.config.build.maxRoundsPerItem) break;
         // Ledger: exercise passed but code review blocked — continue-patch (NOT accept).
         await ledgerEvaluated("continue-patch", `code review blocked: ${review.blocking.slice(0, 3).join("; ")}`);
@@ -1590,10 +1793,7 @@ export async function cmdBuild(
           at: stamp(),
         });
         await ctx.store.save();
-        if (overBudget(st)) {
-          await haltOnBudget("evaluate");
-          break;
-        }
+        if (await checkCaps("evaluate")) break;
         if (st.round >= ctx.config.build.maxRoundsPerItem) break;
         // Ledger: an inconclusive BLOCKED round that continues — no behavioral verdict (null).
         await ledger({
@@ -1624,10 +1824,7 @@ export async function cmdBuild(
           at: stamp(),
         });
         await ctx.store.save();
-        if (overBudget(st)) {
-          await haltOnBudget("evaluate");
-          break;
-        }
+        if (await checkCaps("evaluate")) break;
         if (st.round >= ctx.config.build.maxRoundsPerItem) break;
         // Ledger: an inconclusive ALL-UN-RUN round that continues — no behavioral verdict (null).
         await ledger({
@@ -1651,10 +1848,7 @@ export async function cmdBuild(
       st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict);
       await ctx.store.save();
 
-      if (overBudget(st)) {
-        await haltOnBudget("evaluate");
-        break;
-      }
+      if (await checkCaps("evaluate")) break;
       if (st.round >= ctx.config.build.maxRoundsPerItem) break;
 
       if (decision.pivot) {
@@ -1780,10 +1974,14 @@ export async function cmdBuild(
     }
     await ctx.store.save();
 
+    // A run cap stopped the run on this item: no item gate, no next item.
+    if (runCapped) break;
+
     // ── Interactive: ITEM gate — pause before advancing to the next item (the item just
     // terminalized: passed / failed / budget_exceeded). No pause after the final item. ──
     if (await maybeItemGate(item, st)) { pausedRun = true; break; }
   }
+  setActiveItem(undefined); // close the last item's elapsed segment
 
   // Stopped at the human's request (`item` gate "stop"): stay in phase "build" — NOT done —
   // with no pause set, so a plain `sparra build` resumes from the NEXT item.
@@ -1793,46 +1991,108 @@ export async function cmdBuild(
   const failed = states.filter((s) => s.status === "failed").length;
   const budgetHalted = states.filter((s) => s.status === "budget_exceeded").length;
   const blocked = states.filter((s) => s.status === "blocked").length;
+  // Truthful across resumes: spend + wall-clock come from PERSISTED state, not this process's tally.
+  const runTotalsLine = (): string =>
+    `cumulative $${currentRunSpend().toFixed(3)} · wall-clock ${formatMinutes(b.build.runElapsedMs ?? 0)}`;
+
+  // ── Stopped by a RUN cap: stay in phase "build" (resumable), untouched items stay pending, and a
+  // run stop summary is persisted. Outranks every interactive pause (none was written). ──
+  // (`runCapped` is set inside closures, which defeats TS's flow narrowing — read it as boolean.)
+  if ((runCapped as boolean) && b.build.runStop) {
+    const rs: RunStop = b.build.runStop;
+    rs.spentUsd = currentRunSpend();
+    rs.elapsedMs = b.build.runElapsedMs ?? 0;
+    b.build.currentItem = undefined;
+    // Materialize never-visited items as explicit `pending` entries so state, status and the summary
+    // agree on what remains (a fresh pending state — identical to what a resume would create).
+    for (const it of ordered) b.build.items[it.id] ??= freshItemState();
+    await ctx.store.save();
+
+    const haltedSt = b.build.items[rs.haltedItem];
+    const pendingSteps = (s: ItemState | undefined): string[] => {
+      const a = s?.acceptance ?? {};
+      return [
+        ...(!a.reconciled ? ["reconcile"] : []),
+        ...(!a.measured && ctx.config.measure.enabled && ctx.config.measure.command ? ["measure"] : []),
+        ...(!a.committed ? ["commit"] : []),
+        ...(!a.memoryAppended ? ["memory"] : []),
+      ];
+    };
+    const haltedReport = ctx.paths.stopReportFile(runId, rs.haltedItem);
+    const report: RunStopReportInput = {
+      runId,
+      cap: rs.cap,
+      capValue: rs.capValue,
+      haltedAt: rs.haltedAt,
+      spentUsd: rs.spentUsd,
+      elapsedMs: rs.elapsedMs,
+      completed: ordered
+        .filter((it) => b.build.items[it.id]?.status === "passed")
+        .map((it) =>
+          it.id === rs.haltedItem && rs.haltedItemStatus === "passed" ? { id: it.id, pendingSteps: pendingSteps(haltedSt) } : { id: it.id }
+        ),
+      ...(rs.haltedItemStatus === "budget_exceeded"
+        ? { halted: { id: rs.haltedItem, ...(exists(haltedReport) ? { stopReportPath: path.relative(ctx.root, haltedReport) } : {}) } }
+        : {}),
+      untouched: ordered.filter((it) => b.build.items[it.id]?.status === "pending").map((it) => it.id),
+      otherTerminal: ordered
+        .filter((it) => it.id !== rs.haltedItem)
+        .map((it) => ({ id: it.id, status: b.build.items[it.id]?.status ?? "pending" }))
+        .filter((o) => o.status !== "passed" && o.status !== "pending"),
+      nextAction: `Raise ${rs.cap} (currently ${rs.capValue}) — or set it to 0 — then re-run \`sparra build\`: it resumes the untouched items${
+        rs.haltedItemStatus === "passed" ? ` and finishes ${rs.haltedItem}'s pending acceptance steps` : ""
+      }. Items already budget_exceeded stay so.`,
+    };
+    const written = await d.writeRunStopReport({ filePath: ctx.paths.runStopReportFile(runId), input: report, warn });
+
+    banner("BUILD STOPPED — run cap");
+    warn(
+      `Stopped by ${rs.cap} (${rs.capValue}) during ${rs.haltedAt} of ${rs.haltedItem} — ` +
+        (rs.haltedItemStatus === "passed" ? `the run stopped after accepting it.` : `halted budget_exceeded.`)
+    );
+    ok(
+      `${passed}/${items.length} items passed${failed ? `, ${failed} failed` : ""}${budgetHalted ? `, ${budgetHalted} over budget` : ""}${blocked ? `, ${blocked} blocked` : ""}, ${report.untouched.length} untouched. ${runTotalsLine()}`
+    );
+    if (written.written && written.path) info(`run stop report: ${path.relative(ctx.root, written.path)}`);
+    info(`Raise ${rs.cap} and re-run \`sparra build\` to resume the untouched items.`);
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId, runCap: { cap: rs.cap, haltedItem: rs.haltedItem } });
+  }
 
   if (humanStop) {
-    await ctx.store.save();
     banner("BUILD STOPPED — by you");
     info("Stopped at your request. Re-run `sparra build` to resume from the next item.");
-    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
   }
 
   // Paused at an interactive checkpoint (`--step`): stay in phase "build" — NOT done — and tell
   // the human what to edit. Resume with `sparra build` once they've recorded a decision.
   if (pausedRun) {
-    await ctx.store.save();
     banner("BUILD PAUSED — waiting for you");
     info(
       `Paused at an interactive checkpoint. Review/edit the steering folder under ` +
         `${path.relative(ctx.root, path.join(ctx.paths.dir, "interactive", runId))}, then re-run \`sparra build\` to continue.`
     );
-    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
   }
 
   // Paused on a provider limit (auto-restart exhausted): stay in phase "build" — NOT done — so
   // the work is resumable. State (including the mid-flight item and limit windows) is on disk.
   if (stopRun) {
-    await ctx.store.save();
     banner("BUILD PAUSED — provider limit");
     warn(`Paused after ${restarts} auto-restart wait(s) (maxRestarts ${ar.maxRestarts}). State is saved; re-run \`sparra build\` to resume from where it stopped.`);
-    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
   }
 
   // An interactive pause set by a PRIOR run can survive if this run didn't touch that item
   // (e.g. `--only <other>`). Don't mark the build done — that would orphan the pause; stay in
   // phase "build" so a plain `sparra build` resumes the paused item.
   if (b.build.paused) {
-    await ctx.store.save();
     banner("BUILD — paused item remains");
     warn(
       `Item ${b.build.paused.itemId} is still paused at an interactive checkpoint (not part of this run). ` +
         `Run \`sparra build\` (no --only) to resume it, or \`sparra build --fresh\` to start over.`
     );
-    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
   }
 
   b.build.currentItem = undefined;
@@ -1840,7 +2100,7 @@ export async function cmdBuild(
 
   banner("BUILD COMPLETE");
   ok(
-    `${passed}/${items.length} items passed${failed ? `, ${failed} failed` : ""}${budgetHalted ? `, ${budgetHalted} over budget` : ""}${blocked ? `, ${blocked} blocked` : ""}. cumulative $${totalCost.toFixed(3)}`
+    `${passed}/${items.length} items passed${failed ? `, ${failed} failed` : ""}${budgetHalted ? `, ${budgetHalted} over budget` : ""}${blocked ? `, ${blocked} blocked` : ""}. ${runTotalsLine()}`
   );
   for (const item of items) {
     const s = b.build.items[item.id];
@@ -1867,7 +2127,7 @@ export async function cmdBuild(
   }
   info("Review the work, then `sparra reflect` to improve the prompts from this run's traces.");
 
-  return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+  return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
 }
 
 /** Read frozen plan for callers that want a quick sanity check. */

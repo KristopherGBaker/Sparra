@@ -73,3 +73,57 @@ describe("cmdStatus — blocked items", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("cmdStatus — stopped by run cap", () => {
+  const runStopState = (ctx: Ctx) => {
+    ctx.store.data.build.runId = "build-rc";
+    ctx.store.data.build.items = {
+      "item-001": { status: "passed", round: 1, pivots: 0, criterionFailStreak: {}, lastScore: 90 },
+      "item-002": { status: "budget_exceeded", round: 1, pivots: 0, criterionFailStreak: {} },
+      "item-003": { status: "pending", round: 0, pivots: 0, criterionFailStreak: {} },
+    };
+    const report = ctx.paths.runStopReportFile("build-rc");
+    fs.mkdirSync(path.dirname(report), { recursive: true });
+    fs.writeFileSync(report, "# Run stop report\n");
+  };
+  const render = (ctx: Ctx): string => {
+    const out = captureStdout();
+    try {
+      cmdStatus(ctx);
+    } finally {
+      out.restore();
+    }
+    return out.lines();
+  };
+
+  it("names the cap, its value, the halted item, the untouched count and the run stop report", async () => {
+    const { ctx, dir } = await makeCtx();
+    runStopState(ctx);
+    ctx.store.data.build.runStop = {
+      cap: "build.maxWallClockMinutesPerRun",
+      capValue: 60,
+      haltedItem: "item-002",
+      haltedItemStatus: "budget_exceeded",
+      haltedAt: "evaluate",
+      spentUsd: 0.1,
+      elapsedMs: 61 * 60_000,
+      at: "2026-10-04T00:00:00.000Z",
+    };
+    const out = render(ctx);
+    expect(out).toContain("stopped by run cap");
+    expect(out).toMatch(/stopped by run cap: build\.maxWallClockMinutesPerRun \(60\) — halted item-002; 1 item\(s\) untouched/);
+    expect(out).toMatch(/run stop report: .*run\.stop\.md/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the same state WITHOUT runStop prints none of it", async () => {
+    const { ctx, dir } = await makeCtx();
+    runStopState(ctx); // the run.stop.md file exists on disk — only `runStop` gates the lines
+    const out = render(ctx);
+    expect(out).not.toContain("stopped by run cap");
+    expect(out).not.toContain("build.maxWallClockMinutesPerRun");
+    expect(out).not.toContain("run.stop.md");
+    expect(out).toContain("item-002"); // the item list itself still renders
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

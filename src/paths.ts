@@ -177,6 +177,10 @@ export class Paths {
   stopReportFile(runId: string, itemId: string) {
     return path.join(this.reportsDir(runId), `${itemId}.stop.md`);
   }
+  /** The run-level stop summary when a RUN cap stopped the build: `.sparra/reports/<runId>/run.stop.md`. */
+  runStopReportFile(runId: string) {
+    return path.join(this.reportsDir(runId), "run.stop.md");
+  }
   /** Archived past cycles (one subdir per completed plan→build cycle). */
   get cycles() {
     return path.join(this.dir, "cycles");

@@ -3,7 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { renderStopReport, writeStopReport, type StopReportInput } from "../src/stopReport.ts";
+import {
+  renderStopReport,
+  writeStopReport,
+  renderRunStopReport,
+  writeRunStopReport,
+  type StopReportInput,
+  type RunStopReportInput,
+} from "../src/stopReport.ts";
 import { cmdBuild, type BuildDeps } from "../src/phases/build.ts";
 import { pauseDir } from "../src/build/interactive.ts";
 import { cmdStatus } from "../src/phases/status.ts";
@@ -20,6 +27,91 @@ import type { EvalOutput } from "../src/build/evaluate.ts";
 import type { RoleRunResult } from "../src/build/roleRun.ts";
 import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
+
+// ───────────────────────── run stop summary (run-level caps, U5 assertion 14a) ─────────────────────────
+
+function runStopInput(over: Partial<RunStopReportInput> = {}): RunStopReportInput {
+  return {
+    runId: "build-123",
+    cap: "build.maxBudgetUsdPerRun",
+    capValue: 0.05,
+    haltedAt: "generate",
+    spentUsd: 0.06,
+    elapsedMs: 7 * 60_000,
+    completed: [{ id: "item-001" }],
+    halted: { id: "item-002", stopReportPath: "reports/build-123/item-002.stop.md" },
+    untouched: ["item-003"],
+    otherTerminal: [
+      { id: "item-004", status: "failed" },
+      { id: "item-005", status: "blocked" },
+      { id: "item-006", status: "abandoned" },
+    ],
+    nextAction: "Raise build.maxBudgetUsdPerRun and re-run `sparra build`.",
+    ...over,
+  };
+}
+
+/** The body of the `## <heading>` section (up to the next `## `). */
+function section(md: string, heading: string): string {
+  const start = md.indexOf(`## ${heading}`);
+  if (start < 0) return "";
+  const rest = md.slice(start + 3 + heading.length);
+  const end = rest.indexOf("\n## ");
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+describe("renderRunStopReport — run stop summary", () => {
+  it("names the cap + value, checkpoint, spend, wall-clock, and every id under its section", () => {
+    const md = renderRunStopReport(runStopInput());
+    expect(md).toContain("build.maxBudgetUsdPerRun");
+    expect(md).toContain("0.05");
+    expect(md).toContain("$0.060");
+    expect(md).toContain("7m");
+    expect(md).toContain("generate");
+    expect(md).toContain("sparra build");
+    expect(section(md, "Completed")).toContain("item-001");
+    expect(section(md, "Halted item")).toMatch(/item-002 — budget_exceeded.*item-002\.stop\.md/);
+    expect(section(md, "Untouched")).toContain("item-003");
+    const other = section(md, "Other terminal");
+    expect(other).toContain("item-004 — failed");
+    expect(other).toContain("item-005 — blocked");
+    expect(other).toContain("item-006 — abandoned");
+    // no id leaks into the wrong section
+    expect(section(md, "Untouched")).not.toContain("item-002");
+    expect(section(md, "Completed")).not.toContain("item-003");
+  });
+
+  it("a post-accept halt lists the item under Completed with its pending acceptance steps, and no halted item", () => {
+    const md = renderRunStopReport(
+      runStopInput({
+        cap: "build.maxWallClockMinutesPerRun",
+        capValue: 60,
+        haltedAt: "post-accept:measure",
+        completed: [{ id: "item-001", pendingSteps: ["commit", "memory"] }],
+        halted: undefined,
+        otherTerminal: [],
+      })
+    );
+    expect(section(md, "Completed")).toMatch(/item-001 — passed; the run stopped after accepting it.*commit, memory/);
+    expect(section(md, "Halted item")).not.toContain("item-001");
+    expect(md).toContain("60 min");
+    expect(md).toContain("post-accept:measure");
+  });
+
+  it("writeRunStopReport is best-effort: a write failure warns and reports written:false, never throws", async () => {
+    const warns: string[] = [];
+    const res = await writeRunStopReport({
+      filePath: "/nope/run.stop.md",
+      input: runStopInput(),
+      warn: (m) => warns.push(m),
+      writeFile: async () => {
+        throw new Error("disk full");
+      },
+    });
+    expect(res).toEqual({ written: false });
+    expect(warns.join("\n")).toMatch(/run stop report NOT written.*disk full/);
+  });
+});
 
 // ───────────────────────────────── shared fixtures ─────────────────────────────────
 

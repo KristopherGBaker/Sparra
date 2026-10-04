@@ -17,6 +17,7 @@ import { TECHNIQUE_MARKER } from "../src/memory.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem, Verdict } from "../src/build/types.ts";
 import { generateItem, type GenerateOutput } from "../src/build/generate.ts";
+import { writeRunStopReport } from "../src/stopReport.ts";
 import { readAttemptLedger, buildAttemptLedgerPath } from "../src/build/attemptLedger.ts";
 import type { EvalOutput } from "../src/build/evaluate.ts";
 import type { CommandExecutor, ExecOutcome } from "../src/build/exec.ts";
@@ -2897,5 +2898,955 @@ describe("dependency graph — dependency-ordered build", () => {
     expect(loaded.store.data.build.items["item-002"]!.status).toBe("passed");
     expect(res.blocked).toBe(0);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ─────────────────────────── Run-level budgets (U5): run USD + item/run wall-clock caps ───────────────────────────
+// Every test injects a FAKE clock (`now`) that the fakes advance — nothing sleeps — and a contrasting
+// negative (cap 0 / under the cap) in the same `it`, so setting the knob to 0 makes the halt disappear.
+
+describe("cmdBuild — run-level budgets (U5)", () => {
+  const MIN = 60_000;
+  const wi = (id: string, dependsOn: string[] = []): WorkItem => ({ id, title: id, summary: "", dependsOn, rationale: "" });
+  const two = [wi("item-001"), wi("item-002")];
+  const three = [wi("item-001"), wi("item-002"), wi("item-003")];
+  const RATE: LimitHit = { kind: "rate", raw: "429" };
+
+  /** Fake epoch-ms clock, far later than any seeded timestamp; tests advance it inside fakes. */
+  function fakeClock(start = 1_900_000_000_000) {
+    let t = start;
+    return { now: () => t, advance: (minutes: number) => void (t += minutes * MIN) };
+  }
+  type Clock = ReturnType<typeof fakeClock>;
+  type Calls = { contract: string[]; gen: string[]; eval: string[] };
+
+  /** Model/git-free deps + call recorders. `gen`/`ev`/`contract` shape each call's result. */
+  function u5Deps(
+    clock: Clock,
+    list: WorkItem[],
+    shape: {
+      gen?: (id: string, n: number) => GenerateOutput;
+      ev?: (id: string, n: number, model: string) => EvalOutput;
+      contract?: (id: string) => void;
+    } = {},
+    over: Partial<BuildDeps> = {}
+  ) {
+    const calls: Calls = { contract: [], gen: [], eval: [] };
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      now: clock.now,
+      decompose: async () => list,
+      negotiateContract: async (_ctx, item) => {
+        calls.contract.push(item.id);
+        shape.contract?.(item.id);
+        return { text: "contract", agreed: true, tracesUsed: 0 };
+      },
+      generateItem: async (a) => {
+        calls.gen.push(a.item.id);
+        return shape.gen ? shape.gen(a.item.id, calls.gen.filter((x) => x === a.item.id).length) : genOut({ costUsd: 0 });
+      },
+      evaluateItem: async (a) => {
+        calls.eval.push(a.item.id);
+        return shape.ev ? shape.ev(a.item.id, calls.eval.filter((x) => x === a.item.id).length, a.role?.model ?? "") : evalOut(true, { costUsd: 0 });
+      },
+      snapshotRound: () => ({ ok: false as const, reason: "no snapshots in this test" }),
+      waitForLimit: async () => {
+        throw new Error("waitForLimit must be injected by the test that needs it");
+      },
+      ...over,
+    };
+    return { deps, calls };
+  }
+
+  async function runBuild(ctx: Ctx, opts: Parameters<typeof cmdBuild>[1], deps: Partial<BuildDeps>) {
+    const out = captureStdout();
+    try {
+      const res = await cmdBuild(ctx, opts, deps);
+      return { res, out: out.lines() };
+    } finally {
+      out.restore();
+    }
+  }
+
+  const memoryOf = (ctx: Ctx) => (fs.existsSync(ctx.paths.memory) ? fs.readFileSync(ctx.paths.memory, "utf8") : "");
+  const count = (hay: string, needle: string) => hay.split(needle).length - 1;
+  const runIdOf = (ctx: Ctx) => ctx.store.data.build.runId!;
+  const stopReportOf = (ctx: Ctx, id: string) => fs.readFileSync(ctx.paths.stopReportFile(runIdOf(ctx), id), "utf8");
+  const runStopOf = (ctx: Ctx) => fs.readFileSync(ctx.paths.runStopReportFile(runIdOf(ctx)), "utf8");
+  const ledgerOf = (ctx: Ctx, id: string) => readAttemptLedger(buildAttemptLedgerPath(ctx.paths, runIdOf(ctx), id));
+  const itemOf = (ctx: Ctx, id: string) => ctx.store.data.build.items[id]!;
+
+  /** Assertion 12: an item after the halted one is TRULY untouched. */
+  function expectUntouched(ctx: Ctx, id: string, calls: Calls) {
+    const st = itemOf(ctx, id);
+    expect(st.status).toBe("pending");
+    expect(st.blockedBy).toBeUndefined();
+    expect(st.round).toBe(0);
+    expect(st.costUsd).toBe(0);
+    expect(st.elapsedMs).toBeUndefined();
+    expect(calls.contract).not.toContain(id);
+    expect(calls.gen).not.toContain(id);
+    expect(calls.eval).not.toContain(id);
+    const contractsDir = path.dirname(ctx.paths.contractFile(id));
+    const contracts = fs.existsSync(contractsDir) ? fs.readdirSync(contractsDir) : [];
+    expect(contracts.filter((f) => f.startsWith(id))).toEqual([]);
+    expect(fs.existsSync(ctx.paths.verdictFile(id, 1, runIdOf(ctx)))).toBe(false);
+    expect(fs.existsSync(buildAttemptLedgerPath(ctx.paths, runIdOf(ctx), id))).toBe(false);
+    expect(fs.existsSync(ctx.paths.stopReportFile(runIdOf(ctx), id))).toBe(false);
+  }
+
+  const okMeasure = () => ({
+    ran: true as const,
+    ok: true as const,
+    metrics: { p50_ms: { value: 12.3, goal: "min" as const } },
+    deltas: [],
+    regressions: [],
+    baselineUpdated: true,
+  });
+
+  it("run USD cap trips on CUMULATIVE spend across items (not per item); banner + result distinguish it; contrast cap 0 runs all", async () => {
+    const run = async (runCap: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: runCap, maxRoundsPerItem: 3 });
+      const { deps, calls } = u5Deps(fakeClock(), three, {
+        gen: () => genOut({ costUsd: 0.03 }),
+        ev: () => evalOut(true, { costUsd: 0 }),
+      });
+      return { ctx, dir, calls, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(0.05);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("passed");
+    expect(itemOf(capped.ctx, "item-002").status).toBe("budget_exceeded");
+    expect(stopReportOf(capped.ctx, "item-002")).toContain("build.maxBudgetUsdPerRun");
+    expectUntouched(capped.ctx, "item-003", capped.calls);
+    expect(capped.res.runCap).toEqual({ cap: "build.maxBudgetUsdPerRun", haltedItem: "item-002" });
+    expect(capped.res.budgetExceeded).toBe(1);
+    expect(capped.res.failed).toBe(0);
+    expect(capped.res.blocked).toBe(0);
+    expect(capped.ctx.store.data.phase).toBe("build");
+    expect(capped.ctx.store.data.build.runStop).toMatchObject({ cap: "build.maxBudgetUsdPerRun", haltedItem: "item-002", haltedAt: "generate", haltedItemStatus: "budget_exceeded" });
+    // assertion 16: the banner names the run cap and is NOT a normal completion
+    expect(capped.out).toContain("BUILD STOPPED — run cap");
+    expect(capped.out).toContain("build.maxBudgetUsdPerRun");
+    expect(capped.out).not.toContain("BUILD COMPLETE");
+    // assertion 15: the stop banner's totals come from persisted state
+    expect(capped.out).toMatch(/cumulative \$0\.060 · wall-clock \d+m/);
+
+    const open = await run(0);
+    for (const id of ["item-001", "item-002", "item-003"]) expect(itemOf(open.ctx, id).status).toBe("passed");
+    expect(open.res.runCap).toBeUndefined();
+    expect(open.ctx.store.data.phase).toBe("done");
+    expect(open.ctx.store.data.build.runStop).toBeUndefined();
+    expect(open.out).toContain("BUILD COMPLETE");
+    expect(open.out).not.toContain("run cap");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  it("run USD cap is cumulative across resume: prior spend of the same runId counts", async () => {
+    const run = async (seededCost: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: 0.05, maxRoundsPerItem: 3 });
+      ctx.store.data.build.runId = "build-seeded";
+      ctx.store.data.build.items = {
+        "item-001": { status: "passed", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: seededCost, tokensUsed: 0 },
+      };
+      const { deps, calls } = u5Deps(fakeClock(), three, { gen: () => genOut({ costUsd: 0.02 }), ev: () => evalOut(true, { costUsd: 0 }) });
+      return { ctx, dir, calls, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(0.04);
+    expect(runIdOf(capped.ctx)).toBe("build-seeded");
+    expect(itemOf(capped.ctx, "item-002").status).toBe("budget_exceeded");
+    expect(stopReportOf(capped.ctx, "item-002")).toMatch(/build\.maxBudgetUsdPerRun.*\(during generate\)/);
+    expect(capped.ctx.store.data.build.runStop?.haltedAt).toBe("generate");
+    expectUntouched(capped.ctx, "item-003", capped.calls);
+
+    const under = await run(0.01);
+    expect(itemOf(under.ctx, "item-002").status).toBe("passed");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(under.dir, { recursive: true, force: true });
+  });
+
+  it("item wall-clock cap behaves like the per-item USD cap (item halts, run continues); contrast: clock never advanced", async () => {
+    const run = async (advance: boolean) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerItem: 20, maxRoundsPerItem: 3 });
+      const clock = fakeClock();
+      const { deps } = u5Deps(clock, two, {
+        gen: (id) => {
+          if (advance) clock.advance(id === "item-001" ? 30 : 5);
+          return genOut({ costUsd: 0.001 });
+        },
+      });
+      return { ctx, dir, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(true);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(stopReportOf(capped.ctx, "item-001")).toContain("build.maxWallClockMinutesPerItem 20");
+    expect(ledgerOf(capped.ctx, "item-001").some((r) => r.decision === "budget-halt")).toBe(true);
+    expect(memoryOf(capped.ctx)).toMatch(/item-001 · budget_exceeded/i);
+    expect(itemOf(capped.ctx, "item-002").status).toBe("passed");
+    expect(capped.res.runCap).toBeUndefined();
+    expect(capped.ctx.store.data.phase).toBe("done");
+
+    const open = await run(false);
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+    expect(itemOf(open.ctx, "item-002").status).toBe("passed");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  it("run wall-clock cap counts the autoRestart wait and halts the run; contrast cap 0 completes", async () => {
+    const run = async (runWallCap: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: runWallCap, maxRoundsPerItem: 3 });
+      ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+      ctx.config.roles.generator = { backend: "claude", model: "gen-model" }; // no fallback → must wait
+      const clock = fakeClock();
+      const waits: string[] = [];
+      const { deps, calls } = u5Deps(
+        clock,
+        two,
+        { gen: (id, n) => genOut({ costUsd: 0.001, ...(id === "item-001" && n === 1 ? { limitHit: RATE } : {}) }) },
+        {
+          // The ONLY time source: the injected fake wait advances the fake clock 120 min; nothing sleeps.
+          waitForLimit: async () => {
+            waits.push("waited");
+            clock.advance(120);
+          },
+        }
+      );
+      return { ctx, dir, calls, waits, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(60);
+    expect(capped.waits).toEqual(["waited"]);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(stopReportOf(capped.ctx, "item-001")).toContain("build.maxWallClockMinutesPerRun 60");
+    expectUntouched(capped.ctx, "item-002", capped.calls);
+    expect(capped.res.runCap?.cap).toBe("build.maxWallClockMinutesPerRun");
+    expect(capped.ctx.store.data.build.runStop?.haltedItem).toBe("item-001");
+    expect(fs.existsSync(capped.ctx.paths.runStopReportFile(runIdOf(capped.ctx)))).toBe(true);
+    expect(capped.ctx.store.data.build.runElapsedMs).toBeGreaterThanOrEqual(120 * MIN);
+
+    const open = await run(0);
+    expect(open.waits).toEqual(["waited"]);
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+    expect(itemOf(open.ctx, "item-002").status).toBe("passed");
+    expect(open.ctx.store.data.build.runStop).toBeUndefined();
+    expect(open.ctx.store.data.phase).toBe("done");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  it("run wall-clock: elapsed across resume is cumulative ACTIVE time (the idle gap is excluded)", async () => {
+    const run = async (seededMs: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+      ctx.store.data.build.runId = "build-seeded";
+      ctx.store.data.build.runElapsedMs = seededMs;
+      // The fake clock starts ~decades after any state timestamp: the gap since the last process must not count.
+      const clock = fakeClock(4_000_000_000_000);
+      const { deps } = u5Deps(clock, [wi("item-001")], {
+        gen: () => (clock.advance(5), genOut({ costUsd: 0.001 })),
+        ev: () => (clock.advance(6), evalOut(true, { costUsd: 0.001 })),
+      });
+      return { ctx, dir, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(50 * MIN);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(capped.ctx.store.data.build.runStop).toMatchObject({ haltedAt: "evaluate", cap: "build.maxWallClockMinutesPerRun" });
+    expect(stopReportOf(capped.ctx, "item-001")).toMatch(/build\.maxWallClockMinutesPerRun 60.*\(during evaluate\)/);
+    expect(capped.ctx.store.data.build.runElapsedMs).toBe(61 * MIN);
+
+    const fresh = await run(0);
+    expect(itemOf(fresh.ctx, "item-001").status).toBe("passed");
+    expect(fresh.ctx.store.data.build.runElapsedMs).toBe(11 * MIN);
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(fresh.dir, { recursive: true, force: true });
+  });
+
+  it("elapsed reset on a new runId (--fresh): a prior run's elapsed never counts", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+    ctx.store.data.build.runId = "build-old";
+    ctx.store.data.build.runElapsedMs = 55 * MIN;
+    const clock = fakeClock();
+    const { deps } = u5Deps(clock, [wi("item-001")], { gen: () => (clock.advance(10), genOut({ costUsd: 0.001 })) });
+    const { res } = await runBuild(ctx, { fresh: true, workspaceOverride: dir }, deps);
+    expect(res.runCap).toBeUndefined();
+    expect(runIdOf(ctx)).not.toBe("build-old");
+    expect(itemOf(ctx, "item-001").status).toBe("passed");
+    const persisted = (await StateStore.load(ctx.paths))!.data.build;
+    expect(persisted.runElapsedMs).toBe(10 * MIN); // not 65
+
+    // Contrast: the SAME seed resumed (no --fresh) keeps the prior 55 min → 65 ≥ 60 halts.
+    const { ctx: ctx2, dir: dir2 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+    ctx2.store.data.build.runId = "build-old";
+    ctx2.store.data.build.runElapsedMs = 55 * MIN;
+    const clock2 = fakeClock();
+    const { deps: deps2 } = u5Deps(clock2, [wi("item-001")], { gen: () => (clock2.advance(10), genOut({ costUsd: 0.001 })) });
+    const { res: res2 } = await runBuild(ctx2, { workspaceOverride: dir2 }, deps2);
+    expect(res2.runCap?.cap).toBe("build.maxWallClockMinutesPerRun");
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  });
+
+  it("elapsed persisted: folded into run + items before every return (complete run AND provider-limit pause)", async () => {
+    // (b) a successful 2-item run, no caps: 3 + 4 minutes of generation.
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    const clock = fakeClock();
+    const { deps } = u5Deps(clock, two, { gen: (id) => (clock.advance(id === "item-001" ? 3 : 4), genOut({ costUsd: 0.001 })) });
+    await runBuild(ctx, { workspaceOverride: dir }, deps);
+    const done = (await StateStore.load(ctx.paths))!.data;
+    expect(done.phase).toBe("done");
+    expect(done.build.runElapsedMs).toBe(7 * MIN);
+    expect(done.build.items["item-001"]!.elapsedMs).toBe(3 * MIN);
+    expect(done.build.items["item-002"]!.elapsedMs).toBe(4 * MIN);
+
+    // (c) a provider-limit pause (maxRestarts exhausted) persists the elapsed accrued up to the pause.
+    const { ctx: ctx2, dir: dir2 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    ctx2.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 0 };
+    ctx2.config.roles.generator = { backend: "claude", model: "gen-model" };
+    const clock2 = fakeClock();
+    const { deps: deps2 } = u5Deps(clock2, two, { gen: () => (clock2.advance(2), genOut({ costUsd: 0.001, limitHit: RATE })) });
+    const paused = await runBuild(ctx2, { workspaceOverride: dir2 }, deps2);
+    expect(paused.out).toContain("BUILD PAUSED — provider limit");
+    const onDisk = (await StateStore.load(ctx2.paths))!.data;
+    expect(onDisk.phase).toBe("build");
+    expect(onDisk.build.runElapsedMs).toBeGreaterThan(0);
+    expect(onDisk.build.runElapsedMs).toBe(2 * MIN);
+    expect(onDisk.build.items["item-001"]!.elapsedMs).toBe(2 * MIN);
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  });
+
+  it("elapsed persisted: time accrued AFTER the loop's fold (run-stop report write; final done transition) is still persisted", async () => {
+    // Run-cap return path: the run-stop report write advances the clock 3 min AFTER the loop folded.
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+    const clock = fakeClock();
+    const { deps } = u5Deps(
+      clock,
+      two,
+      { gen: () => (clock.advance(70), genOut({ costUsd: 0.001 })) },
+      { writeRunStopReport: async (a) => (clock.advance(3), writeRunStopReport(a)) }
+    );
+    const capped = await runBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(capped.res.runCap?.haltedItem).toBe("item-001");
+    const onDisk = (await StateStore.load(ctx.paths))!.data.build;
+    expect(onDisk.runElapsedMs).toBe(73 * MIN);
+    expect(onDisk.runStop?.elapsedMs).toBe(73 * MIN);
+    // item-001 stopped accruing at the halt (70); the post-fold 3 min is run-only (no item is active).
+    expect(onDisk.items["item-001"]!.elapsedMs).toBe(70 * MIN);
+
+    // Normal-completion return path: the clock advances 4 min inside the final `done` transition.
+    const { ctx: ctx2, dir: dir2 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    const clock2 = fakeClock();
+    const { deps: deps2 } = u5Deps(clock2, two, { gen: () => (clock2.advance(2), genOut({ costUsd: 0.001 })) });
+    const realTransition = ctx2.store.transition.bind(ctx2.store);
+    ctx2.store.transition = async (to, force) => {
+      if (to === "done") clock2.advance(4);
+      await realTransition(to, force);
+    };
+    await runBuild(ctx2, { workspaceOverride: dir2 }, deps2);
+    const done = (await StateStore.load(ctx2.paths))!.data;
+    expect(done.phase).toBe("done");
+    expect(done.build.runElapsedMs).toBe(8 * MIN); // 2 + 2 generate + 4 after the loop fold
+
+    // Contrast: no post-fold time → exactly the generate time (the late minutes above are not double-counted).
+    const { ctx: ctx3, dir: dir3 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    const clock3 = fakeClock();
+    const { deps: deps3 } = u5Deps(clock3, two, { gen: () => (clock3.advance(2), genOut({ costUsd: 0.001 })) });
+    await runBuild(ctx3, { workspaceOverride: dir3 }, deps3);
+    expect((await StateStore.load(ctx3.paths))!.data.build.runElapsedMs).toBe(4 * MIN);
+
+    for (const x of [dir, dir2, dir3]) fs.rmSync(x, { recursive: true, force: true });
+  });
+
+  it("passing grade over cap halts — never accepts (run cap AND item cap); contrast: under the cap → passed", async () => {
+    const run = async (over: Partial<SparraConfig["build"]>, evalCost: (id: string) => number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3, ...over });
+      const { deps, calls } = u5Deps(fakeClock(), two, {
+        gen: () => genOut({ costUsd: 0.01 }),
+        ev: (id) => evalOut(true, { costUsd: evalCost(id) }),
+      });
+      return { ctx, dir, calls, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    // (a) run cap
+    const a = await run({ maxBudgetUsdPerRun: 0.05 }, () => 0.05);
+    const a1 = itemOf(a.ctx, "item-001");
+    expect(a1.status).toBe("budget_exceeded");
+    expect(a1.acceptance).toBeUndefined();
+    expect(a.ctx.store.data.build.runStop).toMatchObject({ haltedAt: "evaluate", cap: "build.maxBudgetUsdPerRun" });
+    expect(memoryOf(a.ctx)).not.toContain("item-001 · PASSED");
+    expect(ledgerOf(a.ctx, "item-001").some((r) => r.decision === "accept")).toBe(false);
+    expectUntouched(a.ctx, "item-002", a.calls);
+
+    // (b) item cap — item-002 is cheaper and passes
+    const b = await run({ maxBudgetUsdPerItem: 0.05 }, (id) => (id === "item-001" ? 0.05 : 0.01));
+    expect(itemOf(b.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(itemOf(b.ctx, "item-001").acceptance).toBeUndefined();
+    expect(stopReportOf(b.ctx, "item-001")).toContain("build.maxBudgetUsdPerItem");
+    expect(itemOf(b.ctx, "item-002").status).toBe("passed");
+    expect(b.res.runCap).toBeUndefined();
+
+    // contrast
+    const c = await run({ maxBudgetUsdPerRun: 0.05 }, (id) => (id === "item-001" ? 0.01 : 0));
+    expect(itemOf(c.ctx, "item-001").status).toBe("passed");
+
+    for (const r of [a, b, c]) fs.rmSync(r.dir, { recursive: true, force: true });
+  });
+
+  it("clean review over cap halts at review — no acceptance, no commit; contrast review cost 0 → passed + committed", async () => {
+    const run = async (reviewCost: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: 0.05, maxRoundsPerItem: 3 });
+      ctx.config.review.enabled = true;
+      ctx.config.git.autoCommit = true;
+      const commits: string[] = [];
+      const { deps, calls } = u5Deps(
+        fakeClock(),
+        two,
+        { gen: () => genOut({ costUsd: 0.01 }), ev: () => evalOut(true, { costUsd: 0 }) },
+        {
+          prepareWorkspace: () => ({ dir, branch: "sparra/test", note: "t" }),
+          reviewItem: async () => ({ findings: [], blocking: [], advisory: [], raw: "", sessionId: "rv", costUsd: reviewCost, tokens: 0 }),
+          commitItem: async (_c, a) => {
+            commits.push(a.item.id);
+            return { ok: true, commits: 1 };
+          },
+        }
+      );
+      return { ctx, dir, calls, commits, ...(await runBuild(ctx, {}, deps)) };
+    };
+
+    const capped = await run(0.05);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(itemOf(capped.ctx, "item-001").acceptance).toBeUndefined();
+    expect(capped.ctx.store.data.build.runStop?.haltedAt).toBe("review");
+    expect(capped.commits).toEqual([]);
+    expectUntouched(capped.ctx, "item-002", capped.calls);
+
+    const open = await run(0);
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+    expect(open.commits).toContain("item-001");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  it("second-opinion over cap: an AGREEING re-grade that crosses the run cap halts; contrast cost 0 → passed", async () => {
+    const run = async (secondCost: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: 0.05, maxRoundsPerItem: 3 });
+      ctx.config.evaluator.secondOpinion.enabled = true;
+      ctx.config.roles.evaluatorSecond = { backend: "codex", model: "second-model" };
+      const { deps, calls } = u5Deps(fakeClock(), two, {
+        gen: () => genOut({ costUsd: 0.01 }),
+        ev: (_id, _n, model) => evalOut(true, { costUsd: model === "second-model" ? secondCost : 0 }),
+      });
+      return { ctx, dir, calls, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(0.05);
+    expect(itemOf(capped.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(capped.ctx.store.data.build.runStop?.haltedAt).toBe("second-opinion");
+    expect(itemOf(capped.ctx, "item-001").acceptance).toBeUndefined();
+    expectUntouched(capped.ctx, "item-002", capped.calls);
+
+    const open = await run(0);
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  /** Ratchet fakes over a REAL tmp workspace: a snapshot captures the marker file, a restore writes it back. */
+  function markerRatchet(dir: string) {
+    const marker = path.join(dir, "u5-marker.txt");
+    const snaps = new Map<string, string>();
+    const restores: { itemId: string; round: number }[] = [];
+    const over: Partial<BuildDeps> = {
+      snapshotRound: (input) => {
+        const ref = `refs/sparra/snapshots/${input.runId}/${input.itemId}/r${input.round}`;
+        snaps.set(ref, fs.readFileSync(marker, "utf8"));
+        return { ok: true as const, ref, commit: "c0ffee" };
+      },
+      restoreSnapshot: (input) => {
+        const m = /\/([^/]+)\/r(\d+)$/.exec(input.ref)!;
+        restores.push({ itemId: m[1]!, round: Number(m[2]) });
+        fs.writeFileSync(marker, snaps.get(input.ref)!);
+        return { restored: true as const, tree: "t" };
+      },
+      pruneSnapshotRefs: () => ({ ok: true as const, deleted: [] }),
+    };
+    return { marker, restores, over };
+  }
+  const scored = (pass: boolean, total: number): EvalOutput["verdict"] => ({ ...makeVerdict(pass), weightedTotal: total });
+
+  it("best round on run-cap halt: U3's restore (shared terminal handler) leaves the workspace at the best round", async () => {
+    const run = async (runCap: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: runCap, maxRoundsPerItem: 3 });
+      const r = markerRatchet(dir);
+      const { deps } = u5Deps(
+        fakeClock(),
+        two,
+        {
+          gen: (id, n) => {
+            if (id === "item-001") fs.writeFileSync(r.marker, `round-${n}`);
+            return genOut({ costUsd: 0.01 });
+          },
+          ev: (id, n) =>
+            id !== "item-001"
+              ? evalOut(true, { costUsd: 0 })
+              : n === 1
+              ? evalOut(false, { costUsd: 0.01, verdict: scored(false, 60) })
+              : n === 2
+              ? evalOut(false, { costUsd: 0.05, verdict: scored(false, 30) }) // crosses the run cap
+              : evalOut(true, { costUsd: 0 }),
+        },
+        r.over
+      );
+      return { ctx, dir, r, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run(0.05);
+    const st = itemOf(capped.ctx, "item-001");
+    expect(st.status).toBe("budget_exceeded");
+    expect(st.bestRound).toBe(1);
+    expect(st.bestScore).toBe(60);
+    const report = stopReportOf(capped.ctx, "item-001");
+    expect(report).toContain("Best score:** 60 (round 1)");
+    expect(report).toMatch(/Outcome:\*\* budget_exceeded/);
+    expect(runStopOf(capped.ctx)).toMatch(/## Halted item\n- item-001 — budget_exceeded/);
+    const halt = ledgerOf(capped.ctx, "item-001").find((rec) => rec.decision === "budget-halt")!;
+    expect(halt.reason).toContain("maxBudgetUsdPerRun");
+    expect(capped.r.restores).toEqual([{ itemId: "item-001", round: 1 }]);
+    expect(fs.readFileSync(capped.r.marker, "utf8")).toBe("round-1");
+
+    // Contrast: no run cap → round 3 passes; the marker holds the LAST round, no restore.
+    const open = await run(0);
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+    expect(open.r.restores).toEqual([]);
+    expect(fs.readFileSync(open.r.marker, "utf8")).toBe("round-3");
+
+    fs.rmSync(capped.dir, { recursive: true, force: true });
+    fs.rmSync(open.dir, { recursive: true, force: true });
+  });
+
+  it("run-cap halt parity: the same artifact set as a per-item USD halt (only reason/next-action differ)", async () => {
+    const run = async (over: Partial<SparraConfig["build"]>) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3, ...over });
+      const r = markerRatchet(dir);
+      const { deps } = u5Deps(
+        fakeClock(),
+        two,
+        {
+          gen: (id, n) => {
+            if (id === "item-001") fs.writeFileSync(r.marker, `round-${n}`);
+            return genOut({ costUsd: 0.01 });
+          },
+          ev: (id, n) =>
+            id !== "item-001"
+              ? evalOut(true, { costUsd: 0 })
+              : evalOut(false, { costUsd: n === 1 ? 0.01 : 0.05, verdict: scored(false, n === 1 ? 60 : 30) }),
+        },
+        r.over
+      );
+      const out = await runBuild(ctx, { workspaceOverride: dir }, deps);
+      const st = itemOf(ctx, "item-001");
+      const report = stopReportOf(ctx, "item-001");
+      const halt = ledgerOf(ctx, "item-001").find((rec) => rec.decision === "budget-halt");
+      const artifacts = {
+        status: st.status,
+        memoryKind: /item-001 · BUDGET_EXCEEDED:/.test(memoryOf(ctx)),
+        ledgerHalt: !!halt,
+        reportExists: fs.existsSync(ctx.paths.stopReportFile(runIdOf(ctx), "item-001")),
+        outcome: /Outcome:\*\* budget_exceeded/.test(report),
+        costNumeric: typeof st.costUsd === "number" && typeof st.tokensUsed === "number",
+        restored: r.restores.some((x) => x.itemId === "item-001" && x.round === 1),
+        marker: fs.readFileSync(r.marker, "utf8"),
+      };
+      return { ctx, dir, out, report, artifacts };
+    };
+
+    const perItem = await run({ maxBudgetUsdPerItem: 0.05 });
+    const perRun = await run({ maxBudgetUsdPerRun: 0.05 });
+    expect(perRun.artifacts).toEqual(perItem.artifacts);
+    expect(perItem.artifacts).toMatchObject({ status: "budget_exceeded", memoryKind: true, ledgerHalt: true, reportExists: true, outcome: true, costNumeric: true, restored: true, marker: "round-1" });
+    // the differences: reason/next action name the cap that bound
+    expect(perItem.report).toContain("build.maxBudgetUsdPerItem");
+    expect(perRun.report).toContain("build.maxBudgetUsdPerRun");
+    expect(perItem.report).not.toContain("build.maxBudgetUsdPerRun");
+    // …and the run cap also stopped the run, the item cap did not
+    expect(itemOf(perItem.ctx, "item-002").status).toBe("passed");
+    expect(itemOf(perRun.ctx, "item-002").status).toBe("pending");
+
+    fs.rmSync(perItem.dir, { recursive: true, force: true });
+    fs.rmSync(perRun.dir, { recursive: true, force: true });
+  });
+
+  it("run stop report: persisted with every classification (completed / halted / untouched / other terminal)", async () => {
+    const six = [wi("item-001"), wi("item-002"), wi("item-003"), wi("item-004"), wi("item-005"), wi("item-006", ["item-004"])];
+    const seed = (ctx: Ctx) => {
+      ctx.store.data.build.runId = "build-seeded";
+      ctx.store.data.build.items = {
+        "item-004": { status: "failed", round: 3, pivots: 0, criterionFailStreak: {}, costUsd: 0, tokensUsed: 0 },
+        "item-005": { status: "abandoned", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: 0, tokensUsed: 0 },
+        "item-006": { status: "blocked", blockedBy: ["item-004"], round: 0, pivots: 0, criterionFailStreak: {}, costUsd: 0, tokensUsed: 0 },
+      };
+    };
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: 0.05, maxRoundsPerItem: 3 });
+    seed(ctx);
+    const { deps, calls } = u5Deps(fakeClock(), six, { gen: () => genOut({ costUsd: 0.03 }), ev: () => evalOut(true, { costUsd: 0 }) });
+    const { out } = await runBuild(ctx, { workspaceOverride: dir }, deps);
+    const md = runStopOf(ctx);
+    const section = (h: string) => md.slice(md.indexOf(`## ${h}`)).split("\n## ")[0]!;
+    expect(section("Completed")).toContain("- item-001");
+    expect(section("Halted item")).toContain("item-002 — budget_exceeded");
+    expect(section("Halted item")).toContain("item-002.stop.md");
+    expect(section("Untouched")).toContain("- item-003");
+    expect(section("Other terminal")).toContain("item-004 — failed");
+    expect(section("Other terminal")).toContain("item-005 — abandoned");
+    expect(section("Other terminal")).toContain("item-006 — blocked");
+    expect(md).toContain("build.maxBudgetUsdPerRun");
+    expect(md).toContain("$0.060");
+    expectUntouched(ctx, "item-003", calls);
+    expect(out).toMatch(/run stop report: .*run\.stop\.md/);
+
+    // (c) the writer fails → the outcome is unchanged and the banner never names the report.
+    const { ctx: ctx2, dir: dir2 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxBudgetUsdPerRun: 0.05, maxRoundsPerItem: 3 });
+    seed(ctx2);
+    const { deps: deps2 } = u5Deps(
+      fakeClock(),
+      six,
+      { gen: () => genOut({ costUsd: 0.03 }), ev: () => evalOut(true, { costUsd: 0 }) },
+      { writeRunStopReport: async () => ({ written: false }) }
+    );
+    const failed = await runBuild(ctx2, { workspaceOverride: dir2 }, deps2);
+    expect(ctx2.store.data.build.runStop?.haltedItem).toBe("item-002");
+    const statuses = (c: Ctx) => Object.fromEntries(Object.entries(c.store.data.build.items).map(([k, v]) => [k, v.status]));
+    expect(statuses(ctx2)).toEqual(statuses(ctx));
+    expect(failed.out).toContain("BUILD STOPPED — run cap");
+    expect(failed.out).not.toContain("run.stop.md");
+    expect(fs.existsSync(ctx2.paths.runStopReportFile(runIdOf(ctx2)))).toBe(false);
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  });
+
+  it("summary cumulative: BUILD COMPLETE totals come from persisted state across a resume", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    ctx.store.data.build.runId = "build-seeded";
+    ctx.store.data.build.runElapsedMs = 50 * MIN;
+    ctx.store.data.build.items = {
+      "item-001": { status: "passed", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: 0.04, tokensUsed: 0 },
+    };
+    const clock = fakeClock();
+    const { deps } = u5Deps(clock, two, { gen: () => (clock.advance(5), genOut({ costUsd: 0.02 })), ev: () => evalOut(true, { costUsd: 0 }) });
+    const { out } = await runBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(out).toContain("BUILD COMPLETE");
+    expect(out).toMatch(/cumulative \$0\.060 · wall-clock 55m/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("runStop cleared on the next build start (caps raised → pending items resume and pass)", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
+    ctx.store.data.phase = "build";
+    ctx.store.data.build.runId = "build-seeded";
+    ctx.store.data.build.items = {
+      "item-001": { status: "passed", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: 0.03, tokensUsed: 0 },
+      "item-002": { status: "budget_exceeded", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: 0.03, tokensUsed: 0 },
+      "item-003": { status: "pending", round: 0, pivots: 0, criterionFailStreak: {}, costUsd: 0, tokensUsed: 0 },
+    };
+    ctx.store.data.build.runStop = {
+      cap: "build.maxBudgetUsdPerRun",
+      capValue: 0.05,
+      haltedItem: "item-002",
+      haltedItemStatus: "budget_exceeded",
+      haltedAt: "generate",
+      spentUsd: 0.06,
+      elapsedMs: 0,
+      at: "2026-10-04T00:00:00.000Z",
+    };
+    const { deps } = u5Deps(fakeClock(), three);
+    const { res } = await runBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(ctx.store.data.build.runStop).toBeUndefined();
+    expect(itemOf(ctx, "item-003").status).toBe("passed");
+    expect(itemOf(ctx, "item-002").status).toBe("budget_exceeded"); // retry semantics unchanged
+    expect(res.runCap).toBeUndefined();
+    expect(ctx.store.data.phase).toBe("done");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("contract over cap: contract negotiation is a checkpoint (run cap stops the run; item twin continues); contrast 5 min proceeds", async () => {
+    const run = async (over: Partial<SparraConfig["build"]>, contractMinutes: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3, ...over });
+      const clock = fakeClock();
+      const { deps, calls } = u5Deps(clock, two, {
+        contract: (id) => {
+          if (id !== "item-001") return;
+          clock.advance(contractMinutes);
+          fs.mkdirSync(path.dirname(ctx.paths.contractFile(id)), { recursive: true });
+          fs.writeFileSync(ctx.paths.contractFile(id), "CONTRACT: AGREED\n");
+        },
+      });
+      return { ctx, dir, calls, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const capped = await run({ maxWallClockMinutesPerRun: 60 }, 90);
+    const st = itemOf(capped.ctx, "item-001");
+    expect(st.status).toBe("budget_exceeded");
+    expect(stopReportOf(capped.ctx, "item-001")).toMatch(/build\.maxWallClockMinutesPerRun 60.*\(during contract\)/);
+    expect(capped.calls.gen).not.toContain("item-001");
+    expect(fs.existsSync(capped.ctx.paths.contractFile("item-001"))).toBe(true);
+    expect(st.elapsedMs).toBeGreaterThanOrEqual(90 * MIN);
+    expect(capped.ctx.store.data.build.runStop?.haltedAt).toBe("contract");
+    expectUntouched(capped.ctx, "item-002", capped.calls);
+
+    const itemTwin = await run({ maxWallClockMinutesPerItem: 60 }, 90);
+    expect(itemOf(itemTwin.ctx, "item-001").status).toBe("budget_exceeded");
+    expect(stopReportOf(itemTwin.ctx, "item-001")).toContain("build.maxWallClockMinutesPerItem 60");
+    expect(itemTwin.calls.gen).not.toContain("item-001");
+    expect(itemOf(itemTwin.ctx, "item-002").status).toBe("passed");
+    expect(itemTwin.res.runCap).toBeUndefined();
+
+    const open = await run({ maxWallClockMinutesPerRun: 60 }, 5);
+    expect(open.calls.gen).toContain("item-001");
+    expect(itemOf(open.ctx, "item-001").status).toBe("passed");
+
+    for (const r of [capped, itemTwin, open]) fs.rmSync(r.dir, { recursive: true, force: true });
+  });
+
+  it("post-accept over cap: a run cap at measure (inside finishAcceptance) stops before the item gate; resume finishes acceptance once", async () => {
+    const setup = async (measureMinutes: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+      ctx.config.measure = { ...ctx.config.measure, enabled: true, command: "npm run qa:metrics" };
+      const clock = fakeClock();
+      let measures = 0;
+      const { deps, calls } = u5Deps(
+        clock,
+        two,
+        { ev: (id) => (id === "item-001" && clock.advance(5), evalOut(true, { costUsd: 0 })) },
+        {
+          measureAccepted: async () => {
+            if (++measures === 1) clock.advance(measureMinutes);
+            return okMeasure();
+          },
+        }
+      );
+      return { ctx, dir, calls, deps, measureCount: () => measures };
+    };
+
+    const s = await setup(70);
+    const first = await runBuild(s.ctx, { workspaceOverride: s.dir, step: ["item"] }, s.deps);
+    const st = itemOf(s.ctx, "item-001");
+    expect(st.status).toBe("passed");
+    expect(st.acceptance).toMatchObject({ reconciled: true, measured: true });
+    expect(st.acceptance!.committed).toBeUndefined();
+    expect(st.acceptance!.memoryAppended).toBeUndefined();
+    expect(fs.existsSync(s.ctx.paths.stopReportFile(runIdOf(s.ctx), "item-001"))).toBe(false);
+    expect(memoryOf(s.ctx)).toContain("item-001 · MEASURE:");
+    expect(memoryOf(s.ctx)).not.toContain("item-001 · PASSED");
+    expect(s.ctx.store.data.build.runStop).toMatchObject({
+      cap: "build.maxWallClockMinutesPerRun",
+      haltedItem: "item-001",
+      haltedItemStatus: "passed",
+      haltedAt: "post-accept:measure",
+    });
+    expect(s.ctx.store.data.build.paused).toBeUndefined();
+    expect(fs.existsSync(path.join(s.ctx.paths.dir, "interactive", runIdOf(s.ctx), "item-001"))).toBe(false); // gate never prompted
+    expectUntouched(s.ctx, "item-002", s.calls);
+    const md = runStopOf(s.ctx);
+    expect(md.slice(md.indexOf("## Completed")).split("\n## ")[0]).toMatch(/item-001 — passed; the run stopped after accepting it.*commit, memory/);
+    expect(s.ctx.store.data.phase).toBe("build");
+    expect(first.res.runCap?.haltedItem).toBe("item-001");
+    expect(first.out).toContain("BUILD STOPPED — run cap");
+
+    // RESUME with the cap raised to 0 (and the item gate dropped, so the run can proceed past item-001).
+    s.ctx.config.build.maxWallClockMinutesPerRun = 0;
+    await runBuild(s.ctx, { workspaceOverride: s.dir, step: [] }, s.deps);
+    const after = itemOf(s.ctx, "item-001");
+    expect(after.acceptance).toMatchObject({ reconciled: true, measured: true, committed: true, memoryAppended: true });
+    expect(count(memoryOf(s.ctx), "item-001 · PASSED:")).toBe(1);
+    expect(count(memoryOf(s.ctx), "item-001 · MEASURE:")).toBe(1); // measure NOT re-run for item-001
+    expect(itemOf(s.ctx, "item-002").status).toBe("passed");
+    expect(s.ctx.store.data.phase).toBe("done");
+
+    // Contrast: measure takes 5 min → the item gate fires after item-001; continuing passes item-002.
+    const c = await setup(5);
+    await runBuild(c.ctx, { workspaceOverride: c.dir, step: ["item"] }, c.deps);
+    expect(c.ctx.store.data.build.runStop).toBeUndefined();
+    expect(c.ctx.store.data.build.paused).toMatchObject({ kind: "item", itemId: "item-001" });
+    expect(fs.existsSync(path.join(c.ctx.paths.dir, "interactive", runIdOf(c.ctx), "item-001"))).toBe(true);
+    await runBuild(c.ctx, { workspaceOverride: c.dir }, c.deps); // default decision: continue
+    expect(itemOf(c.ctx, "item-002").status).toBe("passed");
+    expect(c.ctx.store.data.phase).toBe("done");
+
+    fs.rmSync(s.dir, { recursive: true, force: true });
+    fs.rmSync(c.dir, { recursive: true, force: true });
+  });
+
+  it("post-accept commit over cap: a run cap after commitItem stops with committed=true; resume appends ONE passed line", async () => {
+    const setup = async (commitMinutes: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+      ctx.config.git.autoCommit = true;
+      const clock = fakeClock();
+      const commits: string[] = [];
+      const { deps, calls } = u5Deps(
+        clock,
+        two,
+        { ev: (id) => (id === "item-001" && clock.advance(5), evalOut(true, { costUsd: 0 })) },
+        {
+          prepareWorkspace: () => ({ dir, branch: "sparra/test", note: "t" }),
+          commitItem: async (_c, a) => {
+            commits.push(a.item.id);
+            if (a.item.id === "item-001") clock.advance(commitMinutes);
+            return { ok: true, commits: 1 };
+          },
+        }
+      );
+      return { ctx, dir, calls, deps, commits };
+    };
+
+    const s = await setup(70);
+    const first = await runBuild(s.ctx, {}, s.deps);
+    const st = itemOf(s.ctx, "item-001");
+    expect(st.status).toBe("passed");
+    expect(st.acceptance!.committed).toBe(true);
+    expect(st.acceptance!.memoryAppended).toBeUndefined();
+    expect(memoryOf(s.ctx)).not.toContain("item-001 · PASSED");
+    expect(s.ctx.store.data.build.runStop).toMatchObject({ haltedAt: "post-accept:commit", haltedItemStatus: "passed", haltedItem: "item-001" });
+    expect(first.res.runCap?.haltedItem).toBe("item-001");
+    expectUntouched(s.ctx, "item-002", s.calls);
+
+    s.ctx.config.build.maxWallClockMinutesPerRun = 0;
+    await runBuild(s.ctx, {}, s.deps);
+    expect(count(memoryOf(s.ctx), "item-001 · PASSED:")).toBe(1);
+    expect(s.commits.filter((x) => x === "item-001")).toHaveLength(1); // not re-committed on resume
+    expect(itemOf(s.ctx, "item-002").status).toBe("passed");
+    expect(s.ctx.store.data.phase).toBe("done");
+
+    const c = await setup(5);
+    await runBuild(c.ctx, {}, c.deps);
+    expect(c.ctx.store.data.build.runStop).toBeUndefined();
+    expect(itemOf(c.ctx, "item-002").status).toBe("passed");
+    expect(c.ctx.store.data.phase).toBe("done");
+
+    fs.rmSync(s.dir, { recursive: true, force: true });
+    fs.rmSync(c.dir, { recursive: true, force: true });
+  });
+
+  it("run cap before commit gate: --step=commit never pauses once a run cap tripped; the resume then pauses at the gate", async () => {
+    const setup = async (measureMinutes: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: 60, maxRoundsPerItem: 3 });
+      ctx.config.git.autoCommit = true;
+      ctx.config.measure = { ...ctx.config.measure, enabled: true, command: "npm run qa:metrics" };
+      const clock = fakeClock();
+      const { deps, calls } = u5Deps(
+        clock,
+        two,
+        { ev: (id) => (id === "item-001" && clock.advance(5), evalOut(true, { costUsd: 0 })) },
+        {
+          prepareWorkspace: () => ({ dir, branch: "sparra/test", note: "t" }),
+          measureAccepted: async () => (clock.advance(measureMinutes), okMeasure()),
+          commitItem: async () => ({ ok: true, commits: 1 }),
+        }
+      );
+      return { ctx, dir, calls, deps };
+    };
+    const pauseMd = (ctx: Ctx) => path.join(ctx.paths.dir, "interactive", runIdOf(ctx), "item-001", "pause.md");
+
+    const s = await setup(70);
+    const first = await runBuild(s.ctx, { step: ["commit"] }, s.deps);
+    expect(s.ctx.store.data.build.paused).toBeUndefined();
+    expect(fs.existsSync(pauseMd(s.ctx))).toBe(false);
+    expect(first.out).not.toContain("paused before commit");
+    expect(s.ctx.store.data.build.runStop).toMatchObject({ haltedAt: "post-accept:measure", haltedItemStatus: "passed" });
+    expect(first.res.runCap?.haltedItem).toBe("item-001");
+    expect(itemOf(s.ctx, "item-001").acceptance!.committed).toBeUndefined();
+    expectUntouched(s.ctx, "item-002", s.calls);
+    expect(s.ctx.store.data.phase).toBe("build");
+    expect(first.out).toContain("BUILD STOPPED — run cap");
+
+    // Resume with the cap raised: NOW the commit gate pauses (gate ordering unchanged).
+    s.ctx.config.build.maxWallClockMinutesPerRun = 0;
+    await runBuild(s.ctx, {}, s.deps);
+    expect(s.ctx.store.data.build.paused).toEqual({ kind: "commit", itemId: "item-001", round: 1 });
+    expect(fs.existsSync(pauseMd(s.ctx))).toBe(true);
+    expect(itemOf(s.ctx, "item-002").status).toBe("pending");
+
+    // Contrast: measure takes 5 min → the first run writes the commit pause directly.
+    const c = await setup(5);
+    await runBuild(c.ctx, { step: ["commit"] }, c.deps);
+    expect(c.ctx.store.data.build.paused?.kind).toBe("commit");
+    expect(c.ctx.store.data.build.runStop).toBeUndefined();
+
+    fs.rmSync(s.dir, { recursive: true, force: true });
+    fs.rmSync(c.dir, { recursive: true, force: true });
+  });
+
+  it("item wall-clock post-accept: crossing the item cap after acceptance keeps the item passed and the run continues", async () => {
+    const run = async (measureMinutes: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerItem: 20, maxWallClockMinutesPerRun: 0, maxRoundsPerItem: 3 });
+      ctx.config.measure = { ...ctx.config.measure, enabled: true, command: "npm run qa:metrics" };
+      const clock = fakeClock();
+      let measures = 0;
+      const { deps } = u5Deps(
+        clock,
+        two,
+        { ev: (id) => (id === "item-001" && clock.advance(5), evalOut(true, { costUsd: 0 })) },
+        {
+          measureAccepted: async () => {
+            if (++measures === 1) clock.advance(measureMinutes);
+            return okMeasure();
+          },
+        }
+      );
+      return { ctx, dir, ...(await runBuild(ctx, { workspaceOverride: dir }, deps)) };
+    };
+
+    const crossed = await run(30);
+    const st = itemOf(crossed.ctx, "item-001");
+    expect(st.status).toBe("passed");
+    expect(st.acceptance).toMatchObject({ reconciled: true, measured: true, committed: true, memoryAppended: true });
+    expect(fs.existsSync(crossed.ctx.paths.stopReportFile(runIdOf(crossed.ctx), "item-001"))).toBe(false);
+    const mem = memoryOf(crossed.ctx);
+    expect(mem).not.toContain("item-001 · BUDGET_EXCEEDED");
+    expect(mem).toContain("item-001 · PASSED:");
+    expect(mem).toMatch(/item-001 · NOTE:.*maxWallClockMinutesPerItem/);
+    expect(crossed.out).toContain("build.maxWallClockMinutesPerItem 20 crossed during post-accept");
+    expect(st.elapsedMs).toBeGreaterThanOrEqual(35 * MIN);
+    expect(itemOf(crossed.ctx, "item-002").status).toBe("passed");
+    expect(crossed.ctx.store.data.build.runStop).toBeUndefined();
+    expect(crossed.ctx.store.data.phase).toBe("done");
+
+    const under = await run(5);
+    expect(memoryOf(under.ctx)).not.toMatch(/NOTE:.*maxWallClockMinutesPerItem/);
+    expect(under.out).not.toContain("crossed during post-accept");
+    expect(itemOf(under.ctx, "item-001").status).toBe("passed");
+    expect(itemOf(under.ctx, "item-002").status).toBe("passed");
+
+    fs.rmSync(crossed.dir, { recursive: true, force: true });
+    fs.rmSync(under.dir, { recursive: true, force: true });
+  });
+
+  it("old per-item knobs alone halt exactly as before (reason names maxBudgetUsdPerItem / maxTokensPerItem)", async () => {
+    const usd = await makeCtx({ maxBudgetUsdPerItem: 0.01, maxRoundsPerItem: 3 });
+    const { deps: d1 } = u5Deps(fakeClock(), [wi("item-001")], { gen: () => genOut({ costUsd: 5 }) });
+    await runBuild(usd.ctx, { workspaceOverride: usd.dir }, d1);
+    expect(stopReportOf(usd.ctx, "item-001")).toContain("$5.000 ≥ cap $0.01 — crossed cap build.maxBudgetUsdPerItem $0.01 (during generate)");
+
+    const tok = await makeCtx({ maxBudgetUsdPerItem: 0, maxTokensPerItem: 1000, maxRoundsPerItem: 3 });
+    const { deps: d2 } = u5Deps(fakeClock(), [wi("item-001")], { gen: () => genOut({ costUsd: 0, tokens: 5000 }) });
+    await runBuild(tok.ctx, { workspaceOverride: tok.dir }, d2);
+    expect(stopReportOf(tok.ctx, "item-001")).toContain("5000 tokens ≥ cap 1000 — crossed cap build.maxTokensPerItem 1000 (during generate)");
+
+    fs.rmSync(usd.dir, { recursive: true, force: true });
+    fs.rmSync(tok.dir, { recursive: true, force: true });
   });
 });
