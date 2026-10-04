@@ -14,6 +14,7 @@ import { snapshotArtifact, enforceArtifactIntegrity, realIntegrityDeps, type Int
 import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
+import { assertionBullet, redactAssertion, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { runVerifyCommand } from "./exec.ts";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 
@@ -930,8 +931,9 @@ function redactVerdict(v: Verdict, holdoutText: string): Verdict {
     ...v,
     blocking: v.blocking.map((b) => redactHoldout(b, holdoutText)),
     notes: redactHoldout(v.notes, holdoutText),
-    // Rebuild each assertion to the exact schema (no spread) so no stray field survives.
-    assertions: v.assertions.map((a) => ({ id: a.id, pass: a.pass, evidence: redactHoldout(a.evidence, holdoutText) })),
+    // Rebuild each assertion to the exact schema (no spread) so no stray field survives; evidence
+    // AND every structured field (expected/actual/repro/files) are redacted.
+    assertions: v.assertions.map((a) => redactAssertion(a, holdoutText)),
     // U3: the CONTRACT-CONTRADICTED entries' `holdout` field IS holdout text; redact every field
     // (contractClause/reason too, defensively) so nothing reaches the conductor unredacted.
     ...(v.holdoutContradictions
@@ -964,7 +966,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map((a) => `- #${a.id}: ${a.evidence}`).join("\n") || "_none_"}${renderEnvBlockSection(verdict.envBlock)}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map((a) => `- #${a.id}: ${a.evidence}`).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}${renderEnvBlockSection(verdict.envBlock)}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1009,6 +1011,7 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
         id: normalizeAssertionId((a as { id?: unknown })?.id),
         pass: Boolean((a as { pass?: unknown })?.pass),
         evidence: String((a as { evidence?: unknown })?.evidence ?? ""),
+        ...structuredEvidenceFrom(a),
       }))
     : [];
   const unrunAssertionIds = unrunIdsFrom(parsed).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));

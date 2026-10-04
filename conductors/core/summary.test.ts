@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { RunRolePayload } from "../../src/roleEnvelope.ts";
-import { HOLDOUT_BEARING_FIELDS, PARENT_SAFE_FIELDS, toParentSummary } from "./summary.ts";
+import { HOLDOUT_BEARING_FIELDS, PARENT_SAFE_ASSERTION_FIELDS, PARENT_SAFE_FIELDS, toParentSummary } from "./summary.ts";
 
 const CANARY = "SPARRA_HOLDOUT_CANARY_DO_NOT_LEAK";
 
@@ -77,5 +77,24 @@ describe("toParentSummary (the holdout wall)", () => {
     for (const h of HOLDOUT_BEARING_FIELDS) {
       expect(PARENT_SAFE_FIELDS as readonly string[]).not.toContain(h);
     }
+  });
+
+  it("PARENT_SAFE_ASSERTION_FIELDS is the deliberate per-assertion allowlist (U6 structured evidence)", () => {
+    expect([...PARENT_SAFE_ASSERTION_FIELDS]).toEqual(["id", "pass", "evidence", "expected", "actual", "repro", "files"]);
+  });
+
+  it("rebuilds each failedAssertions element: keeps the allowlisted keys, drops holdoutQuote + unknown keys", () => {
+    const env = fullEnvelope();
+    const structured = { id: 1, pass: false, evidence: "boom", expected: "5", actual: "3", repro: "npm test -- x", files: ["src/a.ts:12"] };
+    env.failedAssertions = [
+      { ...structured, holdoutQuote: CANARY, futureKey: CANARY } as unknown as NonNullable<RunRolePayload["failedAssertions"]>[number],
+      { id: "2b", pass: false, evidence: "plain" },
+    ];
+    const s = toParentSummary(env);
+    expect(s.failedAssertions?.[0]).toEqual(structured);
+    expect(Object.keys(s.failedAssertions?.[1] ?? {}).sort()).toEqual(["evidence", "id", "pass"]);
+    expect(JSON.stringify(s)).not.toContain(CANARY);
+    // The input envelope is not mutated.
+    expect(JSON.stringify(env.failedAssertions)).toContain(CANARY);
   });
 });

@@ -225,7 +225,7 @@ OUTPUT — end with a fenced \`\`\`json block EXACTLY in this shape, nothing aft
   "holdoutContradictions": [{"holdout": "the holdout check text", "contractClause": "verbatim quote of the agreed-contract clause it contradicts", "reason": "why it directly contradicts"}]
 }
 \`\`\`
-Exactly ONE \`assertions\` entry per contract assertion, keyed by the contract's OWN id (keep sub-ids distinct; never merge/renumber/duplicate ids — the harness counts pass/fail/un-run off them).
+Exactly ONE \`assertions\` entry per contract assertion, keyed by the contract's OWN id (keep sub-ids distinct; never merge/renumber/duplicate ids — the harness counts pass/fail/un-run off them). On a FAILED (or, where useful, UN-RUN) assertion also add brief \`"expected"\` (what the contract required), \`"actual"\` (what you observed), \`"repro"\` (exact command/steps) and \`"files"\` (["path:line"]); omit them on passes.
 \`holdoutContradictions\` is normally EMPTY. Flag a HOLDOUT check there ONLY when it DIRECTLY, logically contradicts the agreed contract — it demands what the contract explicitly FORBIDS, or forbids what the contract explicitly MANDATES; \`contractClause\` MUST quote the contradicted clause VERBATIM (a distinctive span, not a bare token). A flag is a distinct conflict signal — NEITHER an artifact pass nor a fail: the harness retires that holdout from grading, it is not marked failed. "Inconvenient" or "seems wrong" NEVER qualifies.
 Be harsh but fair. Passing something broken, slop, or working only on a lucky run / degenerate input / hand-fixed harness is your failure.`,
 

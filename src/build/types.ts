@@ -29,7 +29,18 @@ export type ExerciseStatus = "ran" | "blocked" | "mixed";
 export type AssertionId = number | string;
 
 export interface Verdict {
-  assertions: { id: AssertionId; pass: boolean; evidence: string }[];
+  /** `expected`/`actual`/`repro`/`files` are OPTIONAL structured evidence (U6) on failed/un-run
+   *  assertions — parsed, capped, holdout-redacted and rendered via `structuredEvidence.ts`. An
+   *  absent field is omitted from the object, never set to `undefined`. */
+  assertions: {
+    id: AssertionId;
+    pass: boolean;
+    evidence: string;
+    expected?: string;
+    actual?: string;
+    repro?: string;
+    files?: string[];
+  }[];
   /** Assertion ids the evaluator could not execute for an environment/tooling reason. These are
    *  no-signal, distinct from failed assertions, and excluded from assertion-anchored caps. */
   unrunAssertionIds?: AssertionId[];

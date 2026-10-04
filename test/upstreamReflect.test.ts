@@ -346,7 +346,10 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // which was being handed to Swift/iOS judges. The rule is true of any parallel test runner and
     // stays; the exact vitest strings now reach a vitest judge through the STACK-CONDITIONAL KNOWN
     // RUNNER LIMITS block instead. One existing prompt edited; no new prompt.
-    expect(h.digest("hex")).toBe("3d8be38a736bff7baae13e9c47fc9809b90f86cdd03af2e809520cb563ab37bf");
+    // Regenerated 2026-10-04 (U6 structured evidence): the EVALUATOR prompt's OUTPUT rules gained one
+    // clause asking for optional `expected`/`actual`/`repro`/`files` on FAILED (and useful UN-RUN)
+    // assertions; `evidence` stays required. One existing prompt edited; no new prompt.
+    expect(h.digest("hex")).toBe("d967530ffe1be51b330a44dcae609c0226979951cb5a34b0ad40fc2098859d77");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

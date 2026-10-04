@@ -606,6 +606,14 @@ as before); you now get **both**.
 - **The evaluator may quote holdout** in its evidence/blocking/notes — so the runner
   **redacts** any verbatim holdout line from the verdict before it reaches the conductor
   (the `--out` file and the MCP payload). The conductor never receives holdout text.
+- **Structured evidence in `failedAssertions`.** Each envelope `failedAssertions` element carries
+  `id`, `pass`, `evidence` and — when the evaluator supplied them — the optional `expected`,
+  `actual`, `repro` (exact command/steps) and `files` (`path:line` strings) fields. Each assertion
+  is rebuilt to that exact schema and **every** field (each `files` entry included) is
+  holdout-redacted like `evidence` (`redactAssertion`, `src/build/structuredEvidence.ts`); the
+  auto-persisted verdict file renders them as indented sub-lines under `- #<id>: <evidence>`.
+  A conductor's `toParentSummary` rebuilds each element from the `PARENT_SAFE_ASSERTION_FIELDS`
+  allowlist, so an unknown per-assertion key never reaches the parent.
 - **Fail-closed:** a `--holdout` path that doesn't exist aborts the run.
 - **Backend-agnostic safety:** the generator gets `writeScope=[workspace]`; every other
   role runs read-only — so Codex roles sandbox correctly too (Codex ignores hooks).

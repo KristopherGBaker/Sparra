@@ -26,6 +26,7 @@ import {
   renderRetiredHoldouts,
   parseRetiredHoldouts,
 } from "./holdout.ts";
+import { assertionBullet, redactAssertion, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { RETIRED_HOLDOUT_INSTRUCTION } from "./contract.ts";
 import { calibrationText, existingTestsText, rubricText } from "./modeText.ts";
 import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds } from "./assertionId.ts";
@@ -423,6 +424,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
           id: normalizeAssertionId((a as { id?: unknown })?.id),
           pass: Boolean((a as { pass?: unknown })?.pass),
           evidence: String((a as { evidence?: unknown })?.evidence ?? ""),
+          ...structuredEvidenceFrom(a),
         }))
       : [];
     const rawBlocking = Array.isArray(parsed.blocking) ? parsed.blocking.map((b) => String(b)) : [];
@@ -566,11 +568,8 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
   if (holdoutLines(holdoutText).length) {
     verdict.blocking = verdict.blocking.map((b) => redactHoldout(b, holdoutText));
     verdict.notes = redactHoldout(verdict.notes, holdoutText);
-    verdict.assertions = verdict.assertions.map((a) => ({
-      id: normalizeAssertionId((a as { id?: unknown })?.id),
-      pass: Boolean((a as { pass?: unknown })?.pass),
-      evidence: redactHoldout(String((a as { evidence?: unknown })?.evidence ?? ""), holdoutText),
-    }));
+    // Exact-schema rebuild: evidence AND every structured field (expected/actual/repro/files) redacted.
+    verdict.assertions = verdict.assertions.map((a) => redactAssertion(a, holdoutText));
     // The retirement records are keyed by holdoutId (no holdout text) but the model-authored reason
     // could quote holdout — redact both the durable record and the returned contradiction entries
     // (whose `holdout` field IS holdout text) so nothing reaches the conductor/generator unredacted.
@@ -604,7 +603,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
   await writeText(
     ctx.paths.verdictFile(item.id, round, args.runId),
-    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map((a) => `- #${a.id}: ${a.evidence}`).join("\n") || "_none_"}${renderEnvBlockSection(verdict.envBlock)}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map((a) => `- #${a.id}: ${a.evidence}`).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}${renderEnvBlockSection(verdict.envBlock)}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
   );
 
   if (verdict.verdict === "pass") ok(`${item.id} PASSED round ${round} (${verdict.weightedTotal}).`);

@@ -4,6 +4,7 @@ import type { Paths } from "../paths.ts";
 import type { SparraState } from "../state.ts";
 import type { Verdict } from "./types.ts";
 import { redactHoldout } from "./holdout.ts";
+import { assertionBullet } from "./structuredEvidence.ts";
 import { ensureDir, exists, readText, writeText } from "../util/io.ts";
 
 /**
@@ -82,7 +83,7 @@ export async function writeRoundPause(
     `# Paused after round ${args.round} for ${args.itemId} — ${args.itemTitle}\n\n` +
     `- verdict: **${v.verdict}**  ·  weighted **${v.weightedTotal}** / ${ctx.config.rubric.passThreshold}\n` +
     `- scores: design ${v.scores.design}, originality ${v.scores.originality}, craft ${v.scores.craft}, functionality ${v.scores.functionality}\n\n` +
-    `## Failed assertions (${failed.length}/${v.assertions.length})\n${failed.map((a) => `- #${a.id}: ${a.evidence}`).join("\n") || "_none_"}\n\n` +
+    `## Failed assertions (${failed.length}/${v.assertions.length})\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n` +
     `## Blocking\n${v.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}\n\n## Notes\n${v.notes || "_none_"}\n\n` +
     `## Your move — edit \`decision.json\`, then run \`sparra build\`\n` +
     `- \`continue\` — patch & re-evaluate (edit \`feedback.md\` to steer the next round)\n` +

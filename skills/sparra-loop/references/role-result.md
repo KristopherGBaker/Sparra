@@ -36,6 +36,12 @@ tokens: number?
 costUsd: number?
 ```
 
+Each `failedAssertions` element has `id`, `pass` and `evidence`, plus — when the evaluator
+supplied them — optional structured evidence: `expected` (what the contract required), `actual`
+(what was observed), `repro` (the exact command/steps that show the failure) and `files`
+(`path:line` strings). All are holdout-redacted by the runner, and the parent summary keeps only
+these keys per element. Use `repro` to re-check a failure before re-briefing the generator.
+
 `resultDigest` is the only optional worker synthesis and may index, never replace, control data.
 Recovered generator reports retain both `resultText` and the recovery note in `errors`.
 

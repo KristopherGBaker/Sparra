@@ -167,7 +167,9 @@ Built overnight with Codex as the adversarial reviewer at each step (per the use
    evidence/blocking/notes (and `--out`/MCP); on-disk deny too narrow; trace collisions. Fixed:
    verdict **redaction**, `.sparra/`-wide read-deny + relative-path resolution, randomUUID trace dirs.
 5. **Confirm review** → one residual: untrusted evaluator JSON could smuggle holdout in an *extra*
-   assertion property. Fixed: assertions normalized to exactly `{id,pass,evidence}`.
+   assertion property. Fixed: each assertion is rebuilt to an exact schema (then: id, pass and
+   evidence only; U6 later added the optional `expected`/`actual`/`repro`/`files` fields, each
+   type-checked and holdout-redacted, and unknown keys are still dropped).
 6. **Final sign-off** → leak closed; **shippable: yes.**
 
 Shipped: `src/build/roleRun.ts`, `src/phases/role.ts` (`sparra role run`), `src/mcp/runRoleServer.ts`

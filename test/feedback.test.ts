@@ -438,3 +438,127 @@ describe("renderPatchFeedback — Jev env-block annotation (auto band only)", ()
     expect(renderPatchFeedback(mixedVerdict({ envBlock: { model: "m", assertions: [] } }))).toBe(renderPatchFeedback(mixedVerdict()));
   });
 });
+
+describe("U6 structured evidence in generator feedback", () => {
+  const FULL = { expected: "5", actual: "3", repro: "npm test -- x", files: ["src/a.ts:12", "src/b.ts"] };
+  function u6Verdict(a1: Partial<Verdict["assertions"][number]> = {}, over: Partial<Verdict> = {}): Verdict {
+    return {
+      assertions: [
+        { id: 1, pass: false, evidence: "boom", ...a1 },
+        { id: 2, pass: true, evidence: "ok" },
+      ],
+      scores: { design: 40, originality: 40, craft: 40, functionality: 40 },
+      weightedTotal: 40,
+      verdict: "fail",
+      blocking: ["fix b"],
+      notes: "n",
+      ...over,
+    };
+  }
+
+  /** The rendered block for `#<id>`: its `#id: ` line plus the indented sub-lines under it. */
+  function block(text: string, id = 1): string[] {
+    const lines = text.split("\n");
+    const start = lines.findIndex((l) => l.startsWith(`#${id}: `));
+    expect(start).toBeGreaterThanOrEqual(0);
+    const out = [lines[start]!];
+    for (let i = start + 1; i < lines.length && /^  (expected|actual|repro|files): /.test(lines[i]!); i++) out.push(lines[i]!);
+    return out;
+  }
+  /** Retained content per the contract: strip `#1: ` / `  <label>: `, delete every marker, sum lengths. */
+  function retained(lines: string[], id = 1): number {
+    return lines
+      .map((l, i) => (i === 0 ? l.slice(`#${id}: `.length) : l.replace(/^  (expected|actual|repro|files): /, "")))
+      .map((l) => l.split(TRUNCATION_MARKER).join(""))
+      .reduce((n, l) => n + l.length, 0);
+  }
+
+  it("is byte-identical to today with no structured field (golden literal)", () => {
+    expect(renderPatchFeedback(u6Verdict())).toBe(
+      "Address these blocking issues from the evaluator:\n- fix b\nFailed assertions (id: observed evidence):\n#1: boom"
+    );
+  });
+
+  it("renders all four fields as indented sub-lines in fixed order under `#id: evidence`", () => {
+    const out = renderPatchFeedback(u6Verdict(FULL));
+    expect(out).toContain("#1: boom\n  expected: 5\n  actual: 3\n  repro: npm test -- x\n  files: src/a.ts:12, src/b.ts");
+    expect(out.endsWith("files: src/a.ts:12, src/b.ts")).toBe(true);
+  });
+
+  it("omits absent fields (no empty label lines) and keeps the fixed order", () => {
+    const out = renderPatchFeedback(u6Verdict({ files: ["src/b.ts"], actual: "3" }));
+    expect(block(out)).toEqual(["#1: boom", "  actual: 3", "  files: src/b.ts"]);
+    expect(out).not.toContain("expected:");
+    expect(out).not.toContain("repro:");
+  });
+
+  it("never renders a PASSED assertion's structured fields", () => {
+    const v = u6Verdict(FULL);
+    v.assertions[1] = { id: 2, pass: true, evidence: "ok", expected: "PASSED-EXPECTED", actual: "PASSED-ACTUAL", repro: "PASSED-REPRO", files: ["PASSED-FILE"] };
+    expect(renderPatchFeedback(v)).not.toContain("PASSED-");
+  });
+
+  it("renders an UN-RUN assertion's fields under its un-run line", () => {
+    const out = renderPatchFeedback(u6Verdict(FULL, { unrunAssertionIds: [1] }));
+    expect(out).toContain(
+      "Un-run assertions (no signal; environment/tooling could not execute):\n#1: boom\n  expected: 5\n  actual: 3\n  repro: npm test -- x\n  files: src/a.ts:12, src/b.ts"
+    );
+  });
+
+  it("keeps the Jev env-blocked suffix on the `#id:` line, above the sub-lines", () => {
+    const out = renderPatchFeedback(u6Verdict(FULL, { envBlock: { model: "m", assertions: [{ id: 1, noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" }] } }));
+    expect(block(out)[0]).toMatch(/^#1: boom — likely environment-blocked \(Jev\)/);
+    expect(block(out)[1]).toBe("  expected: 5");
+  });
+
+  describe("ONE aggregate retained-content budget per block", () => {
+    const BIG = {
+      expected: "5",
+      actual: "A".repeat(5000),
+      repro: "R".repeat(1000),
+      files: Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}${"F".repeat(98)}`),
+    };
+    function expectCapped(lines: string[]): void {
+      expect(retained(lines)).toBeLessThanOrEqual(EVIDENCE_CAP);
+      expect(lines[0]).toBe("#1: boom");
+      expect(lines[1]).toBe("  expected: 5");
+      expect(lines.map((l) => l.split(": ")[0]!.trim())).toEqual(["#1", "expected", "actual", "repro", "files"]);
+      for (const l of lines.slice(1)) expect(l.replace(/^  (expected|actual|repro|files): /, "").length).toBeGreaterThan(0);
+      expect(lines.join("\n")).toContain(TRUNCATION_MARKER);
+    }
+
+    it("(a) a non-escalated failed block stays within EVIDENCE_CAP, short fields verbatim", () => {
+      const lines = block(renderPatchFeedback(u6Verdict(BIG)));
+      expectCapped(lines);
+      // Max-min fair: the long fields share what the short ones leave, so the budget is used, not wasted.
+      expect(retained(lines)).toBeGreaterThan(EVIDENCE_CAP - 5);
+    });
+
+    it("(b) an ESCALATED id renders every field verbatim in full, no truncation marker", () => {
+      const lines = block(renderPatchFeedback(u6Verdict(BIG), { escalateAssertionIds: [1] }));
+      expect(lines).toEqual([
+        "#1: boom",
+        "  expected: 5",
+        `  actual: ${BIG.actual}`,
+        `  repro: ${BIG.repro}`,
+        `  files: ${BIG.files.join(", ")}`,
+      ]);
+      expect(lines.join("\n")).not.toContain(TRUNCATION_MARKER);
+    });
+
+    it("(c) the budget holds in pivot + blocked feedback and for an un-run block (escalation never uncaps un-run)", () => {
+      expectCapped(block(renderPivotFeedback(u6Verdict(BIG), { criterion: "functionality", threshold: 70, rounds: 2 })));
+      expectCapped(block(renderBlockedFeedback(u6Verdict(BIG, { exerciseStatus: "blocked" }))));
+      expectCapped(block(renderPatchFeedback(u6Verdict(BIG, { unrunAssertionIds: [1] }), { escalateAssertionIds: [1] })));
+    });
+
+    it("honors an evidenceCap override as the block budget", () => {
+      expect(retained(block(renderPatchFeedback(u6Verdict(BIG), { evidenceCap: 120 })))).toBeLessThanOrEqual(120);
+    });
+
+    it("with no structured field the evidence gets the whole budget (== truncateEvidence)", () => {
+      const long = "x".repeat(2000);
+      expect(block(renderPatchFeedback(u6Verdict({ evidence: long })))).toEqual([`#1: ${truncateEvidence(long, EVIDENCE_CAP)}`]);
+    });
+  });
+});

@@ -1,5 +1,6 @@
 import { assertionKey, assertionKeySet } from "./assertionId.ts";
 import { autoEnvBlockedKeys } from "./envBlockJudge.ts";
+import { structuredEvidenceLines } from "./structuredEvidence.ts";
 import type { AssertionId, Verdict } from "./types.ts";
 
 /**
@@ -11,8 +12,9 @@ import type { AssertionId, Verdict } from "./types.ts";
  * session/result text to the generator. Do NOT add parameters that carry evaluator
  * `resultText` or transcript content.
  *
- * Each failed assertion contributes a `#<id>: <evidence>` line (evidence capped per
- * assertion so one verbose failure can't flood the prompt); passed assertions are
+ * Each failed assertion contributes a `#<id>: <evidence>` line plus indented sub-lines for any
+ * structured `expected`/`actual`/`repro`/`files` evidence (the whole block capped per assertion
+ * so one verbose failure can't flood the prompt — see `structuredEvidence.ts`); passed assertions are
  * omitted — the generator only needs to see why it failed and what was observed.
  * A round's `claimMismatches` (ids + count only) adds ONE calibration nudge.
  *
@@ -22,7 +24,8 @@ import type { AssertionId, Verdict } from "./types.ts";
  * between a plain patch and a full GAN pivot (see `src/phases/build.ts`).
  */
 
-/** Per-assertion evidence cap (chars) — roughly a few lines of observed output. */
+/** Per-assertion block budget (chars of retained evidence + structured-field content) — roughly a
+ *  few lines of observed output. */
 export const EVIDENCE_CAP = 300;
 /** Marks an ELISION in over-cap evidence — placed between the kept head and the kept
  *  error-bearing tail (not a trailing suffix), so a long compiler/test dump keeps both
@@ -32,7 +35,7 @@ export const TRUNCATION_MARKER = " …[truncated]";
 const ERROR_LINE_RE = /error|fail|expected|✕|✗/i;
 
 export interface FeedbackOptions {
-  /** Override the per-assertion evidence cap (chars). Default `EVIDENCE_CAP`. */
+  /** Override the per-assertion block budget (chars). Default `EVIDENCE_CAP`. */
   evidenceCap?: number;
   /** Assertion ids to ESCALATE: render their evidence UNCAPPED and prepend a diagnose-first
    *  instruction naming them (set by the patch branch once an assertion's fail streak reaches
@@ -82,8 +85,9 @@ export function truncateEvidence(evidence: string, cap: number): string {
 /** Appended to a failed-assertion line Jev judged environment-blocked (`envBlock`, auto band). */
 export const ENV_BLOCKED_SUFFIX = " — likely environment-blocked (Jev): confirm the gate runs before changing code";
 
-/** `#<id>: <evidence>` lines for FAILED assertions only, evidence capped + marked — except
- *  ESCALATED ids (`escalateAssertionIds`), whose evidence is rendered UNCAPPED. */
+/** `#<id>: <evidence>` blocks for FAILED assertions only — the evidence line plus any structured
+ *  `expected`/`actual`/`repro`/`files` sub-lines, the WHOLE block within one capped budget and
+ *  marked — except ESCALATED ids (`escalateAssertionIds`), whose block is rendered UNCAPPED. */
 function failedAssertionLines(verdict: Verdict, opts: FeedbackOptions = {}): string[] {
   const cap = opts.evidenceCap ?? EVIDENCE_CAP;
   const escalate = assertionKeySet(opts.escalateAssertionIds);
@@ -92,9 +96,10 @@ function failedAssertionLines(verdict: Verdict, opts: FeedbackOptions = {}): str
   return verdict.assertions
     .filter((a) => !a.pass && !unrun.has(assertionKey(a.id)))
     .map((a) => {
-      const evidence = (a.evidence ?? "").trim();
-      const rendered = escalate.has(assertionKey(a.id)) ? evidence : truncateEvidence(evidence, cap);
-      return `#${a.id}: ${rendered || "(no evidence recorded)"}${envBlocked.has(assertionKey(a.id)) ? ENV_BLOCKED_SUFFIX : ""}`;
+      const budget = escalate.has(assertionKey(a.id)) ? undefined : cap;
+      const [rendered, ...sub] = structuredEvidenceLines({ ...a, evidence: (a.evidence ?? "").trim() }, budget);
+      const head = `#${a.id}: ${rendered || "(no evidence recorded)"}${envBlocked.has(assertionKey(a.id)) ? ENV_BLOCKED_SUFFIX : ""}`;
+      return [head, ...sub].join("\n");
     });
 }
 
@@ -105,9 +110,8 @@ function unrunAssertionLines(verdict: Verdict, opts: FeedbackOptions = {}): stri
   return verdict.assertions
     .filter((a) => unrun.has(assertionKey(a.id)))
     .map((a) => {
-      const evidence = (a.evidence ?? "").trim();
-      const capped = truncateEvidence(evidence, cap);
-      return `#${a.id}: ${capped || "(environment prevented execution)"}`;
+      const [capped, ...sub] = structuredEvidenceLines({ ...a, evidence: (a.evidence ?? "").trim() }, cap);
+      return [`#${a.id}: ${capped || "(environment prevented execution)"}`, ...sub].join("\n");
     });
 }
 

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cmdBuild, type BuildDeps } from "../src/phases/build.ts";
-import { pauseDir, parseSteps, writeCommitPause, writeItemPause } from "../src/build/interactive.ts";
+import { pauseDir, parseSteps, writeCommitPause, writeItemPause, writeRoundPause } from "../src/build/interactive.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig, type SparraConfig } from "../src/config.ts";
@@ -331,6 +331,54 @@ describe("commit/item pause files are holdout-redacted", () => {
     const md = fs.readFileSync(path.join(pauseDir(ctx, runId, "item-001"), "pause.md"), "utf8");
     expect(md).not.toContain(HOLD);
     expect(md).toContain("[redacted: holdout]");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("writeRoundPause — U6 structured evidence in pause.md", () => {
+  const HOLD = "The exact byte-for-byte output must equal the golden file.";
+  const FIELDS = { expected: "5", actual: "3", repro: "npm test -- x", files: ["src/a.ts:12", "src/b.ts"] };
+
+  async function pauseWith(a1: Partial<Verdict["assertions"][number]>, holdoutText = ""): Promise<{ md: string; dir: string }> {
+    const { ctx, dir } = await makeCtx();
+    const verdict: Verdict = {
+      ...makeVerdict(false),
+      assertions: [
+        { id: 1, pass: false, evidence: "boom", ...a1 },
+        { id: 2, pass: true, evidence: "ok", expected: "PASSED-ONLY" },
+      ],
+    };
+    await writeRoundPause(ctx, {
+      runId: "build-u6",
+      itemId: "item-001",
+      itemTitle: "first",
+      round: 1,
+      verdict,
+      holdoutText,
+      defaultDecision: "continue",
+      defaultFeedback: "fb",
+    });
+    return { md: fs.readFileSync(path.join(pauseDir(ctx, "build-u6", "item-001"), "pause.md"), "utf8"), dir };
+  }
+  const failedSection = (md: string): string => md.split("## Failed assertions")[1]!.split("\n").slice(1).join("\n").split("\n\n")[0]!;
+
+  it("renders the structured sub-lines under `- #1: boom`", async () => {
+    const { md, dir } = await pauseWith(FIELDS);
+    expect(failedSection(md)).toBe("- #1: boom\n  expected: 5\n  actual: 3\n  repro: npm test -- x\n  files: src/a.ts:12, src/b.ts");
+    expect(md).not.toContain("PASSED-ONLY");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is exactly the bullet with no structured fields", async () => {
+    const { md, dir } = await pauseWith({});
+    expect(failedSection(md)).toBe("- #1: boom");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("redacts a holdout line planted in `actual`", async () => {
+    const { md, dir } = await pauseWith({ actual: `saw ${HOLD}` }, `# Holdout\n- ${HOLD}\n`);
+    expect(md).not.toContain(HOLD);
+    expect(md).toContain("  actual: saw [redacted: holdout]");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

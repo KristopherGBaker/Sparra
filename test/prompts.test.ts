@@ -56,6 +56,25 @@ describe("evaluator prompt — environmental blockers route to notes, not `block
   });
 });
 
+describe("evaluator prompt — U6 structured evidence on failed/un-run assertions", () => {
+  const ev = DEFAULT_PROMPTS.evaluator!;
+  const output = ev.slice(ev.indexOf("OUTPUT —"));
+  it("asks for expected/actual/repro/files, scoped to FAILED (and useful UN-RUN) assertions, inside the OUTPUT rules", () => {
+    for (const k of ['"expected"', '"actual"', '"repro"', '"files"']) expect(output).toContain(k);
+    expect(output).toContain("On a FAILED (or, where useful, UN-RUN) assertion also add");
+    expect(output).toContain("omit them on passes");
+  });
+  it("keeps `evidence` required in the example and states the clause ONCE", () => {
+    expect(output).toContain('"evidence": "ran X, saw Y"');
+    expect(ev.match(/"repro"/g)?.length).toBe(1);
+  });
+  it("adds the clause to NO other role prompt", () => {
+    for (const [role, body] of Object.entries(DEFAULT_PROMPTS)) {
+      if (role !== "evaluator") expect(body, role).not.toContain('"repro"');
+    }
+  });
+});
+
 describe("contract-generator prompt — teardown-crashy sentinel output guidance", () => {
   const cg = DEFAULT_PROMPTS["contract-generator"]!;
   it("prefers artifact-emitted sentinel output once, in the existing verify-command clause", () => {

@@ -67,6 +67,32 @@ export const PARENT_SAFE_FIELDS = [
 
 export type ParentSafeField = (typeof PARENT_SAFE_FIELDS)[number];
 
+type FailedAssertion = NonNullable<RunRolePayload["failedAssertions"]>[number];
+
+/**
+ * The per-element allowlist for `failedAssertions`: each element is REBUILT from these keys (the
+ * structured `expected`/`actual`/`repro`/`files` evidence included deliberately — the runner has
+ * already holdout-redacted them), so a key a future runner adds to an assertion is dropped here
+ * until a human consciously allowlists it, exactly like the top-level fields.
+ */
+export const PARENT_SAFE_ASSERTION_FIELDS = [
+  "id",
+  "pass",
+  "evidence",
+  "expected",
+  "actual",
+  "repro",
+  "files",
+] as const satisfies readonly (keyof FailedAssertion)[];
+
+function toParentAssertion(a: FailedAssertion): FailedAssertion {
+  const out: Partial<Record<keyof FailedAssertion, unknown>> = {};
+  for (const key of PARENT_SAFE_ASSERTION_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(a, key)) out[key] = a[key];
+  }
+  return out as FailedAssertion;
+}
+
 /**
  * Compile-time holdout guard: if any {@link HoldoutBearingField} ever appears in
  * {@link PARENT_SAFE_FIELDS}, this type resolves to an error-message tuple instead of `true` and the
@@ -86,7 +112,8 @@ export type ParentSummary = Pick<RunRolePayload, ParentSafeField>;
 /**
  * Project a full canonical role-result envelope down to the parent-safe summary: only the
  * allowlisted fields that are actually present on the input. Holdout-bearing and unknown fields are
- * dropped, full stop.
+ * dropped, full stop — and each `failedAssertions` element is rebuilt from
+ * {@link PARENT_SAFE_ASSERTION_FIELDS}, so unknown element keys are dropped too.
  */
 export function toParentSummary(payload: RunRolePayload): ParentSummary {
   const summary: Partial<Record<ParentSafeField, unknown>> = {};
@@ -94,6 +121,9 @@ export function toParentSummary(payload: RunRolePayload): ParentSummary {
     if (Object.prototype.hasOwnProperty.call(payload, field)) {
       summary[field] = payload[field];
     }
+  }
+  if (Array.isArray(payload.failedAssertions)) {
+    summary.failedAssertions = payload.failedAssertions.map(toParentAssertion);
   }
   return summary as ParentSummary;
 }

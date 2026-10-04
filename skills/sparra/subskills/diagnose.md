@@ -58,6 +58,13 @@ From the project root (the dir you ran `sparra` in):
 5. **`.sparra/verdicts/<run>/<id>.r<n>.verdict.md`** — per-round grade: weighted total vs
    threshold, per-criterion scores, **failed assertions with evidence**, blocking issues, and a
    `<details>` block with the raw evaluator output. This tells you *why* an item failed a round.
+   A failed (or un-run) assertion may carry **structured evidence** as indented sub-lines under
+   `- #<id>: <evidence>`: `expected` (what the contract required) vs `actual` (what was observed)
+   is the gap to close; `repro` is the exact command/steps — run it yourself to confirm the
+   failure before changing code (and to tell an artifact defect from an environment block);
+   `files` (`path:line`) are where to look first. The same fields reach the generator's next-round
+   feedback (one shared char budget per assertion, uncapped once escalated) and the envelope's
+   `failedAssertions`, all holdout-redacted. Absent sub-lines just mean the evaluator gave prose only.
    Autonomous build verdicts live in a **run-scoped** subdir (so runs reusing item ids never
    collide); interactive/loop evaluator role-runs auto-persist a redacted verdict to
    **`.sparra/verdicts/role-run-evaluator-<stamp>.verdict.md`** even with no `out` given.
