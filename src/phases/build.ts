@@ -49,6 +49,7 @@ import type { AssertionId, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import type { RoleConfig } from "../config.ts";
 import { writeStopReport, type StopReportInput } from "../stopReport.ts";
+import { readiness, validateDepGraph } from "../build/depGraph.ts";
 
 /** Injectable seams so the build orchestration is testable without the SDK/git. */
 export interface BuildDeps {
@@ -145,18 +146,18 @@ export async function cmdBuild(
   ctx: Ctx,
   opts: { fresh?: boolean; only?: string; workspaceOverride?: string; quiet?: boolean; step?: Step[] } = {},
   depOverrides: Partial<BuildDeps> = {}
-): Promise<{ passed: number; failed: number; budgetExceeded: number; total: number; runId: string }> {
+): Promise<{ passed: number; failed: number; budgetExceeded: number; blocked: number; total: number; runId: string }> {
   const d: BuildDeps = { ...defaultDeps, ...depOverrides };
   banner("Phase C · AUTONOMOUS BUILD");
   const b = ctx.store.data;
 
   if (b.phase !== "frozen" && b.phase !== "build" && b.phase !== "done") {
     warn(`Build requires a frozen plan. Current phase: ${b.phase}. Run \`sparra freeze\` first.`);
-    return { passed: 0, failed: 0, budgetExceeded: 0, total: 0, runId: "" };
+    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId: "" };
   }
   if (!exists(ctx.paths.frozenPlan) && !exists(ctx.paths.plan)) {
     warn("No plan found to build from.");
-    return { passed: 0, failed: 0, budgetExceeded: 0, total: 0, runId: "" };
+    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId: "" };
   }
 
   // Surface prompt drift once at build start via the shared summarizer, so this note reads
@@ -232,9 +233,15 @@ export async function cmdBuild(
   await ctx.store.save();
   if (allItems.length === 0) {
     await ctx.store.transition("done", true);
-    return { passed: 0, failed: 0, budgetExceeded: 0, total: 0, runId };
+    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId };
   }
-  const items = opts.only ? allItems.filter((i) => i.id === opts.only) : allItems;
+  // Dependency order: run items topologically (ties keep decomposer order). `decompose` already
+  // validated + warned on the graph; re-validating here is silent and only guarantees an acyclic,
+  // dangling-free graph even for an injected/hand-built item list. `--only` filters that order.
+  const graph = validateDepGraph(allItems);
+  const byId = new Map(graph.items.map((it) => [it.id, it] as const));
+  const ordered = graph.order.map((id) => byId.get(id)!);
+  const items = opts.only ? ordered.filter((i) => i.id === opts.only) : ordered;
 
   // A single interactive pause is in flight at a time. Refuse a `--only` that would skip it
   // (which would orphan or overwrite the pause); resume the paused item first, or start fresh.
@@ -243,7 +250,7 @@ export async function cmdBuild(
       `Item ${b.build.paused.itemId} is paused at an interactive checkpoint — resume it first ` +
         `(\`sparra build\` without --only) or restart with \`sparra build --fresh\`.`
     );
-    return { passed: 0, failed: 0, budgetExceeded: 0, total: 0, runId };
+    return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId };
   }
 
   const nextSeq = () => {
@@ -626,6 +633,36 @@ export async function cmdBuild(
       detail(`${item.id} already ${st.status} — skipping.`);
       continue;
     }
+
+    // ── Dependency gate. Evaluated against the CURRENT statuses (items earlier in the topological
+    // order have already run this pass), so a dependency that passed later unblocks a `blocked`
+    // item. A dependency that ended non-passed blocks it: recorded as `blocked` and NOT attempted
+    // (no spend on a missing foundation). `--only` is an explicit human override: it warns on any
+    // unmet dependency and proceeds. An in-flight interactive pause of this item is resumed as-is. ──
+    let unmetNote: string | undefined;
+    if (b.build.paused?.itemId !== item.id) {
+      const statusOf = (id: string) => b.build.items[id]?.status;
+      const blockers = readiness(graph.items, statusOf).blocked.find((x) => x.id === item.id)?.blockedBy ?? [];
+      if (blockers.length && !opts.only) {
+        st.status = "blocked";
+        st.blockedBy = blockers;
+        await ctx.store.save();
+        warn(`${item.id} blocked by ${blockers.map((id) => `${id} (${statusOf(id)})`).join(", ")} — dependency did not pass; not attempted.`);
+        continue;
+      }
+      if (st.status === "blocked") {
+        st.status = "pending";
+        delete st.blockedBy;
+        await ctx.store.save();
+        if (!opts.only) info(`${item.id}: dependencies now passed — unblocked.`);
+      }
+      const unmet = item.dependsOn.filter((id) => statusOf(id) !== "passed");
+      if (unmet.length) {
+        unmetNote =
+          `${item.id} has unmet dependencies (${unmet.map((id) => `${id}: ${statusOf(id) ?? "not run"}`).join(", ")})` +
+          (opts.only ? " — --only is an explicit override; proceeding." : " — proceeding.");
+      }
+    }
     b.build.currentItem = item.id;
 
     // ── Attempt ledger (U1): the durable, append-only per-round record of what was tried, what it
@@ -655,9 +692,7 @@ export async function cmdBuild(
       ledger({ round: st.round, kind: roundKind, decision, score: null, verdict: null, verdictPath: null, reason, cost: st.costUsd ?? null });
 
     step(`${item.id}: ${item.title}`);
-    if (!depsSatisfied(item, b.build.items)) {
-      warn(`${item.id} has unmet dependencies (${item.dependsOn.join(", ")}); attempting anyway.`);
-    }
+    if (unmetNote) warn(unmetNote);
 
     // Prior cross-run learnings — read once per item, threaded into every role.
     const priorLearnings = await d.readMemory(ctx.paths);
@@ -1609,25 +1644,19 @@ export async function cmdBuild(
 
   // Stopped at the human's request (`item` gate "stop"): stay in phase "build" — NOT done —
   // with no pause set, so a plain `sparra build` resumes from the NEXT item.
-  if (humanStop) {
-    await ctx.store.save();
-    banner("BUILD STOPPED — by you");
-    info("Stopped at your request. Re-run `sparra build` to resume from the next item.");
-    const states0 = Object.values(b.build.items);
-    return {
-      passed: states0.filter((s) => s.status === "passed").length,
-      failed: states0.filter((s) => s.status === "failed").length,
-      budgetExceeded: states0.filter((s) => s.status === "budget_exceeded").length,
-      total: items.length,
-      runId,
-    };
-  }
-
   // Summary.
   const states = Object.values(b.build.items);
   const passed = states.filter((s) => s.status === "passed").length;
   const failed = states.filter((s) => s.status === "failed").length;
   const budgetHalted = states.filter((s) => s.status === "budget_exceeded").length;
+  const blocked = states.filter((s) => s.status === "blocked").length;
+
+  if (humanStop) {
+    await ctx.store.save();
+    banner("BUILD STOPPED — by you");
+    info("Stopped at your request. Re-run `sparra build` to resume from the next item.");
+    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
+  }
 
   // Paused at an interactive checkpoint (`--step`): stay in phase "build" — NOT done — and tell
   // the human what to edit. Resume with `sparra build` once they've recorded a decision.
@@ -1638,7 +1667,7 @@ export async function cmdBuild(
       `Paused at an interactive checkpoint. Review/edit the steering folder under ` +
         `${path.relative(ctx.root, path.join(ctx.paths.dir, "interactive", runId))}, then re-run \`sparra build\` to continue.`
     );
-    return { passed, failed, budgetExceeded: budgetHalted, total: items.length, runId };
+    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
   }
 
   // Paused on a provider limit (auto-restart exhausted): stay in phase "build" — NOT done — so
@@ -1647,7 +1676,7 @@ export async function cmdBuild(
     await ctx.store.save();
     banner("BUILD PAUSED — provider limit");
     warn(`Paused after ${restarts} auto-restart wait(s) (maxRestarts ${ar.maxRestarts}). State is saved; re-run \`sparra build\` to resume from where it stopped.`);
-    return { passed, failed, budgetExceeded: budgetHalted, total: items.length, runId };
+    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
   }
 
   // An interactive pause set by a PRIOR run can survive if this run didn't touch that item
@@ -1660,7 +1689,7 @@ export async function cmdBuild(
       `Item ${b.build.paused.itemId} is still paused at an interactive checkpoint (not part of this run). ` +
         `Run \`sparra build\` (no --only) to resume it, or \`sparra build --fresh\` to start over.`
     );
-    return { passed, failed, budgetExceeded: budgetHalted, total: items.length, runId };
+    return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
   }
 
   b.build.currentItem = undefined;
@@ -1668,7 +1697,7 @@ export async function cmdBuild(
 
   banner("BUILD COMPLETE");
   ok(
-    `${passed}/${items.length} items passed${failed ? `, ${failed} failed` : ""}${budgetHalted ? `, ${budgetHalted} over budget` : ""}. cumulative $${totalCost.toFixed(3)}`
+    `${passed}/${items.length} items passed${failed ? `, ${failed} failed` : ""}${budgetHalted ? `, ${budgetHalted} over budget` : ""}${blocked ? `, ${blocked} blocked` : ""}. cumulative $${totalCost.toFixed(3)}`
   );
   for (const item of items) {
     const s = b.build.items[item.id];
@@ -1679,9 +1708,11 @@ export async function cmdBuild(
         ? color.red("✗")
         : s?.status === "budget_exceeded"
         ? color.yellow("$")
+        : s?.status === "blocked"
+        ? color.gray("⊣")
         : color.yellow("•");
     detail(
-      `${mark} ${item.id} ${item.title} — ${s?.status} (rounds ${s?.round}, pivots ${s?.pivots}, score ${s?.lastScore ?? "-"}, $${(s?.costUsd ?? 0).toFixed(3)}, ${s?.tokensUsed ?? 0} tok)`
+      `${mark} ${item.id} ${item.title} — ${s?.status}${s?.status === "blocked" ? ` by ${(s.blockedBy ?? []).join(", ")}` : ""} (rounds ${s?.round}, pivots ${s?.pivots}, score ${s?.lastScore ?? "-"}, $${(s?.costUsd ?? 0).toFixed(3)}, ${s?.tokensUsed ?? 0} tok)`
     );
   }
   info(`traces:    ${path.relative(ctx.root, traceDir)}`);
@@ -1693,11 +1724,7 @@ export async function cmdBuild(
   }
   info("Review the work, then `sparra reflect` to improve the prompts from this run's traces.");
 
-  return { passed, failed, budgetExceeded: budgetHalted, total: items.length, runId };
-}
-
-function depsSatisfied(item: WorkItem, items: Record<string, ItemState>): boolean {
-  return item.dependsOn.every((d) => items[d]?.status === "passed");
+  return { passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId };
 }
 
 /** Read frozen plan for callers that want a quick sanity check. */

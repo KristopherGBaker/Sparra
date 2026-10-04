@@ -97,7 +97,9 @@ matching `resumeSessionId`/`resumeBackend` inputs. Evaluator JSON intentionally 
 and `traceDir`; non-evaluators use `resultText`, and both include `errors`.
 
 `--root <dir>` targets a project; otherwise the cwd is used. Re-running `sparra build`
-resumes — passed/abandoned/budget_exceeded items are skipped.
+resumes in dependency order — `passed`, `abandoned` and `budget_exceeded` items stay skipped; a `blocked` item
+(a dependency did not pass; never attempted) is re-checked and built once its dependencies pass.
+`--only <id>` warns on unmet dependencies and proceeds (explicit override).
 
 **Headless conductor (`sparra conduct "<prompt>"`).** Drives the whole conductor pattern from ONE
 prompt (no `sparra init` needed): decompose → per-unit contract-negotiate → generate → cross-model
@@ -240,7 +242,8 @@ Quick triage (from the project's `.sparra/`):
 node -e "const s=require('./.sparra/state.json');console.log('phase',s.phase);for(const[k,v]of Object.entries(s.build.items||{}))console.log(k,v.status,'r'+v.round,'score',v.lastScore,'$'+(v.costUsd||0).toFixed(2),(v.tokensUsed||0)+'tok')"
 ls .sparra/workitems/items.json .sparra/contracts .sparra/verdicts .sparra/traces
 ```
-Then, by symptom: a terminal NON-PASS item/unit (`budget_exceeded`/`failed`/inconclusive/`abandoned`,
+Then, by symptom: a `blocked` item (`sparra status` shows `blocked by <id>`) wrote no report —
+diagnose the named dependency instead; a stop-report-bearing terminal NON-PASS item/unit (`budget_exceeded`/`failed`/inconclusive/`abandoned`,
 conduct `exhausted`/`error`) → its **stop report** first — `reports/<run>/<id>.stop.md` (build) or
 `conduct/<run>/<unit>/stop.md` (conduct; its path is on the unit's `run.json` + `conduct --status`):
 the stop reason (tripped cap + value / rounds exhausted / error), best score+round, spend, artifact

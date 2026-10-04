@@ -16,7 +16,11 @@ export type Phase =
   | "done";
 
 export interface ItemState {
-  status: "pending" | "contracting" | "building" | "passed" | "failed" | "abandoned" | "budget_exceeded";
+  /** `blocked` = not attempted because a dependency ended non-passed (see `build/depGraph.ts`);
+   *  re-checked on every build run, so a dependency that passes later unblocks it. */
+  status: "pending" | "contracting" | "building" | "passed" | "failed" | "abandoned" | "budget_exceeded" | "blocked";
+  /** The direct dependencies that blocked this item (set only while `status` is `blocked`). */
+  blockedBy?: string[];
   round: number;
   pivots: number;
   /** Consecutive rounds each rubric criterion stayed below the pivot threshold. */

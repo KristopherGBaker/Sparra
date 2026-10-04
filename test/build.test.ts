@@ -7,7 +7,8 @@ import { decompose } from "../src/build/decompose.ts";
 import { diffClaims } from "../src/build/claims.ts";
 import { DEFAULT_PROMPTS } from "../src/prompts.ts";
 import { Paths } from "../src/paths.ts";
-import { StateStore } from "../src/state.ts";
+import { StateStore, newState, type ItemState } from "../src/state.ts";
+import { validateDepGraph } from "../src/build/depGraph.ts";
 import { maybeResetWorkspace, type ResetDeps } from "../src/build/reset.ts";
 import { APPROACH_CAP, FAILURE_CAP } from "../src/build/attempts.ts";
 import { TRUNCATION_MARKER } from "../src/build/feedback.ts";
@@ -2600,6 +2601,301 @@ describe("cmdBuild — evaluator limitHit takes INFRA-RETRY path: round given ba
     // failedRounds should be 0 — the auth round was given back, so no real fail was counted.
     // (If the round had been consumed, it would be 1, triggering escalation.)
     expect(st.failedRounds ?? 0).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ───────────────────────────── U1: validated dependency graph + dependency-ordered build ─────────────────────────────
+
+describe("dependency graph — decompose validation", () => {
+  function decomposeWith(rawItems: unknown[]) {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      return {
+        ok: true, subtype: "success", resultText: "```json\n" + JSON.stringify(rawItems) + "\n```", sessionId: "d",
+        costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+      };
+    };
+    return { calls, fn };
+  }
+  const raw = (id: string, dependsOn: string[]) => ({ id, title: id, summary: "", dependsOn, rationale: "" });
+
+  it("dependency: fresh decompose strips self/unknown edges and edges to items dropped by the build.maxItems clamp", async () => {
+    const { ctx, dir } = await makeCtx({ maxItems: 3 });
+    const rec = decomposeWith([
+      raw("item-001", []),
+      raw("item-002", ["item-002", "nope"]),
+      raw("item-003", ["item-004"]),
+      raw("item-004", []),
+    ]);
+    const out = captureStdout();
+    const result = await decompose(ctx, path.join(dir, "trace"), true, dir, rec.fn);
+    out.restore();
+    const written = JSON.parse(fs.readFileSync(ctx.paths.workitemsFile, "utf8")) as WorkItem[];
+    expect(written).toHaveLength(3);
+    expect(written.find((i) => i.id === "item-003")!.dependsOn).toEqual([]);
+    expect(written.find((i) => i.id === "item-002")!.dependsOn).toEqual([]);
+    expect(result).toEqual(written);
+    const log = out.lines();
+    expect(log.split("\n").some((l) => l.includes("build.maxItems") && l.includes("item-004") && l.includes("item-003"))).toBe(true);
+    expect(log).toMatch(/item-002 depends on itself/);
+    expect(log).toMatch(/item-002 depends on unknown item "nope"/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: fresh decompose breaks a cycle so the written items.json is a valid graph", async () => {
+    const { ctx, dir } = await makeCtx();
+    const rec = decomposeWith([raw("item-001", ["item-002"]), raw("item-002", ["item-001"])]);
+    const out = captureStdout();
+    await decompose(ctx, path.join(dir, "trace"), true, dir, rec.fn);
+    out.restore();
+    const written = JSON.parse(fs.readFileSync(ctx.paths.workitemsFile, "utf8")) as WorkItem[];
+    expect(written.map((i) => i.dependsOn)).toEqual([[], ["item-001"]]);
+    expect(out.lines()).toMatch(/item-001 → item-002/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: an existing items.json is validated on load with no model call, one warning per defect", async () => {
+    const { ctx, dir } = await makeCtx();
+    const fileItems = [
+      { id: "a", dependsOn: ["b", "ghost"] },
+      { id: "b", dependsOn: ["a"] },
+      { id: "c", dependsOn: ["c"] },
+      { id: "b", dependsOn: [] },
+    ];
+    fs.writeFileSync(ctx.paths.workitemsFile, JSON.stringify(fileItems));
+    const spy = vi.fn(async (_p: RunSessionParams): Promise<RunResult> => {
+      throw new Error("decomposer must not run when items.json exists");
+    });
+    const out = captureStdout();
+    const result = await decompose(ctx, path.join(dir, "trace"), false, dir, spy);
+    out.restore();
+    expect(spy).toHaveBeenCalledTimes(0);
+    expect(result).toEqual(validateDepGraph(fileItems).items);
+    expect(result.map((i) => i.id)).toEqual(["a", "b", "c"]);
+    expect(result.find((i) => i.id === "c")!.dependsOn).toEqual([]);
+    expect(result.flatMap((i) => i.dependsOn)).not.toContain("ghost");
+    expect(validateDepGraph(result).cycles).toEqual([]);
+    const lines = out.lines().split("\n");
+    expect(lines.filter((l) => l.includes("ghost"))).toHaveLength(1);
+    expect(lines.filter((l) => /c depends on itself/.test(l))).toHaveLength(1);
+    expect(lines.filter((l) => /duplicate item id "b"/.test(l))).toHaveLength(1);
+    expect(lines.filter((l) => l.includes("removing edge a → b"))).toHaveLength(1);
+    // The file itself is the human's to fix — left as written.
+    expect(JSON.parse(fs.readFileSync(ctx.paths.workitemsFile, "utf8"))).toEqual(fileItems);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("dependency graph — dependency-ordered build", () => {
+  const wi = (id: string, dependsOn: string[] = []): WorkItem => ({ id, title: id, summary: "", dependsOn, rationale: "" });
+
+  /** Deps recording which items reached contracting + generation; `passing` decides each eval. */
+  function trackingDeps(list: WorkItem[], passing: (id: string) => boolean) {
+    const contracted: string[] = [];
+    const generated: string[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => list,
+      negotiateContract: async (_ctx, item) => {
+        contracted.push(item.id);
+        return { text: "contract", agreed: true, tracesUsed: 0 };
+      },
+      generateItem: async (args) => {
+        generated.push(args.item.id);
+        return genOut();
+      },
+      evaluateItem: async (args) => evalOut(passing(args.item.id)),
+    };
+    return { deps, contracted, generated };
+  }
+
+  /** Seed a resumable run with pre-set item statuses (as an earlier `sparra build` would leave). */
+  async function seedRun(ctx: Ctx, statuses: Record<string, ItemState["status"]>): Promise<void> {
+    await ctx.store.transition("build", true);
+    ctx.store.data.build.runId = "build-test";
+    for (const [id, status] of Object.entries(statuses)) {
+      ctx.store.data.build.items[id] = { status, round: 1, pivots: 0, criterionFailStreak: {} };
+    }
+  }
+
+  it("dependency: runs items in topological order, not decomposer order", async () => {
+    const { ctx, dir } = await makeCtx();
+    const t = trackingDeps([wi("item-001", ["item-002"]), wi("item-002")], () => true);
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(t.generated).toEqual(["item-002", "item-001"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const chain = () => [wi("item-001"), wi("item-002", ["item-001"]), wi("item-003", ["item-002"])];
+
+  it("dependency: an item whose dependency failed is blocked — never contracted/generated, named, counted", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    const t = trackingDeps(chain(), () => false);
+    const out = captureStdout();
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    out.restore();
+    const items = ctx.store.data.build.items;
+    expect(items["item-001"]!.status).toBe("failed");
+    expect(items["item-002"]!.status).toBe("blocked");
+    expect(items["item-002"]!.blockedBy).toEqual(["item-001"]);
+    expect(items["item-003"]!.status).toBe("blocked");
+    expect(items["item-003"]!.blockedBy).toEqual(["item-002"]);
+    expect(t.contracted).toEqual(["item-001"]);
+    expect(t.generated).toEqual(["item-001"]);
+    expect(res.blocked).toBe(2);
+    expect(res.failed).toBe(1);
+    expect(res.total).toBe(3);
+    expect(out.lines()).toContain("2 blocked");
+    expect(out.lines()).toMatch(/item-002 blocked by item-001/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const depStatus of ["abandoned", "budget_exceeded"] as const) {
+    it(`dependency: a ${depStatus} dependency blocks its dependent`, async () => {
+      const { ctx, dir } = await makeCtx();
+      const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], () => true);
+      await seedRun(ctx, { "item-001": depStatus });
+      const res = await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+      expect(ctx.store.data.build.items["item-002"]!.status).toBe("blocked");
+      expect(t.generated).toEqual([]);
+      expect(res.blocked).toBe(1);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("dependency: a dependency that passes later (--only, then a plain run) unblocks its dependents", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    let pass = false;
+    const t = trackingDeps(chain(), () => pass);
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["item-002"]!.status).toBe("blocked");
+
+    ctx.config.build.maxRoundsPerItem = 2;
+    pass = true;
+    await cmdBuild(ctx, { only: "item-001", workspaceOverride: dir }, t.deps);
+    const items = ctx.store.data.build.items;
+    expect(items["item-001"]!.status).toBe("passed");
+    expect(items["item-002"]!.status).toBe("blocked");
+    expect(items["item-003"]!.status).toBe("blocked");
+
+    t.generated.length = 0;
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(items["item-002"]!.status).toBe("passed");
+    expect(items["item-003"]!.status).toBe("passed");
+    expect(items["item-002"]!.blockedBy ?? []).toEqual([]);
+    expect(items["item-003"]!.blockedBy ?? []).toEqual([]);
+    expect(t.generated).toEqual(["item-002", "item-003"]);
+    expect(res.blocked).toBe(0);
+    expect(res.passed).toBe(3);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: a still-failing dependency keeps a blocked item blocked on the next run", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], () => false);
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    t.generated.length = 0;
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["item-002"]!.status).toBe("blocked");
+    expect(t.generated).not.toContain("item-002");
+    expect(res.blocked).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: a blocked item whose blocking edge was removed from items.json is unblocked and built", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    const list = [wi("item-001"), wi("item-002", ["item-001"])];
+    const t = trackingDeps(list, (id) => id !== "item-001");
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["item-002"]!.status).toBe("blocked");
+    list[1] = wi("item-002"); // the human dropped the edge; item-001 is still failed
+    t.generated.length = 0;
+    const out = captureStdout();
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    out.restore();
+    const st = ctx.store.data.build.items["item-002"]!;
+    expect(st.status).toBe("passed");
+    expect(st.blockedBy).toBeUndefined();
+    expect(t.generated).toContain("item-002");
+    expect(out.lines()).not.toMatch(/item-002 has unmet dependenc/);
+    expect(res.blocked).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: blockedBy is refreshed to the deps still failing (a passed sibling dep drops out)", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    let passA = false;
+    const t = trackingDeps([wi("a"), wi("b"), wi("c", ["a", "b"])], (id) => (id === "a" ? passA : false));
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["c"]!.blockedBy).toEqual(["a", "b"]);
+    ctx.config.build.maxRoundsPerItem = 2;
+    passA = true;
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["c"]!.status).toBe("blocked");
+    expect(ctx.store.data.build.items["c"]!.blockedBy).toEqual(["b"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: --only with a PENDING dependency warns naming it and proceeds", async () => {
+    const { ctx, dir } = await makeCtx();
+    const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], () => true);
+    const out = captureStdout();
+    await cmdBuild(ctx, { only: "item-002", workspaceOverride: dir }, t.deps);
+    out.restore();
+    expect(out.lines()).toMatch(/item-002.*unmet dependenc.*item-001/);
+    expect(t.generated).toEqual(["item-002"]);
+    expect(ctx.store.data.build.items["item-002"]!.status).toBe("passed");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: --only with a FAILED dependency warns naming it and proceeds (explicit override, never refuses)", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], () => true);
+    await seedRun(ctx, { "item-001": "failed" });
+    const out = captureStdout();
+    await cmdBuild(ctx, { only: "item-002", workspaceOverride: dir }, t.deps);
+    out.restore();
+    expect(out.lines()).toMatch(/item-002.*unmet dependenc.*item-001/);
+    expect(t.generated).toEqual(["item-002"]);
+    const st = ctx.store.data.build.items["item-002"]!;
+    expect(st.status).toBe("passed");
+    expect(st.status).not.toBe("blocked");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: --only on a previously blocked item clears the block and builds it", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], (id) => id !== "item-001");
+    await cmdBuild(ctx, { workspaceOverride: dir }, t.deps);
+    expect(ctx.store.data.build.items["item-002"]!.status).toBe("blocked");
+    await cmdBuild(ctx, { only: "item-002", workspaceOverride: dir }, t.deps);
+    const st = ctx.store.data.build.items["item-002"]!;
+    expect(st.status).toBe("passed");
+    expect(st.blockedBy).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("dependency: a legacy state.json (old status union, no blockedBy) loads and resumes", async () => {
+    const { ctx, dir } = await makeCtx();
+    const legacy = newState("greenfield");
+    legacy.phase = "build";
+    legacy.build.runId = "build-legacy";
+    legacy.build.workspaceDir = dir;
+    legacy.build.items = {
+      "item-001": { status: "passed", round: 1, pivots: 0, criterionFailStreak: {} },
+      "item-002": { status: "pending", round: 0, pivots: 0, criterionFailStreak: {} },
+    };
+    fs.writeFileSync(ctx.paths.state, JSON.stringify(legacy));
+    const store = await StateStore.load(ctx.paths);
+    expect(store).not.toBeNull();
+    const loaded: Ctx = { ...ctx, store: store! };
+    const t = trackingDeps([wi("item-001"), wi("item-002", ["item-001"])], () => true);
+    const res = await cmdBuild(loaded, {}, t.deps);
+    expect(t.generated).toEqual(["item-002"]);
+    expect(loaded.store.data.build.items["item-002"]!.status).toBe("passed");
+    expect(res.blocked).toBe(0);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

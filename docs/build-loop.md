@@ -4,7 +4,7 @@
 
 > Prefer to stay in the loop? The same contract → generate → exercise → pivot/accept cycle can be driven by hand from a Claude Code session via the [role-runner](role-runner.md) (the `/sparra-loop` skill). This page describes the autonomous version; the mechanics below apply to both.
 
-1. **Decompose** — the plan is split into coarse work items (count scales to plan size; a one-screen app is ~1 item, not a dozen). Decomposition is a *planning* act and runs on its own [`decomposer` role](backends.md). It never makes a standalone "scaffold" or "verify it" item — setup folds into the first feature item, and verification is the loop's job. When a [local generator is configured](backends.md#hybrid-local-for-some-items-cloud-for-others) (`roles.generatorLocal`), the decomposer may tag trivially-simple items `gen: "local"` so they build on the local model; you can edit the tags in `items.json` before building. The decomposer may also name each item's **`relevantPaths`** — an optional array of repo-relative files most relevant to that item — so the generator and contract-generator prefer the CODEBASE_MAP section(s) covering those seams (plus a short listing of the files) over a blind head-slice of the map (a mid-tier model survives thin context far worse when the relevant seam sits past the head cut); the field is omitted when the decomposer is unsure, and absent → the head-slice, byte-for-byte the prior behavior. File **paths only** are injected — never file bodies. You can edit both `gen` and `relevantPaths` in `items.json` before building. The decomposer's instructions live in the seeded, editable `decomposer` prompt (`.sparra/prompts/`), and a code-side guard clamps a runaway decomposition to `build.maxItems` (head kept, with a warning; 0 = no cap).
+1. **Decompose** — the plan is split into coarse work items (count scales to plan size; a one-screen app is ~1 item, not a dozen). Decomposition is a *planning* act and runs on its own [`decomposer` role](backends.md). It never makes a standalone "scaffold" or "verify it" item — setup folds into the first feature item, and verification is the loop's job. When a [local generator is configured](backends.md#hybrid-local-for-some-items-cloud-for-others) (`roles.generatorLocal`), the decomposer may tag trivially-simple items `gen: "local"` so they build on the local model; you can edit the tags in `items.json` before building. The decomposer may also name each item's **`relevantPaths`** — an optional array of repo-relative files most relevant to that item — so the generator and contract-generator prefer the CODEBASE_MAP section(s) covering those seams (plus a short listing of the files) over a blind head-slice of the map (a mid-tier model survives thin context far worse when the relevant seam sits past the head cut); the field is omitted when the decomposer is unsure, and absent → the head-slice, byte-for-byte the prior behavior. File **paths only** are injected — never file bodies. You can edit both `gen` and `relevantPaths` in `items.json` before building. The decomposer's instructions live in the seeded, editable `decomposer` prompt (`.sparra/prompts/`), and a code-side guard clamps a runaway decomposition to `build.maxItems` (head kept, with a warning; 0 = no cap). The decomposed **dependency graph** (`dependsOn`) is then validated by `src/build/depGraph.ts` before `items.json` is written — and the same check runs when an existing `items.json` is loaded (sanitized in memory; the file is left for you to fix). Each defect gets one warning naming the offending id(s), and nothing is ever invented: an edge to an **unknown** id or to the item **itself** is dropped; a **duplicate** id keeps its first occurrence; a **cycle** is broken by removing one edge (the earliest item's dependency on a later one, deterministically). **Clamp policy:** a kept item's dependency on an item dropped by the `build.maxItems` clamp is a dangling edge — it is stripped with a warning naming `build.maxItems` and the dropped id, so the written graph is always valid. See [Dependency order & blocked items](#dependency-order--blocked-items).
 
 2. **Contract negotiation** — *before any code*, the generator proposes a "done" contract (*"I'll build X, verify by Y"*) with a **handful of concrete, individually-checkable assertions** (default 6–20, **scaled down** for small items — no padding). A separate **adversarial** evaluator critiques it and they iterate until both agree; the whole negotiation is saved to `.sparra/contracts/<id>.contract.md`.
    - **Isolated verify permission.** On the autonomous build worktree, or standalone `role run --kind contract-evaluator --worktree`, a Claude contract-evaluator may run configured `build.verifyCommands` through the same strict `allowVerifyBash` hook used for generator verification. Chains, redirects, network/install commands, mutations, and non-allowlisted commands are not granted. In-place contract evaluation gets no automatic verification permission; Codex relies on its OS sandbox rather than hook guarantees.
@@ -223,6 +223,34 @@ gate), or N/A (`autoCommit` off / no branch) — so it neither repeats nor is si
 step adds a fifth durable flag (`measured`) with the same persist-on-flip discipline, but it is
 **config-gated and excluded from acceptance completeness** — a measure-disabled project completes
 acceptance on the three core effects exactly as before.
+
+## Dependency order & blocked items
+`sparra build` runs items one at a time in **dependency order**: a stable topological sort of the
+validated `dependsOn` graph (`src/build/depGraph.ts`), with ties kept in decomposer order — so a
+graph already listed dependencies-first runs exactly as listed, and an item that depends on a later
+one is simply run after it. (Still sequential — no parallel items.)
+
+Before an item is contracted, its direct dependencies are checked against their **current** status:
+
+- **All passed** → the item runs normally.
+- **Any dependency ended non-passed** (`failed`, `abandoned`, `budget_exceeded`, or `blocked`)
+  → the item is **not attempted** — no contract, no generation, no spend on a missing foundation. It is recorded with status **`blocked`** and `blockedBy: [<direct dependency ids>]`,
+  warned as `item-002 blocked by item-001 (failed) …`, shown by `sparra status` as
+  `item-002 — blocked by item-001`, and counted in the `BUILD COMPLETE` summary (`N blocked`).
+  Blocking is transitive: an item depending on a blocked item is blocked by it.
+- **Resume re-checks.** `blocked` is not a final skip: every `sparra build` re-evaluates a blocked
+  item. Once its dependencies have passed (e.g. a failed dependency retried successfully, or
+  rebuilt with `--only`), it is cleared back to `pending` and built in order; if a dependency is
+  still non-passed, it stays blocked. A `blocked` item counts as terminal for `sparra finish`.
+- **`--only <id>` is an explicit human override.** When the target has unmet dependencies (not yet
+  run, or ended non-passed), `--only` **warns** — `item-002 has unmet dependencies (item-001: failed)
+  — --only is an explicit override; proceeding.` — and then **proceeds** to build it; it never
+  refuses and never runs it silently. A previously `blocked` target is cleared to `pending` first.
+- An item paused at an interactive checkpoint (`--step`) is resumed as-is — the gate only applies
+  before a fresh attempt.
+
+Blocked items write no stop report of their own — the blocking dependency's stop report explains
+the root cause.
 
 ## Attempt ledger (per-round history)
 Every **decided round** appends one record to a durable, **append-only** per-item ledger at

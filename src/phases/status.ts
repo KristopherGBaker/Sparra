@@ -29,8 +29,18 @@ export function cmdStatus(ctx: Ctx, opts: { attempts?: boolean } = {}): void {
     process.stdout.write(`\n${color.bold("work items:")}\n`);
     for (const [id, it] of items) {
       const mark =
-        it.status === "passed" ? color.green("✓") : it.status === "failed" ? color.red("✗") : it.status === "abandoned" ? color.gray("⊘") : color.yellow("•");
-      detail(`${mark} ${id} — ${it.status} (round ${it.round}, pivots ${it.pivots}, score ${it.lastScore ?? "-"})`);
+        it.status === "passed"
+          ? color.green("✓")
+          : it.status === "failed"
+          ? color.red("✗")
+          : it.status === "abandoned"
+          ? color.gray("⊘")
+          : it.status === "blocked"
+          ? color.gray("⊣")
+          : color.yellow("•");
+      // A blocked item was never attempted — name the dependency that did not pass.
+      const blockedBy = it.status === "blocked" ? ` by ${(it.blockedBy ?? []).join(", ") || "a dependency"}` : "";
+      detail(`${mark} ${id} — ${it.status}${blockedBy} (round ${it.round}, pivots ${it.pivots}, score ${it.lastScore ?? "-"})`);
       // `--attempts`: the durable per-round lineage ledger for this item, one compact line per record
       // (round, kind, lineage ref, score/verdict-or-unevaluated, decision, reason). Default output stays
       // compact — no per-round dump unless the flag is set. A missing ledger renders nothing (not an error).
@@ -40,7 +50,8 @@ export function cmdStatus(ctx: Ctx, opts: { attempts?: boolean } = {}): void {
       }
       // Terminal non-pass item: name its structured stop report when one was written (older runs
       // without a report render no marker — absence is never an error).
-      const nonPass = it.status === "failed" || it.status === "abandoned" || it.status === "budget_exceeded";
+      // (`blocked` never writes a report of its own today; listed so the terminal set stays complete.)
+      const nonPass = it.status === "failed" || it.status === "abandoned" || it.status === "budget_exceeded" || it.status === "blocked";
       if (nonPass && s.build.runId) {
         const reportPath = ctx.paths.stopReportFile(s.build.runId, id);
         if (exists(reportPath)) detail(`    stop report: ${path.relative(ctx.root, reportPath)}`);

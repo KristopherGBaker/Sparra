@@ -9,6 +9,7 @@ import { extractJson } from "../util/extract.ts";
 import { readJson, readText, writeJson, exists } from "../util/io.ts";
 import { info, warn } from "../util/log.ts";
 import type { WorkItem } from "./types.ts";
+import { validateDepGraph } from "./depGraph.ts";
 import { mergedBuildEnv } from "./env.ts";
 
 /** Read the frozen plan and produce items.json. Idempotent unless force is set.
@@ -28,7 +29,9 @@ export async function decompose(
     const existing = await readJson<WorkItem[]>(ctx.paths.workitemsFile);
     if (existing && existing.length) {
       info(`Using existing decomposition (${existing.length} items).`);
-      return existing;
+      // A hand-edited (or pre-validation) items.json gets the same graph check, sanitized in memory
+      // only — the file is the human's to fix, so it's left as written.
+      return sanitizeGraph(existing);
     }
   }
 
@@ -86,16 +89,8 @@ Order matters: earlier items should not depend on later ones.`;
     warn("Decomposition produced no parseable items; check the trace.");
     return [];
   }
-  // Code-side item-count clamp (build.maxItems, 0 = no cap): the prompt asks for a coarse
-  // decomposition, but a model that over-splits anyway is clamped here so a runaway
-  // decomposition can't multiply contract/build cost. Order matters, so the head is kept.
-  const maxItems = ctx.config.build.maxItems;
-  if (maxItems > 0 && items.length > maxItems) {
-    warn(`Decomposer produced ${items.length} items — clamping to build.maxItems (${maxItems}); dropping the last ${items.length - maxItems}.`);
-    items.length = maxItems;
-  }
   // Normalize ids/fields.
-  const normalized = items.map((it, i) => ({
+  const all: WorkItem[] = items.map((it, i) => ({
     id: it.id || `item-${String(i + 1).padStart(3, "0")}`,
     title: it.title ?? `Item ${i + 1}`,
     summary: it.summary ?? "",
@@ -108,7 +103,33 @@ Order matters: earlier items should not depend on later ones.`;
       ? { relevantPaths: it.relevantPaths as string[] }
       : {}),
   }));
+  // Code-side item-count clamp (build.maxItems, 0 = no cap): the prompt asks for a coarse
+  // decomposition, but a model that over-splits anyway is clamped here so a runaway
+  // decomposition can't multiply contract/build cost. Order matters, so the head is kept; a kept
+  // item's edge to a dropped item is STRIPPED (named in a warning) — never kept dangling.
+  let clamped = all;
+  const maxItems = ctx.config.build.maxItems;
+  if (maxItems > 0 && all.length > maxItems) {
+    warn(`Decomposer produced ${all.length} items — clamping to build.maxItems (${maxItems}); dropping the last ${all.length - maxItems}.`);
+    const dropped = new Set(all.slice(maxItems).map((it) => it.id));
+    const keptIds = new Set(all.slice(0, maxItems).map((it) => it.id));
+    clamped = all.slice(0, maxItems).map((it) => {
+      const gone = it.dependsOn.filter((d) => dropped.has(d) && !keptIds.has(d));
+      if (!gone.length) return it;
+      warn(`${it.id}: stripped dependency on ${gone.join(", ")} — dropped by the build.maxItems (${maxItems}) clamp.`);
+      return { ...it, dependsOn: it.dependsOn.filter((d) => !gone.includes(d)) };
+    });
+  }
+  const normalized = sanitizeGraph(clamped);
   await writeJson(ctx.paths.workitemsFile, normalized);
   info(`Decomposed into ${normalized.length} work items.`);
   return normalized;
+}
+
+/** Validate the dependency graph (unknown/self/duplicate ids, cycles — see depGraph.ts), warn once
+ *  per defect, and return the sanitized items in their original order. */
+function sanitizeGraph(items: WorkItem[]): WorkItem[] {
+  const report = validateDepGraph(items);
+  for (const w of report.warnings) warn(`work-item graph: ${w}`);
+  return report.items;
 }
