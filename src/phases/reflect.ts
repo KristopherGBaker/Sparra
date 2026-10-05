@@ -30,6 +30,7 @@ import {
   type ShippedClientFactory,
   type ShippedJudge,
 } from "./reflectShipped.ts";
+import { addGoldCase, gateCandidates, normalizeRatchetConfig, type RatchetSeams } from "./reflectRatchet.ts";
 
 /** Optional semantic-dedupe inputs for `routeUpstreamFinding`; absent → exact-only routing. */
 export interface RouteOptions {
@@ -475,10 +476,28 @@ export async function cmdReflect(
     checkShipped?: boolean | string;
     /** `--commits <n>`: how many recent commits `--check-shipped` compares against (needs `--check-shipped`). */
     commits?: string | number | boolean;
-  } & ShippedSeams = {}
+    /** `--gold-add <case-id>` (+ `contract`/`ref`/`expect`/`failed`): capture one prompt-ratchet gold case. Zero-spend. */
+    goldAdd?: string;
+    contract?: string;
+    ref?: string;
+    expect?: string;
+    failed?: string;
+    /** `--apply --skip-gate`: bypass the prompt-ratchet gate (applies with a loud warning). */
+    skipGate?: boolean;
+  } & ShippedSeams &
+    RatchetSeams = {}
 ): Promise<void> {
   // Validate FIRST: a bad flag combination must reach no judge, client, or model session.
   const shipped = validateShippedFlags(opts);
+  if (opts.goldAdd !== undefined) {
+    if (opts.apply || opts.upstream) throw new Error("--gold-add cannot be combined with --apply or --upstream");
+    await addGoldCase(
+      ctx,
+      { id: opts.goldAdd, contract: opts.contract ?? "", ref: opts.ref ?? "", expect: opts.expect ?? "", failed: opts.failed },
+      opts,
+    );
+    return;
+  }
   if (opts.upstream)
     return showUpstream({
       clear: opts.clear,
@@ -490,7 +509,7 @@ export async function cmdReflect(
         ? { ctx, commits: shipped.commits, judge: opts.shippedJudge, clientFactory: opts.shippedClientFactory, commitSource: opts.commitSource }
         : undefined,
     });
-  if (opts.apply) return applyReflection(ctx);
+  if (opts.apply) return applyReflection(ctx, opts);
   const run = opts.runSessionFn ?? runSession;
 
   banner("SELF-IMPROVEMENT · REFLECT");
@@ -678,8 +697,10 @@ Write ONLY inside ${path.relative(ctx.root, outDir)}/.`;
   info(`Apply with: ${color.bold("sparra reflect --apply")}  (backs up current prompts first)`);
 }
 
-/** Apply the most recent reflection's candidate prompts, backing up the current ones. */
-export async function applyReflection(ctx: Ctx): Promise<void> {
+/** Apply the most recent reflection's candidate prompts, backing up the current ones. With
+ *  `reflect.ratchet.enabled`, each gated role's candidate is promoted only through the gold-set replay
+ *  gate (`reflectRatchet.ts`); off, this is byte-identical to the ungated apply. */
+export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & RatchetSeams = {}): Promise<void> {
   banner("REFLECT · APPLY");
   const dirs = listReflectDirs(ctx.paths.reflect).filter((d) => exists(path.join(d, "candidates")));
   const latest = dirs[dirs.length - 1];
@@ -691,9 +712,20 @@ export async function applyReflection(ctx: Ctx): Promise<void> {
   const backupDir = path.join(latest, "backup");
   await ensureDir(backupDir);
   const candidates = fs.readdirSync(candidatesDir).filter((f) => f.endsWith(".md"));
+  const ratchet = normalizeRatchetConfig(ctx.config.reflect?.ratchet);
+  const allowed = ratchet.enabled
+    ? await gateCandidates(ctx, {
+        stampDir: latest,
+        candidates: candidates.map((f) => ({ role: f.replace(/\.md$/, ""), text: fs.readFileSync(path.join(candidatesDir, f), "utf8") })),
+        cfg: ratchet,
+        skipGate: opts.skipGate,
+        seams: opts,
+      })
+    : null;
   let applied = 0;
   for (const f of candidates) {
     const role = f.replace(/\.md$/, "");
+    if (allowed && !allowed.has(role)) continue; // gated and not promoted: the live prompt stays as-is
     const live = ctx.paths.promptFile(role);
     const cur = exists(live) ? fs.readFileSync(live, "utf8") : "";
     await writeText(path.join(backupDir, f), cur);

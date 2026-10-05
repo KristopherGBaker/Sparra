@@ -668,7 +668,26 @@ export interface SparraConfig {
     dedupe: ReflectDedupeConfig;
     /** `sparra reflect --upstream --check-shipped`: flag inbox findings a recent commit already fixed. */
     shippedCheck: ReflectShippedCheckConfig;
+    /** Prompt ratchet: gate `reflect --apply` on a gold-set replay (`src/phases/reflectRatchet.ts`). */
+    ratchet: ReflectRatchetConfig;
   };
+}
+
+/**
+ * Prompt ratchet (`src/phases/reflectRatchet.ts`): when enabled, `sparra reflect --apply` replays each
+ * gated role's candidate AND current prompt over the committed gold set (`calibration/gold/<case-id>/`
+ * under the project's Sparra dir) and promotes the candidate only when it regresses no case.
+ * Off → `reflect --apply` is byte-identical to before.
+ */
+export interface ReflectRatchetConfig {
+  /** Opt-in. Off → candidates apply unconditionally (with a backup), exactly as before. */
+  enabled: boolean;
+  /** Roles whose candidates are gated. Only `evaluator` is replay-supported; others fail closed. */
+  roles: string[];
+  /** Total USD cap across every replay session of one gate run; hitting it promotes nothing. */
+  maxBudgetUsd: number;
+  /** Max gold cases replayed per gated role (lowest ids first). */
+  maxCases: number;
 }
 
 /**
@@ -929,6 +948,7 @@ export function defaultConfig(): SparraConfig {
         concurrency: 8,
       },
       shippedCheck: { commits: 30, threshold: 0.8, concurrency: 8 },
+      ratchet: { enabled: false, roles: ["evaluator"], maxBudgetUsd: 10, maxCases: 10 },
     },
   };
 }

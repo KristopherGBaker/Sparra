@@ -330,3 +330,7 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   archives ALL files at once. `--upstream --check-shipped [--commits <n>]` (alone; sends finding + commit text to
   TypeSafe, key from `reflect.dedupe.apiKeyEnv`) judges each finding against the last `n` non-merge commits and
   prints a ready-to-run `--done … --reason "shipped (Jev check): <shas>"` — it never triages. Nothing is applied automatically.
+  Opt-in **`reflect.ratchet.enabled`** gates `reflect --apply`: an `evaluator` candidate is replayed vs the live prompt
+  over the gold set `.sparra/calibration/gold/<id>/` (capture: `reflect --gold-add <id> --contract <p> --ref <rev>
+  --expect pass|fail [--failed <ids>]`, zero-spend) and promoted only if it regresses no case; fails closed on zero
+  cases / cost cap / session error; `--apply --skip-gate` bypasses with a warning. Report: `reflect/<stamp>/ratchet/<role>.json`.

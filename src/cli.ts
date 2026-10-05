@@ -11,6 +11,7 @@ import { cmdPrototype, cmdLogFinding } from "./phases/prototype.ts";
 import { cmdBuild } from "./phases/build.ts";
 import { parseSteps } from "./build/interactive.ts";
 import { cmdReflect, type ShippedSeams } from "./phases/reflect.ts";
+import { validateReflectModeFlags, type RatchetSeams } from "./phases/reflectRatchet.ts";
 import { cmdBatch } from "./phases/batch.ts";
 import { cmdStatus } from "./phases/status.ts";
 import { cmdNew } from "./phases/new.ts";
@@ -47,8 +48,10 @@ ${color.bold("Commands")}
   freeze                                        FREEZE GATE: lock the plan as build input (your decision)
   build [--fresh] [--only <item-id>] [--step contract,round,commit,item]
                                                 Phase C: autonomous generator/evaluator loop (resumable; --step pauses for human steering)
-  reflect [--apply] [--run <runId>] [--traces <glob-or-dir>]
-                                                self-improvement: propose/apply prompt edits from build or role-run traces
+  reflect [--apply [--skip-gate]] [--run <runId>] [--traces <glob-or-dir>]
+                                                self-improvement: propose/apply prompt edits from build or role-run traces (with reflect.ratchet.enabled, --apply promotes a gated role's candidate only if a gold-set replay shows no regression vs the live prompt; --skip-gate bypasses the gate with a loud warning)
+  reflect --gold-add <case-id> --contract <path> --ref <commit-ish> --expect pass|fail [--failed <id,id>]
+                                                ZERO-SPEND: capture a prompt-ratchet gold case (.sparra/calibration/gold/<case-id>/: case.json + contract.md, ref resolved to a full sha) from a known outcome; rejects a bad id, an existing id, an unresolvable ref, a missing contract, or any other flag
   reflect --upstream [--done <ids>] [--wontdo <ids>] [--reason "<text>"] [--clear] [--check-shipped [--commits <n>]]
                                                 list harness-level findings ranked by recurrence ×N DESC (global 1-based index) in the shared inbox (~/.sparra/reflections); --done/--wontdo triage individual findings to archive/; --clear archives ALL; --check-shipped (alone, not with --done/--wontdo/--clear) lists, then judges each finding against the last --commits <n> non-merge commits (default reflect.shippedCheck.commits) via TypeSafe Jev and PRINTS a ready-to-run --done suggestion for findings a commit already fixed — never triages; sends finding + commit text to TypeSafe, needs the reflect.dedupe.apiKeyEnv key (unset → warn, skipped)
   prompts [status|sync|audit [--apply] [--source default|effective]] [--role <r>] [--dry-run]
@@ -101,8 +104,9 @@ export const HOOKABLE_PHASES: ReadonlySet<string> = new Set([
   "batch",
 ]);
 
-/** Test seams `dispatchPhase` forwards to `cmdReflect` (injected `--check-shipped` judge/factory/commit source). */
-export type ReflectDeps = ShippedSeams;
+/** Test seams `dispatchPhase` forwards to `cmdReflect`: the injected `--check-shipped` judge/factory/
+ *  commit source, and the prompt-ratchet session + replay-repo/git seams. */
+export type ReflectDeps = ShippedSeams & RatchetSeams;
 
 /** The body of one hookable phase — extracted so `dispatchPhase` can wrap it with `withPhaseHooks`
  *  without duplicating the existing case logic. */
@@ -145,6 +149,12 @@ async function runPhaseBody(
         reason: typeof flags.reason === "string" ? flags.reason : undefined,
         checkShipped: flags["check-shipped"] as boolean | string | undefined,
         commits: flags.commits as string | boolean | undefined,
+        goldAdd: typeof flags["gold-add"] === "string" ? flags["gold-add"] : undefined,
+        contract: typeof flags.contract === "string" ? flags.contract : undefined,
+        ref: typeof flags.ref === "string" ? flags.ref : undefined,
+        expect: typeof flags.expect === "string" ? flags.expect : undefined,
+        failed: typeof flags.failed === "string" ? flags.failed : undefined,
+        skipGate: !!flags["skip-gate"],
         ...reflectDeps,
       });
       break;
@@ -168,13 +178,28 @@ export async function dispatchPhase(
   deps: PhaseHooksDeps & ReflectDeps = {},
 ): Promise<void> {
   if (HOOKABLE_PHASES.has(cmd)) {
-    const { shippedJudge, shippedClientFactory, commitSource } = deps;
-    const result = await withPhaseHooks(
-      cmd,
-      ctx,
-      () => runPhaseBody(cmd, ctx, positionals, flags, { shippedJudge, shippedClientFactory, commitSource }),
-      deps,
-    );
+    if (cmd === "reflect") {
+      // The closed `--gold-add` / `--skip-gate` flag rules run BEFORE any phase hook, write, or session.
+      try {
+        validateReflectModeFlags(flags);
+      } catch (e) {
+        err((e as Error).message);
+        process.exitCode = 1;
+        return;
+      }
+    }
+    const { shippedJudge, shippedClientFactory, commitSource, runSessionFn, materializeReplayRepo, removeReplayRepo, resolveRef, listRefTree } = deps;
+    const reflectDeps: ReflectDeps = {
+      shippedJudge,
+      shippedClientFactory,
+      commitSource,
+      runSessionFn,
+      materializeReplayRepo,
+      removeReplayRepo,
+      resolveRef,
+      listRefTree,
+    };
+    const result = await withPhaseHooks(cmd, ctx, () => runPhaseBody(cmd, ctx, positionals, flags, reflectDeps), deps);
     if (!result.ok) {
       const gf = result.gateFailure;
       err(
