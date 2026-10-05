@@ -172,6 +172,9 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   gate, and cross-model re-grade gate (all off by default; see subskill for semantics).
 - **`evaluator.envBlockJudge`** — opt-in Jev annotation of failed assertions that likely couldn't
   run in the grader's sandbox; freezes their pivot streaks, never changes the verdict (off by default).
+- **`build.refute`** + **`roles.refuter`** — opt-in refute-the-fail: only when a failed round would
+  pivot/escalate, one read-only different-model session tries to refute each failing assertion;
+  refuted ids freeze their streaks, the verdict is unchanged (off by default; same-model → skipped).
 - **TypeSafe Jev knobs** (`envBlockJudge`, `reflect.dedupe`, `--check-shipped`, `conduct.shadowJudge`)
   all need `$TYPESAFE_API_KEY` (never in config), are fail-open, and only annotate/suggest — never grade.
   Before proposing a NEW Jev use, read **[docs/jev.md](../../docs/jev.md)**: its design rules, and the
@@ -298,7 +301,9 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   could not execute a gate; `exerciseStatus: mixed` means some gates ran and some were env-blocked,
   while `blocked` means nothing ran. Treat UN-RUN as no signal, not a product failure. With the
   opt-in `evaluator.envBlockJudge`, a FAILED assertion Jev judges env-blocked (`envBlock`, `auto`
-  band) likewise doesn't advance pivot streaks — but it stays a failure in the verdict.
+  band) likewise doesn't advance pivot streaks — but it stays a failure in the verdict. Likewise,
+  with opt-in `build.refute`, a failure the different-model refuter refutes just before a
+  pivot/escalation would fire is no-signal for the streaks (see the verdict's `## Refutation` section).
 - **Never commits to your main branch.** Existing repos build on a worktree/branch; opt into
   per-item conventional commits *on that branch* with `git.autoCommit` (never main/in-place).
 - **Skills are declared, not ambient.** List them in `build.skills` / `roles.*.skills`;

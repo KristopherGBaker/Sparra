@@ -1,6 +1,7 @@
 import YAML from "yaml";
 import { readText, writeText, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
+import { warn } from "./util/log.ts";
 
 /** Model alias accepted by the SDK ('opus' | 'sonnet' | 'haiku' | 'fable') or a full model id. */
 export type ModelRef = string;
@@ -124,6 +125,10 @@ export interface SparraConfig {
     evaluatorSecond?: RoleConfig;
     /** Independent code review of the generated diff/source (opt-in via `review`). */
     reviewer: RoleConfig;
+    /** Tries to refute a failed round's failing assertions before a pivot/escalation (opt-in via
+     *  `build.refute`). Read-only and holdout-forbid; must differ (backend+model) from the
+     *  evaluator that graded the round, else refutation is skipped. */
+    refuter: RoleConfig;
     /** Authors the conventional commit(s) for an accepted item (when `git.agentCommits`).
      *  A small, well-bounded task — defaults to a cheap model. Read-only: it emits a commit
      *  PLAN; the harness executes it. */
@@ -435,6 +440,13 @@ export interface SparraConfig {
      * disables it entirely (no snapshots, no refs, no restore). See docs/build-loop.md.
      */
     roundSnapshots: boolean;
+    /**
+     * Refute-the-fail (`src/build/refute.ts`): before a failed round's evaluator verdict moves the
+     * GAN pivot or the assertion-escalation register, a DIFFERENT-model, read-only `roles.refuter`
+     * session tries to refute each failing assertion. A refuted id is no-signal for the streaks only
+     * — the verdict, scores and the generator's feedback are unchanged. Off by default.
+     */
+    refute: RefuteConfig;
   };
 
   format: {
@@ -735,6 +747,41 @@ export interface EnvBlockJudgeConfig {
   timeoutMs: number;
 }
 
+/** `build.refute` — see `src/build/refute.ts`. */
+export interface RefuteConfig {
+  /** Opt-in. Off → no refuter session ever starts and every artifact is byte-identical. */
+  enabled: boolean;
+  /** USD cap for ONE refuter session (also bounded by what the item's budget has left). */
+  maxBudgetUsd: number;
+  /** At most this many failing assertions are sent to one refutation; the rest stay upheld. */
+  maxAssertions: number;
+}
+
+/**
+ * Sanitize a possibly-hand-edited `build.refute` block: every bad value falls back to its default
+ * and ONE `warn` names them all. Never throws.
+ */
+export function normalizeRefuteConfig(cfg: Partial<RefuteConfig> | null | undefined): RefuteConfig {
+  const def = defaultConfig().build.refute;
+  const src = (cfg && typeof cfg === "object" ? cfg : {}) as Record<string, unknown>;
+  const out: RefuteConfig = { ...def };
+  const bad: string[] = [];
+  if (src.enabled !== undefined) {
+    if (typeof src.enabled === "boolean") out.enabled = src.enabled;
+    else bad.push("enabled");
+  }
+  if (src.maxBudgetUsd !== undefined) {
+    if (typeof src.maxBudgetUsd === "number" && Number.isFinite(src.maxBudgetUsd) && src.maxBudgetUsd >= 0) out.maxBudgetUsd = src.maxBudgetUsd;
+    else bad.push("maxBudgetUsd");
+  }
+  if (src.maxAssertions !== undefined) {
+    if (Number.isInteger(src.maxAssertions) && (src.maxAssertions as number) > 0) out.maxAssertions = src.maxAssertions as number;
+    else bad.push("maxAssertions");
+  }
+  if (bad.length > 0) warn(`build.refute: invalid ${bad.join(", ")} — using defaults for ${bad.length === 1 ? "it" : "them"}.`);
+  return out;
+}
+
 function role(model: ModelRef, effort?: RoleConfig["effort"]): RoleConfig {
   return effort ? { model, effort } : { model };
 }
@@ -752,6 +799,8 @@ export function defaultConfig(): SparraConfig {
       generator: role("sonnet", "high"),
       evaluator: role("opus", "high"),
       reviewer: role("opus", "high"),
+      // A different model from the default evaluator (opus) — refutation never runs same-model.
+      refuter: role("sonnet", "high"),
       committer: role("haiku", "low"),
       reflector: role("opus", "high"),
       conductor: role("sonnet", "medium"),
@@ -826,6 +875,8 @@ export function defaultConfig(): SparraConfig {
       distillTechnique: false,
       // On by default: a failed/over-budget item ends holding its BEST round's code, not its last.
       roundSnapshots: true,
+      // Off by default: opting in runs a different-model refuter before a pivot/escalation fires.
+      refute: { enabled: false, maxBudgetUsd: 1, maxAssertions: 8 },
     },
     format: { enabled: true, command: "", autodetect: true },
     // Off by default: measure runs the project's OWN QA harness after accept (signal, non-blocking).

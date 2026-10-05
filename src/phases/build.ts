@@ -15,6 +15,7 @@ import { negotiateContract } from "../build/contract.ts";
 import { generateItem } from "../build/generate.ts";
 import { evaluateItem, readPriorRetirements } from "../build/evaluate.ts";
 import { reviewItem } from "../build/review.ts";
+import { refuteFailures, renderRefuteSection, type RefuteOutput } from "../build/refute.ts";
 import type { ReviewOutput } from "../build/review.ts";
 import type { Deviation } from "../build/generate.ts";
 import { updateStreaksAndDecide, updateAssertionStreaks, assertionsToEscalate } from "../build/pivot.ts";
@@ -58,7 +59,7 @@ import { appendLearning, readMemory, hasLearning, hasTechniqueNote, distillTechn
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 import type { AssertionId, Verdict, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
-import type { RoleConfig } from "../config.ts";
+import { normalizeRefuteConfig, type RoleConfig } from "../config.ts";
 import { writeStopReport, writeRunStopReport, formatMinutes, type StopReportInput, type MaybeNumber, type RunStopReportInput } from "../stopReport.ts";
 import { readiness, validateDepGraph } from "../build/depGraph.ts";
 
@@ -74,6 +75,8 @@ export interface BuildDeps {
   generateItem: typeof generateItem;
   evaluateItem: typeof evaluateItem;
   reviewItem: typeof reviewItem;
+  /** Opt-in (`build.refute`) different-model refutation of a failed round before a pivot/escalation. */
+  refuteFailures: typeof refuteFailures;
   recordDeviations: typeof recordDeviations;
   reconcilePlan: typeof reconcilePlan;
   appendLearning: typeof appendLearning;
@@ -112,6 +115,7 @@ const defaultDeps: BuildDeps = {
   generateItem,
   evaluateItem,
   reviewItem,
+  refuteFailures,
   recordDeviations,
   reconcilePlan,
   appendLearning,
@@ -199,6 +203,8 @@ export async function cmdBuild(
     warn("No plan found to build from.");
     return { passed: 0, failed: 0, budgetExceeded: 0, blocked: 0, total: 0, runId: "" };
   }
+  // `build.refute`, sanitized once per build (a garbage `enabled` normalizes to off with one warning).
+  const refuteCfg = normalizeRefuteConfig(ctx.config.build.refute);
 
   // Surface prompt drift once at build start via the shared summarizer, so this note reads
   // identically to the role-runner / loop note (single source of truth). Only ACTIONABLE drift is
@@ -1843,9 +1849,61 @@ export async function cmdBuild(
       }
 
       noteFailedRound();
-      const decision = updateStreaksAndDecide(st, ev.verdict, ctx.config);
+      // ── Refute-the-fail (opt-in `build.refute`): when THIS round would fire a GAN pivot or an
+      // assertion escalation, one different-model read-only refuter tries to refute each failure
+      // first. The tentative calls are pure (nothing reaches `st`); the FINAL calls below take the
+      // refuted set as no-signal, so streaks advance exactly once per round. The verdict, scores and
+      // generator feedback are never changed. Off → no tentative pass, today's path byte-for-byte. ──
+      let refutation: RefuteOutput | undefined;
+      let tentativePivot = false;
+      let tentativeEscalate: AssertionId[] = [];
+      if (refuteCfg.enabled && st.round < ctx.config.build.maxRoundsPerItem) {
+        tentativePivot = updateStreaksAndDecide(st, ev.verdict, ctx.config).pivot;
+        tentativeEscalate = assertionsToEscalate(
+          updateAssertionStreaks(st, ev.verdict),
+          ev.verdict,
+          ctx.config.build.assertionEscalateAfter,
+        );
+        if (tentativePivot || tentativeEscalate.length > 0) {
+          refutation = await d.refuteFailures({
+            ctx,
+            item,
+            contractText: contract.text,
+            verdict: ev.verdict,
+            workspaceDir,
+            round: st.round,
+            traceDir,
+            traceSeq: nextSeq(),
+            config: refuteCfg,
+            evaluatorRole: evalPick.role,
+            remainingBudgetUsd: remainingBudget(cap, st.costUsd ?? 0),
+          });
+          const refuteCost = costUsdOrZero(refutation.costUsd);
+          totalCost += refuteCost;
+          st.costUsd = (st.costUsd ?? 0) + refuteCost;
+          st.tokensUsed = (st.tokensUsed ?? 0) + refutation.tokens;
+        }
+      }
+      const refuted = refutation?.refuted;
+      const decision = updateStreaksAndDecide(st, ev.verdict, ctx.config, refuted);
       st.criterionFailStreak = decision.streaks;
-      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict);
+      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict, refuted);
+      const escalateIds = decision.pivot
+        ? []
+        : assertionsToEscalate(st.assertionFailStreak ?? {}, ev.verdict, ctx.config.build.assertionEscalateAfter, refuted);
+      // What the refutation averted, for the verdict section + the ledger reason ("" when nothing).
+      let averted = "";
+      if (refutation) {
+        const finalEscalate = assertionKeySet(escalateIds);
+        const avertedEscalate = tentativeEscalate.filter((id) => !finalEscalate.has(assertionKey(id)));
+        if (tentativePivot && !decision.pivot) averted = "pivot averted";
+        else if (avertedEscalate.length) averted = `escalation averted (${avertedEscalate.map((id) => `#${id}`).join(", ")})`;
+        if (averted) info(`${item.id}: refuter ${averted} in round ${st.round}.`);
+        await appendText(
+          ctx.paths.verdictFile(item.id, st.round, runId),
+          renderRefuteSection(refutation, averted || (refutation.skipped ? "no refutation" : "upheld — no change"), await readHoldout(ctx)),
+        );
+      }
       await ctx.store.save();
 
       if (await checkCaps("evaluate")) break;
@@ -1881,15 +1939,16 @@ export async function cmdBuild(
         });
       } else {
         fresh = false;
-        // Ledger the patch-continue decision for THIS round — reason from the redacted Verdict fields.
+        // Ledger the patch-continue decision for THIS round — reason from the redacted Verdict fields
+        // (plus what a refutation averted, ids only).
         await ledgerEvaluated(
           "continue-patch",
-          `patch: ${ev.verdict.blocking.slice(0, 3).join("; ") || ev.verdict.notes}`,
+          `patch${averted ? ` (${averted} by refuter)` : ""}: ${ev.verdict.blocking.slice(0, 3).join("; ") || ev.verdict.notes}`,
         );
         // Escalation register (between patch and pivot): assertions that have failed the SAME check
         // for `build.assertionEscalateAfter` consecutive rounds get UNCAPPED evidence + a
         // diagnose-first instruction naming them, so a thrashing generator stops patching symptoms.
-        const escalateIds = assertionsToEscalate(st.assertionFailStreak ?? {}, ev.verdict, ctx.config.build.assertionEscalateAfter);
+        // (`escalateIds` is computed above with the refuted set — a refuted id never escalates.)
         feedback = renderPatchFeedback(ev.verdict, escalateIds.length ? { escalateAssertionIds: escalateIds } : {});
         if (escalateIds.length) {
           detail(`${item.id}: escalating assertion(s) ${escalateIds.map((i) => `#${i}`).join(", ")} (streak ≥ ${ctx.config.build.assertionEscalateAfter}) for round ${st.round + 1}.`);

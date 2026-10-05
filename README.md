@@ -113,7 +113,7 @@ sparra resume        # continue any phase from disk
 
 ## Key ideas
 
-- **The evaluator runs your code.** Grading is evidence-based: it builds, launches, and exercises the artifact (CLI, web, or iOS Simulator with screenshot **and animation contact-sheet** reading), and won't pass flaky or gamed results; checks the evaluator's sandbox couldn't execute never count toward a pivot (an opt-in TypeSafe Jev annotation catches ones misfiled as failures, without changing the verdict). → [docs/build-loop.md](docs/build-loop.md)
+- **The evaluator runs your code.** Grading is evidence-based: it builds, launches, and exercises the artifact (CLI, web, or iOS Simulator with screenshot **and animation contact-sheet** reading), and won't pass flaky or gamed results; checks the evaluator's sandbox couldn't execute never count toward a pivot (an opt-in TypeSafe Jev annotation catches ones misfiled as failures, without changing the verdict), and neither do failures an opt-in, different-model refuter successfully refutes just before a pivot or escalation would fire (`build.refute`). → [docs/build-loop.md](docs/build-loop.md)
 - **Best-round ratchet.** Every evaluated round is snapshotted to a hidden git ref; an item that fails or runs out of budget ends holding its **best** round's code, not its last. → [docs/build-loop.md](docs/build-loop.md#best-round-ratchet-buildroundsnapshots)
 - **Cross-model on tap.** Pick the backend per role — one model family builds while another judges, for a genuinely independent second opinion. → [docs/backends.md](docs/backends.md)
 - **Holdout wall.** Evaluator-only acceptance checks the builder never sees, so it can't teach to the test. → [docs/role-runner.md](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)

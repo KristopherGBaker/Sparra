@@ -23,6 +23,7 @@ import type { EvalOutput } from "../src/build/evaluate.ts";
 import type { CommandExecutor, ExecOutcome } from "../src/build/exec.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import type { LimitHit } from "../src/sdk/backend.ts";
+import { refuteFailures, type RefuteOutput } from "../src/build/refute.ts";
 
 function makeVerdict(pass: boolean, scores: Partial<Verdict["scores"]> = {}): Verdict {
   return {
@@ -3848,5 +3849,349 @@ describe("cmdBuild — run-level budgets (U5)", () => {
 
     fs.rmSync(usd.dir, { recursive: true, force: true });
     fs.rmSync(tok.dir, { recursive: true, force: true });
+  });
+});
+
+describe("cmdBuild — refute-the-fail before a pivot/escalation (U7)", () => {
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+  const HOLDOUT_LINE = "The hidden refuter-holdout check that must stay redacted.";
+  type Shape = "pivot" | "escalate" | "neither" | "pass" | "blocked" | "unrun";
+
+  /** A fresh verdict per call. `pivot`: design 10 (< threshold 50) every round → GAN pivot at N=3.
+   *  `escalate`/`neither`: every criterion ≥ threshold → patch only; #1 fails every round. */
+  function verdictFor(shape: Shape): Verdict {
+    const failing: Verdict["assertions"] = [
+      { id: 1, pass: false, evidence: "REFUTED-FAILURE-EVIDENCE", expected: "prints hello", actual: "prints nothing", repro: "node cli.js" },
+      { id: 2, pass: true, evidence: "ok" },
+    ];
+    const low = { design: 10, originality: 80, craft: 80, functionality: 80 };
+    const ok = { design: 60, originality: 60, craft: 60, functionality: 60 };
+    const base: Verdict = { assertions: failing, scores: low, weightedTotal: 40, verdict: "fail", blocking: ["assertion 1 fails"], notes: "n" };
+    switch (shape) {
+      case "pivot": return base;
+      case "escalate":
+      case "neither": return { ...base, scores: ok };
+      case "pass": return { ...base, assertions: [{ id: 1, pass: true, evidence: "ok" }], scores: { design: 90, originality: 90, craft: 90, functionality: 90 }, weightedTotal: 90, verdict: "pass", blocking: [] };
+      case "blocked": return { ...base, exerciseStatus: "blocked" };
+      case "unrun": return { ...base, unrunAssertionIds: [1, 2] };
+    }
+  }
+
+  /** A refuter result refuting (or upholding) every failed id of the round. */
+  function refuterResult(refute: boolean, over: Partial<RefuteOutput> = {}): RefuteOutput {
+    return {
+      entries: [{ id: 1, refuted: refute, reason: refute ? `hello IS printed — ${HOLDOUT_LINE}` : "really prints nothing" }],
+      refuted: new Set(refute ? ["1"] : []),
+      refuter: "claude/sonnet",
+      costUsd: 0,
+      tokens: 0,
+      ...over,
+    };
+  }
+
+  interface Harness {
+    ctx: Ctx;
+    dir: string;
+    feedbacks: (string | undefined)[];
+    freshFlags: boolean[];
+    critAtGen: Record<string, number>[];
+    assertAtGen: Record<string, number>[];
+    evalRoles: (string | undefined)[];
+    verdicts: Verdict[];
+  }
+
+  /** Build harness: the fake evaluator also writes the round's verdict file (as evaluateItem does). */
+  async function setup(
+    shape: Shape,
+    buildOver: Partial<SparraConfig["build"]>,
+    refute: Partial<SparraConfig["build"]["refute"]> | "delete" = { enabled: true },
+  ): Promise<{ h: Harness; deps: Partial<BuildDeps> }> {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4, assertionEscalateAfter: 0, ...buildOver });
+    if (refute === "delete") delete (ctx.config.build as Partial<SparraConfig["build"]>).refute;
+    else ctx.config.build.refute = { ...ctx.config.build.refute, ...refute };
+    fs.writeFileSync(ctx.paths.holdout, `# Holdout\n\n- ${HOLDOUT_LINE}\n`);
+    const h: Harness = { ctx, dir, feedbacks: [], freshFlags: [], critAtGen: [], assertAtGen: [], evalRoles: [], verdicts: [] };
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      generateItem: async (args) => {
+        const s = ctx.store.data.build.items["item-001"];
+        h.feedbacks.push(args.feedback);
+        h.freshFlags.push(!!args.fresh);
+        h.critAtGen.push({ ...(s?.criterionFailStreak ?? {}) });
+        h.assertAtGen.push({ ...(s?.assertionFailStreak ?? {}) });
+        return genOut();
+      },
+      evaluateItem: async (args) => {
+        h.evalRoles.push(args.role?.model);
+        const v = verdictFor(shape);
+        h.verdicts.push(v);
+        fs.mkdirSync(path.dirname(ctx.paths.verdictFile(args.item.id, args.round, args.runId)), { recursive: true });
+        fs.writeFileSync(ctx.paths.verdictFile(args.item.id, args.round, args.runId), `# Verdict — round ${args.round}\n\nverdict: ${v.verdict}\n`);
+        return { verdict: v, raw: "", sessionId: "e", costUsd: 0.001, tokens: 100 };
+      },
+    };
+    return { h, deps };
+  }
+
+  const runIdOf = (ctx: Ctx) => ctx.store.data.build.runId!;
+  const ledgerOf = (ctx: Ctx) => readAttemptLedger(buildAttemptLedgerPath(ctx.paths, runIdOf(ctx), "item-001"));
+  const verdictText = (ctx: Ctx, round: number) => fs.readFileSync(ctx.paths.verdictFile("item-001", round, runIdOf(ctx)), "utf8");
+  const stOf = (ctx: Ctx) => ctx.store.data.build.items["item-001"]!;
+
+  describe("disabled = today (A3/A4)", () => {
+    it("enabled:false on a would-pivot round: refuter never called, no section, ledger `GAN pivot on \"`, pivot happens", async () => {
+      const { h, deps } = await setup("pivot", {}, { enabled: false });
+      const spy = vi.fn(async () => refuterResult(true));
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      expect(spy).toHaveBeenCalledTimes(0);
+      expect(stOf(h.ctx).pivots).toBe(1);
+      for (const r of [1, 2, 3, 4]) expect(verdictText(h.ctx, r)).not.toContain("Refutation");
+      const pivotRec = ledgerOf(h.ctx).find((r) => r.decision === "pivot")!;
+      expect(pivotRec.round).toBe(3);
+      expect(pivotRec.reason.startsWith('GAN pivot on "')).toBe(true);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("a garbage `enabled: \"true\"` normalizes to off: refuter called 0 times and the pivot fires", async () => {
+      const { h, deps } = await setup("pivot", {}, { enabled: "true" as unknown as boolean });
+      const spy = vi.fn(async () => refuterResult(true));
+      const out = captureStdout();
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      out.restore();
+      expect(spy).toHaveBeenCalledTimes(0);
+      expect(stOf(h.ctx).pivots).toBe(1);
+      expect(out.lines()).toMatch(/build\.refute: invalid enabled/);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("byte-identity A/B: key deleted + no dep (legacy) vs enabled:false + spy → every persisted artifact equal", async () => {
+      async function runVariant(variant: "legacy" | "off") {
+        const { h, deps } = await setup("pivot", {}, variant === "legacy" ? "delete" : { enabled: false });
+        const spy = vi.fn(async () => refuterResult(true));
+        const out = captureStdout();
+        await cmdBuild(h.ctx, { workspaceOverride: h.dir }, variant === "legacy" ? deps : { ...deps, refuteFailures: spy });
+        out.restore();
+        const runId = runIdOf(h.ctx);
+        const norm = (s: string) =>
+          s.split(h.dir).join("<DIR>").split(runId).join("<RUN>")
+            .replace(/"(at|startedAt|updatedAt|finishedAt|ts|time|timestamp)":\s*"[^"]*"/g, '"$1":"<T>"')
+            .replace(/"(elapsedMs|durationMs)":\s*\d+/g, '"$1":0');
+        const verdictDir = path.dirname(h.ctx.paths.verdictFile("item-001", 1, runId));
+        const verdictFiles = Object.fromEntries(
+          fs.readdirSync(verdictDir).sort().map((f) => [f, norm(fs.readFileSync(path.join(verdictDir, f), "utf8"))]),
+        );
+        const ledger = norm(fs.readFileSync(buildAttemptLedgerPath(h.ctx.paths, runId, "item-001"), "utf8"));
+        const state = norm(JSON.stringify(stOf(h.ctx)));
+        const traceDir = path.join(h.ctx.paths.dir, "traces");
+        const refuterTraces = fs.existsSync(traceDir) ? fs.readdirSync(traceDir, { recursive: true }).map(String).filter((f) => /refut/i.test(f)) : [];
+        const result = { verdictFiles, ledger, state, feedbacks: h.feedbacks.map((f) => (f === undefined ? f : norm(f))) };
+        fs.rmSync(h.dir, { recursive: true, force: true });
+        return { result, spyCalls: spy.mock.calls.length, log: out.lines(), refuterTraces };
+      }
+      const a = await runVariant("legacy");
+      const b = await runVariant("off");
+      expect(Object.keys(a.result.verdictFiles).length).toBeGreaterThanOrEqual(4);
+      expect(a.result.state).toContain('"pivots":1');
+      expect(b.result).toEqual(a.result);
+      expect(b.spyCalls).toBe(0);
+      expect(b.log).not.toMatch(/refut/i);
+      expect(b.refuterTraces).toEqual([]);
+    });
+  });
+
+  describe("trigger (A5)", () => {
+    const callsFor = async (shape: Shape, buildOver: Partial<SparraConfig["build"]>) => {
+      const { h, deps } = await setup(shape, buildOver);
+      const rounds: number[] = [];
+      const spy = vi.fn(async (args: Parameters<BuildDeps["refuteFailures"]>[0]) => {
+        rounds.push(args.round);
+        return refuterResult(false);
+      });
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      fs.rmSync(h.dir, { recursive: true, force: true });
+      return rounds;
+    };
+
+    it("runs exactly once, on the would-pivot round", async () => {
+      expect(await callsFor("pivot", {})).toEqual([3]);
+    });
+
+    it("runs exactly once, on the would-escalate-only round", async () => {
+      expect(await callsFor("escalate", { assertionEscalateAfter: 2, maxRoundsPerItem: 3 })).toEqual([2]);
+    });
+
+    it("contrast: a failed round that would do neither never runs it", async () => {
+      expect(await callsFor("neither", { assertionEscalateAfter: 0, maxRoundsPerItem: 4 })).toEqual([]);
+    });
+
+    it("never on a pass, a BLOCKED exercise, or an all-un-run verdict", async () => {
+      expect(await callsFor("pass", { assertionEscalateAfter: 1 })).toEqual([]);
+      expect(await callsFor("blocked", { assertionEscalateAfter: 1 })).toEqual([]);
+      expect(await callsFor("unrun", { assertionEscalateAfter: 1 })).toEqual([]);
+    });
+
+    it("never on the item's LAST round (no pivot/escalation can fire after it)", async () => {
+      expect(await callsFor("pivot", { maxRoundsPerItem: 3 })).toEqual([]);
+    });
+  });
+
+  describe("effect + record (A6/A8/A14)", () => {
+    it("every failure refuted on the would-pivot round: no pivot, streaks frozen, patch next; verdict/feedback untouched; recorded", async () => {
+      const { h, deps } = await setup("pivot", {});
+      const spy = vi.fn(async (args: Parameters<BuildDeps["refuteFailures"]>[0]) => refuterResult(args.round === 3));
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      const st = stOf(h.ctx);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(st.pivots).toBe(0);
+      expect(h.freshFlags[3]).toBe(false); // round 4 is a patch, not a fresh restart
+      expect(h.critAtGen[2]!.design).toBe(2); // before round 3
+      expect(h.critAtGen[3]!.design).toBe(2); // after round 3: unchanged (frozen)
+      expect(h.assertAtGen[3]!["1"]).toBe(2); // refuted id's streak untouched
+      // Verdict untouched: what the loop holds equals a fresh evaluator output.
+      const r3 = h.verdicts[2]!;
+      const pristine = verdictFor("pivot");
+      expect(r3.verdict).toBe(pristine.verdict);
+      expect(r3.scores).toEqual(pristine.scores);
+      expect(r3.weightedTotal).toBe(pristine.weightedTotal);
+      expect(r3.blocking).toEqual(pristine.blocking);
+      expect(r3.assertions).toEqual(pristine.assertions);
+      // The generator still gets the refuted failure to fix.
+      expect(h.feedbacks[3]).toContain("#1");
+      expect(h.feedbacks[3]).toContain("REFUTED-FAILURE-EVIDENCE");
+      // Verdict file: the refutation section, holdout-redacted.
+      const v3 = verdictText(h.ctx, 3);
+      expect(v3).toContain("## Refutation");
+      expect(v3).toContain("outcome: pivot averted");
+      expect(v3).toContain("- #1: **refuted** — hello IS printed");
+      expect(v3).not.toContain(HOLDOUT_LINE);
+      expect(v3).toContain("[redacted: holdout]");
+      // Ledger: continue-patch with "pivot averted".
+      const rec3 = ledgerOf(h.ctx).find((r) => r.round === 3)!;
+      expect(rec3.decision).toBe("continue-patch");
+      expect(rec3.reason).toContain("pivot averted");
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("contrast: the refuter upholds every failure → the pivot fires; streaks rose by exactly 1 per round", async () => {
+      const { h, deps } = await setup("pivot", {});
+      const spy = vi.fn(async () => refuterResult(false));
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(stOf(h.ctx).pivots).toBe(1);
+      expect(h.freshFlags[3]).toBe(true);
+      expect(verdictText(h.ctx, 3)).toContain("- #1: upheld — really prints nothing");
+      expect(ledgerOf(h.ctx).find((r) => r.round === 3)!.reason.startsWith('GAN pivot on "')).toBe(true);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("an upheld round where the refuter ran advances each streak by exactly +1 (never +2)", async () => {
+      // design low but N=5 → no pivot; #1 fails every round → escalation at streak 2 (round 2).
+      const { h, deps } = await setup("pivot", { assertionEscalateAfter: 2, maxRoundsPerItem: 3 });
+      h.ctx.config.pivot = { ...h.ctx.config.pivot, N: 5 };
+      const spy = vi.fn(async () => refuterResult(false));
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(h.critAtGen[1]!.design).toBe(1); // after round 1
+      expect(h.assertAtGen[1]!["1"]).toBe(1);
+      expect(h.critAtGen[2]!.design).toBe(2); // after round 2 (refuter ran, upheld) — +1, not +2
+      expect(h.assertAtGen[2]!["1"]).toBe(2);
+      expect(h.feedbacks[2]).toContain("DIAGNOSE FIRST"); // upheld → the escalation still fires
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("escalation case: a refuted id is not escalated; ledger says `escalation averted (#1)`", async () => {
+      const { h, deps } = await setup("escalate", { assertionEscalateAfter: 2, maxRoundsPerItem: 3 });
+      const spy = vi.fn(async () => refuterResult(true));
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: spy });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(h.feedbacks[2]).not.toContain("DIAGNOSE FIRST");
+      expect(h.feedbacks[2]).toContain("REFUTED-FAILURE-EVIDENCE");
+      const rec2 = ledgerOf(h.ctx).find((r) => r.round === 2)!;
+      expect(rec2.decision).toBe("continue-patch");
+      expect(rec2.reason).toContain("escalation averted (#1)");
+      expect(verdictText(h.ctx, 2)).toContain("outcome: escalation averted (#1)");
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("refuter cost is added to the item's cost and counted by the budget cap", async () => {
+      const { h, deps } = await setup("pivot", {});
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: async () => refuterResult(false, { costUsd: 0.5, tokens: 7 }) });
+      // 4 rounds × (gen 0.001 + eval 0.001) + one refuter session 0.5
+      expect(stOf(h.ctx).costUsd).toBeCloseTo(4 * 0.002 + 0.5, 6);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+
+      const capped = await setup("pivot", { maxBudgetUsdPerItem: 1 });
+      await cmdBuild(capped.h.ctx, { workspaceOverride: capped.h.dir }, { ...capped.deps, refuteFailures: async () => refuterResult(true, { costUsd: 5 }) });
+      expect(stOf(capped.h.ctx).status).toBe("budget_exceeded");
+      expect(stOf(capped.h.ctx).round).toBe(3);
+      fs.rmSync(capped.h.dir, { recursive: true, force: true });
+    });
+  });
+
+  describe("independence + fail-open through the real refuteFailures (A9/A13)", () => {
+    const session = (impl: () => RunResult | Promise<RunResult>) => {
+      const calls: RunSessionParams[] = [];
+      const fn = async (p: RunSessionParams) => {
+        calls.push(p);
+        return impl();
+      };
+      return { calls, fn };
+    };
+    const refutesAll: RunResult = {
+      ok: true, subtype: "success", resultText: '```json\n{"refutations":[{"id":1,"refuted":true,"reason":"r"}]}\n```',
+      sessionId: "r", costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+    };
+
+    it("refuter == the LIMIT-FALLBACK evaluator that graded → no session, a warning, the pivot fires", async () => {
+      const { h, deps } = await setup("pivot", {});
+      h.ctx.config.build.autoRestart = { ...h.ctx.config.build.autoRestart, enabled: true };
+      h.ctx.config.roles.evaluator = { model: "opus", effort: "high", fallback: { backend: "codex", model: "gpt-5.5" } };
+      h.ctx.store.data.build.limitedRoles = { claude: Date.now() + 60 * 60 * 1000 };
+      h.ctx.config.roles.refuter = { backend: "codex", model: "gpt-5.5" };
+      const s = session(() => refutesAll);
+      const seen: string[] = [];
+      const out = captureStdout();
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, {
+        ...deps,
+        refuteFailures: (args) => {
+          seen.push(`${args.evaluatorRole.backend ?? "claude"}/${args.evaluatorRole.model}`);
+          return refuteFailures({ ...args, runSessionFn: s.fn });
+        },
+      });
+      out.restore();
+      expect(h.evalRoles).toContain("gpt-5.5"); // graded by the fallback
+      expect(seen).toEqual(["codex/gpt-5.5"]); // the role passed to evaluateItem, not roles.evaluator
+      expect(s.calls).toHaveLength(0);
+      expect(out.lines()).toMatch(/refutation skipped/);
+      expect(stOf(h.ctx).pivots).toBe(1);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it("contrast: a different-model refuter runs the session and the pivot is averted", async () => {
+      const { h, deps } = await setup("pivot", {});
+      h.ctx.config.roles.refuter = { backend: "codex", model: "gpt-5.5" };
+      const s = session(() => refutesAll);
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: (args) => refuteFailures({ ...args, runSessionFn: s.fn }) });
+      expect(s.calls).toHaveLength(1);
+      expect(s.calls[0]!.role).toBe("refuter-item-001-r3");
+      expect(stOf(h.ctx).pivots).toBe(0);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+
+    it.each([
+      ["throws", () => { throw new Error("boom"); }],
+      ["limitHit", () => ({ ...refutesAll, ok: false, limitHit: { kind: "rate", raw: "429" } as LimitHit })],
+      ["budget hit", () => ({ ...refutesAll, ok: false, hitBudget: true })],
+    ] as const)("refuter session %s → no refutations, no throw, the pivot proceeds as with refute off", async (_n, impl) => {
+      const { h, deps } = await setup("pivot", {});
+      h.ctx.config.roles.refuter = { backend: "codex", model: "gpt-5.5" };
+      const s = session(impl as () => RunResult);
+      await cmdBuild(h.ctx, { workspaceOverride: h.dir }, { ...deps, refuteFailures: (args) => refuteFailures({ ...args, runSessionFn: s.fn }) });
+      expect(s.calls).toHaveLength(1);
+      expect(stOf(h.ctx).pivots).toBe(1);
+      expect(ledgerOf(h.ctx).find((r) => r.round === 3)!.reason.startsWith('GAN pivot on "')).toBe(true);
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
   });
 });
