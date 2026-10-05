@@ -11,7 +11,7 @@ vi.mock("../src/util/log.ts", async (importOriginal) => ({
 
 import { warn } from "../src/util/log.ts";
 import { normalizeEnvBlockJudgeConfig } from "../src/build/envBlockJudge.ts";
-import { deepMerge, defaultConfig, loadConfig, writeDefaultConfig, type SparraConfig } from "../src/config.ts";
+import { deepMerge, defaultConfig, loadConfig, normalizeMemoryConfig, writeDefaultConfig, type SparraConfig } from "../src/config.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 import { Paths } from "../src/paths.ts";
 
@@ -83,6 +83,51 @@ describe("build.distillTechnique knob", () => {
     const cfg = await loadConfig(paths);
     expect(cfg.build.distillTechnique).toBe(true);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("memory.retrieval / memory.tokenBudget knobs", () => {
+  it("default to 'recent' and a positive token budget", () => {
+    expect(defaultConfig().memory.retrieval).toBe("recent");
+    expect(defaultConfig().memory.tokenBudget).toBeGreaterThan(0);
+    vi.mocked(warn).mockClear();
+    expect(normalizeMemoryConfig(undefined)).toEqual(defaultConfig().memory);
+    expect(vi.mocked(warn)).not.toHaveBeenCalled();
+  });
+
+  it("valid values pass through with no warn; loadConfig parses them", async () => {
+    vi.mocked(warn).mockClear();
+    expect(normalizeMemoryConfig({ retrieval: "relevant", tokenBudget: 250 })).toEqual({ retrieval: "relevant", tokenBudget: 250 });
+    expect(vi.mocked(warn)).not.toHaveBeenCalled();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
+    const paths = new Paths(dir);
+    await paths.ensureScaffold();
+    fs.writeFileSync(paths.config, "memory:\n  retrieval: relevant\n");
+    const cfg = await loadConfig(paths);
+    expect(cfg.memory).toEqual({ retrieval: "relevant", tokenBudget: defaultConfig().memory.tokenBudget });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["retrieval: 'bogus'", { retrieval: "bogus" }, "retrieval"],
+    ["tokenBudget: -5", { tokenBudget: -5 }, "tokenBudget"],
+    ["tokenBudget: 0", { tokenBudget: 0 }, "tokenBudget"],
+    ["tokenBudget: '100'", { tokenBudget: "100" }, "tokenBudget"],
+  ])("invalid %s → default for it, exactly one warn naming it", (_n, bad, key) => {
+    vi.mocked(warn).mockClear();
+    const out = normalizeMemoryConfig(bad as never);
+    expect(out).toEqual(defaultConfig().memory);
+    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(warn).mock.calls[0]![0])).toContain(key);
+  });
+
+  it("both invalid → both defaults, still ONE warn; build.distillTechnique parsing unchanged", () => {
+    vi.mocked(warn).mockClear();
+    expect(normalizeMemoryConfig({ retrieval: "bogus", tokenBudget: -5 } as never)).toEqual(defaultConfig().memory);
+    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
+    const merged = deepMerge<SparraConfig>(defaultConfig(), { memory: { retrieval: "relevant" }, build: { distillTechnique: true } });
+    expect(merged.build.distillTechnique).toBe(true);
+    expect(merged.memory.tokenBudget).toBe(defaultConfig().memory.tokenBudget);
   });
 });
 

@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import type { RoleConfig } from "../config.ts";
+import { normalizeMemoryConfig, type RoleConfig } from "../config.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
@@ -24,7 +24,7 @@ export { makeHoldoutReadDecider };
 import { contractModeClauses, deviationPolicy, rubricText, calibrationText, existingTestsText, selfVerifyGuidance, verifyGateWarning } from "./modeText.ts";
 import { RE_CRITIQUE_INSTRUCTION, ACCEPTED_BLOCKING_INSTRUCTION, RETIRED_HOLDOUT_INSTRUCTION } from "./contract.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
-import { readMemory, memorySection } from "../memory.ts";
+import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection } from "../memory.ts";
 import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds } from "./assertionId.ts";
 import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./envBlockJudge.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict } from "./types.ts";
@@ -391,6 +391,9 @@ export interface RoleRunRequest {
   /** Holdout file (evaluator-only). Defaults to the project holdout. Pass a PATH, never contents.
    *  If given and missing, the run FAILS CLOSED (throws) rather than silently running without it. */
   holdoutPath?: string;
+  /** Repo-relative paths the work concerns — the retrieval key for `memory.retrieval: "relevant"`
+   *  (path-ranked PRIOR LEARNINGS). Ignored under the default `"recent"`; absent → recency only. */
+  relevantPaths?: string[];
   /** Where to write the normalized verdict (evaluator) / result (others). */
   out?: string;
   /** Backend/model/effort overrides; else the role's config defaults. */
@@ -1714,7 +1717,12 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       : mergedBuildEnv(ctx.config);
 
   // Parity context the real roles inject (cheap reads; improves single-shot fidelity).
-  const memory = memorySection(await readMemory(ctx.paths));
+  const memoryCfg = normalizeMemoryConfig(ctx.config.memory);
+  const memory = memorySection(
+    memoryCfg.retrieval === "relevant"
+      ? renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: req.relevantPaths, tokenBudget: memoryCfg.tokenBudget }))
+      : await readMemory(ctx.paths)
+  );
   const conventions = roleKind === "generator" || roleKind === "reviewer" ? await conventionsBlock(ctx) : "";
 
   // Prior-round critiques (contract-evaluator re-critique / contract-generator revision) — read

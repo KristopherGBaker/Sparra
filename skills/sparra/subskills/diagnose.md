@@ -117,8 +117,9 @@ From the project root (the dir you ran `sparra` in):
 7. **`.sparra/environment.md`** — optional environment notes injected into writer prompts. Read it
    when tools fail before project code loads (cache/user dirs, headless app setup, writable HOME).
 
-8. **`.sparra/memory.md`** — durable cross-run learnings (pivots, budget halts, pass/fail, measure).
-   Roles read this each item; a wrong/misleading entry can bias new work. Written by the **build** and
+8. **`.sparra/memory.md`** / **`.sparra/memory.jsonl`** — durable cross-run learnings (pivots, budget halts, pass/fail, measure).
+   `memory.jsonl` is the structured record store (ids, paths, provenance, supersedes); `memory.md` is its
+   capped human-readable view. Roles read this each item (`memory.retrieval: relevant` ranks records by path); a wrong/misleading entry can bias new work. Written by the **build** and
    **reflect** phases **and** by `sparra conduct` — which appends one holdout-safe line per unit terminal
    outcome (accepted/exhausted/abandoned/error/grade-not-independent/inconclusive/blocked) plus pivot/
    generalize-spec decisions, so later units and future runs learn from a conduct run's outcomes.

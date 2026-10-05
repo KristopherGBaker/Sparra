@@ -1,14 +1,28 @@
-import { readText, writeText } from "./util/io.ts";
+import { randomUUID } from "node:crypto";
+import { appendText, exists, readText, writeText, writeTextIfAbsent } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 
 /**
- * Persistent cross-run memory (.sparra/memory.md): a durable, append-only log of
- * short structured learnings so the autonomous roles don't repeat past mistakes.
- * Repos don't forget. It is capped: when it grows past the limits, the oldest
- * entries collapse into a single summary line so it never grows unbounded.
+ * Persistent cross-run memory, in two files written by the ONE choke point `appendLearning`:
+ *  - `.sparra/memory.jsonl` — the structured record store: append-only, one versioned JSON record per
+ *    line (`id`, `v`, item/kind/detail/at, plus optional repo-relative `paths`, `tags`, id-only
+ *    `provenance` and `supersedes`). Never capped; malformed lines are skipped on read.
+ *  - `.sparra/memory.md` — the human-facing rendered view: short one-line learnings, capped (the oldest
+ *    entries collapse into a single summary line). It is also the `memory.retrieval: "recent"` source.
+ * A legacy `memory.md` with no `memory.jsonl` is imported once as legacy records (idempotent).
+ * `selectLearnings` retrieves only what is relevant to an item's paths, under a token budget.
  */
 
 export type LearningKind = "pivot" | "budget_exceeded" | "passed" | "failed" | "note" | "measure";
+
+/** Where a learning came from — trusted ids / numbers / repo-relative paths ONLY, never verdict text. */
+export interface LearningProvenance {
+  runId?: string;
+  round?: number;
+  unitId?: string;
+  /** Repo-relative path of the round's verdict file (the path, never its contents). */
+  verdictPath?: string;
+}
 
 export interface Learning {
   /** Work-item id this learning is about (e.g. "item-002"). */
@@ -18,6 +32,22 @@ export interface Learning {
   detail: string;
   /** ISO timestamp; optional so callers/tests can stay deterministic. */
   at?: string;
+  /** Repo-relative paths (files or directories) this learning concerns — the retrieval key. */
+  paths?: string[];
+  /** Categorical tags. */
+  tags?: string[];
+  provenance?: LearningProvenance;
+  /** Record ids this learning makes obsolete (excluded from retrieval; still shown in memory.md). */
+  supersedes?: string[];
+}
+
+/** Schema version stamped on every `memory.jsonl` record; a reader skips any other version. */
+export const MEMORY_SCHEMA_VERSION = 1;
+
+/** One `memory.jsonl` record: a {@link Learning} plus a stable id and schema version. */
+export interface MemoryRecord extends Learning {
+  id: string;
+  v: number;
 }
 
 export interface MemoryCaps {
@@ -119,17 +149,259 @@ export function capEntries(
   return { keptEntries: kept, summaryLine };
 }
 
-/** Append a learning to memory.md, enforcing the caps. Never throws. */
+// ── Structured record store (memory.jsonl) ──
+
+/** In-process serialization per record store, so a migration and an append (or two appends) never
+ *  interleave. Cross-process safety of the one-time migration rides on an exclusive create. */
+const storeLocks = new Map<string, Promise<void>>();
+function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = storeLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.then(
+    () => {},
+    () => {}
+  );
+  storeLocks.set(key, tail);
+  void tail.then(() => {
+    if (storeLocks.get(key) === tail) storeLocks.delete(key);
+  });
+  return run;
+}
+
+const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.length > 0;
+
+/** A repo-relative path: non-empty, not absolute (no leading `/` or `\`, no `X:` drive), no `..` segment. */
+function isRepoRelativePath(x: unknown): x is string {
+  if (!isNonEmptyString(x)) return false;
+  if (x.startsWith("/") || x.startsWith("\\") || /^[A-Za-z]:/.test(x)) return false;
+  return !x.split(/[\\/]/).includes("..");
+}
+
+const isStringArray = (x: unknown, each: (s: unknown) => boolean): x is string[] => Array.isArray(x) && x.every(each);
+
+const PROVENANCE_KEYS = new Set(["runId", "round", "unitId", "verdictPath"]);
+
+function validProvenance(x: unknown): x is LearningProvenance {
+  if (x === null || typeof x !== "object" || Array.isArray(x)) return false;
+  for (const [k, v] of Object.entries(x as Record<string, unknown>)) {
+    if (!PROVENANCE_KEYS.has(k)) return false;
+    if ((k === "runId" || k === "unitId") && !isNonEmptyString(v)) return false;
+    if (k === "round" && !(Number.isInteger(v) && (v as number) >= 0)) return false;
+    if (k === "verdictPath" && !isRepoRelativePath(v)) return false;
+  }
+  return true;
+}
+
+/** Validate one parsed JSONL value as a {@link MemoryRecord}; null (skip the line) when ANY required
+ *  field is missing/wrong or ANY present optional field is malformed. Returns only the known fields. */
+function toRecord(o: unknown): MemoryRecord | null {
+  if (o === null || typeof o !== "object" || Array.isArray(o)) return null;
+  const r = o as Record<string, unknown>;
+  if (!isNonEmptyString(r.id) || r.v !== MEMORY_SCHEMA_VERSION || !isNonEmptyString(r.item)) return null;
+  if (!KINDS.includes(r.kind as LearningKind) || typeof r.detail !== "string") return null;
+  if (r.at !== undefined && !isNonEmptyString(r.at)) return null;
+  if (r.paths !== undefined && !isStringArray(r.paths, isRepoRelativePath)) return null;
+  if (r.tags !== undefined && !isStringArray(r.tags, (s) => typeof s === "string")) return null;
+  if (r.supersedes !== undefined && !isStringArray(r.supersedes, isNonEmptyString)) return null;
+  if (r.provenance !== undefined && !validProvenance(r.provenance)) return null;
+  return {
+    id: r.id,
+    v: r.v,
+    item: r.item,
+    kind: r.kind as LearningKind,
+    detail: r.detail,
+    ...(r.at !== undefined ? { at: r.at as string } : {}),
+    ...(r.paths !== undefined ? { paths: [...(r.paths as string[])] } : {}),
+    ...(r.tags !== undefined ? { tags: [...(r.tags as string[])] } : {}),
+    ...(r.provenance !== undefined ? { provenance: { ...(r.provenance as LearningProvenance) } } : {}),
+    ...(r.supersedes !== undefined ? { supersedes: [...(r.supersedes as string[])] } : {}),
+  };
+}
+
+function parseRecords(text: string): MemoryRecord[] {
+  const out: MemoryRecord[] = [];
+  for (const ln of text.split("\n")) {
+    if (!ln.trim()) continue;
+    try {
+      const rec = toRecord(JSON.parse(ln));
+      if (rec) out.push(rec);
+    } catch {
+      // a malformed line is skipped, never fatal
+    }
+  }
+  return out;
+}
+
+/** Build a record from a caller's {@link Learning}, keeping only the VALID optional metadata (an
+ *  invalid piece is dropped, never written) so every written line survives `readRecords`. */
+function newRecord(l: Learning): MemoryRecord {
+  const rec: MemoryRecord = { id: randomUUID(), v: MEMORY_SCHEMA_VERSION, item: l.item, kind: l.kind, detail: l.detail };
+  if (isNonEmptyString(l.at)) rec.at = l.at;
+  const paths = (l.paths ?? []).filter(isRepoRelativePath);
+  if (paths.length) rec.paths = paths;
+  const tags = (l.tags ?? []).filter((t) => typeof t === "string");
+  if (tags.length) rec.tags = tags;
+  if (l.provenance) {
+    const prov: LearningProvenance = {};
+    if (isNonEmptyString(l.provenance.runId)) prov.runId = l.provenance.runId;
+    if (Number.isInteger(l.provenance.round) && l.provenance.round! >= 0) prov.round = l.provenance.round;
+    if (isNonEmptyString(l.provenance.unitId)) prov.unitId = l.provenance.unitId;
+    if (isRepoRelativePath(l.provenance.verdictPath)) prov.verdictPath = l.provenance.verdictPath;
+    if (Object.keys(prov).length) rec.provenance = prov;
+  }
+  const supersedes = (l.supersedes ?? []).filter(isNonEmptyString);
+  if (supersedes.length) rec.supersedes = supersedes;
+  return rec;
+}
+
+const LEGACY_LINE = /^- (?:\[(\d{4}-\d{2}-\d{2})\] )?(.+?) · ([A-Z_]+): ?(.*)$/;
+
+/** Parse one legacy memory.md entry line (the `formatLearning` format) back into a record. */
+function parseLegacyLine(line: string): MemoryRecord | null {
+  const m = line.match(LEGACY_LINE);
+  if (!m) return null;
+  const kind = m[3]!.toLowerCase() as LearningKind;
+  if (!KINDS.includes(kind)) return null;
+  return newRecord({ item: m[2]!, kind, detail: m[4] ?? "", ...(m[1] ? { at: m[1] } : {}) });
+}
+
+/**
+ * One-time import of a legacy memory.md into memory.jsonl: runs only when memory.jsonl is ABSENT and
+ * memory.md has entry lines. The summary line stays in memory.md (it holds counts, not records). The
+ * file is created with an exclusive create, so a repeat (or a racing process) never duplicates.
+ */
+async function migrateLegacy(paths: Paths): Promise<void> {
+  if (exists(paths.memoryRecords)) return;
+  const text = await readText(paths.memory);
+  if (!text) return;
+  const { entries } = splitMemory(text);
+  if (entries.length === 0) return;
+  const records = entries.map(parseLegacyLine).filter((r): r is MemoryRecord => r !== null);
+  await writeTextIfAbsent(paths.memoryRecords, records.map((r) => `${JSON.stringify(r)}\n`).join(""));
+}
+
+async function readRecordsUnlocked(paths: Paths): Promise<MemoryRecord[]> {
+  await migrateLegacy(paths);
+  return parseRecords((await readText(paths.memoryRecords)) ?? "");
+}
+
+/** Read every valid record from memory.jsonl (file order, oldest first), migrating a legacy memory.md
+ *  first. Malformed lines are skipped. Never throws — an unreadable store reads as empty. */
+export async function readRecords(paths: Paths): Promise<MemoryRecord[]> {
+  try {
+    return await serialized(paths.memoryRecords, () => readRecordsUnlocked(paths));
+  } catch {
+    return [];
+  }
+}
+
+/** Kinds a same-run `passed` makes obsolete for its item. */
+const SUPERSEDED_BY_PASS: ReadonlySet<LearningKind> = new Set(["failed", "pivot", "budget_exceeded"]);
+
+async function appendRecord(paths: Paths, l: Learning): Promise<void> {
+  const prior = await readRecordsUnlocked(paths);
+  const rec = newRecord(l);
+  const runId = rec.provenance?.runId;
+  if (rec.kind === "passed" && runId && l.supersedes === undefined) {
+    const ids = prior
+      .filter((r) => r.item === rec.item && r.provenance?.runId === runId && SUPERSEDED_BY_PASS.has(r.kind))
+      .map((r) => r.id);
+    if (ids.length) rec.supersedes = ids;
+  }
+  await appendText(paths.memoryRecords, `${JSON.stringify(rec)}\n`);
+}
+
+/**
+ * Append a learning: one versioned record to memory.jsonl, then re-render memory.md exactly as before
+ * (same header, line format, caps and summary collapse). A same-run `passed` (with `provenance.runId`
+ * and no explicit `supersedes`) supersedes that item's same-run failed/pivot/budget_exceeded records.
+ * Never throws — each file is best-effort on its own.
+ */
 export async function appendLearning(paths: Paths, l: Learning, caps: MemoryCaps = DEFAULT_CAPS): Promise<void> {
   try {
-    const text = (await readText(paths.memory)) ?? "";
-    const { summary, entries } = splitMemory(text);
-    entries.push(formatLearning(l));
-    const { keptEntries, summaryLine } = capEntries(entries, summary, caps);
-    await writeText(paths.memory, render(keptEntries, summaryLine));
+    await serialized(paths.memoryRecords, async () => {
+      try {
+        // FIRST: the migration must read memory.md before this learning's line lands in it.
+        await appendRecord(paths, l);
+      } catch {
+        // the record store is best-effort; the rendered view below still updates
+      }
+      try {
+        const text = (await readText(paths.memory)) ?? "";
+        const { summary, entries } = splitMemory(text);
+        entries.push(formatLearning(l));
+        const { keptEntries, summaryLine } = capEntries(entries, summary, caps);
+        await writeText(paths.memory, render(keptEntries, summaryLine));
+      } catch {
+        // memory is best-effort; never break the build over it
+      }
+    });
   } catch {
-    // memory is best-effort; never break the build over it
+    // never throws
   }
+}
+
+// ── Retrieval ──
+
+const normPath = (p: string): string => p.replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+
+/** True when `dir` is a directory prefix of `file` at a `/` boundary (`src/build` ⊂ `src/build/x.ts`,
+ *  never `src/building/x.ts`). */
+const isDirPrefix = (dir: string, file: string): boolean => dir.length > 0 && file.startsWith(`${dir}/`);
+
+/** Rank tier: 3 = exact path, 2 = directory-prefix path (either direction), 1 = same item, 0 = none. */
+function tierOf(r: MemoryRecord, item: string | undefined, query: string[]): number {
+  let tier = item !== undefined && r.item === item ? 1 : 0;
+  for (const rp of (r.paths ?? []).map(normPath)) {
+    for (const qp of query) {
+      if (rp === qp) return 3;
+      if (isDirPrefix(rp, qp) || isDirPrefix(qp, rp)) tier = 2;
+    }
+  }
+  return tier;
+}
+
+export interface SelectLearningsOptions {
+  /** The item at hand — same-item records rank above unrelated ones. */
+  item?: string;
+  /** The item's repo-relative paths (files or directories). */
+  paths?: string[];
+  /** Budget for the `renderLearnings` text, in tokens (chars/4, rounded up). */
+  tokenBudget: number;
+}
+
+/**
+ * Pure retrieval: drop superseded records, rank the rest (exact path > directory-prefix path > same
+ * item > none; newest `at` first within a tier, later-appended first on a tie), then walk that order
+ * adding each record whose addition keeps `ceil(renderLearnings(selected).length / 4) ≤ tokenBudget`
+ * (a record that doesn't fit is skipped, the walk continues). Returns the selection best-first. With
+ * no item and no paths this is pure recency. Never throws.
+ */
+export function selectLearnings(records: MemoryRecord[], opts: SelectLearningsOptions): MemoryRecord[] {
+  const superseded = new Set(records.flatMap((r) => r.supersedes ?? []));
+  const query = (opts.paths ?? []).filter((p) => typeof p === "string").map(normPath).filter(Boolean);
+  const ranked = records
+    .map((r, i) => ({ r, i, tier: tierOf(r, opts.item, query), at: r.at ?? "" }))
+    .filter((x) => !superseded.has(x.r.id))
+    .sort((a, b) => b.tier - a.tier || (a.at < b.at ? 1 : a.at > b.at ? -1 : 0) || b.i - a.i);
+  const selected: MemoryRecord[] = [];
+  // renderLearnings' length is order-independent: Σ line lengths + one "\n" between lines.
+  let chars = 0;
+  for (const { r } of ranked) {
+    const next = chars + (selected.length ? 1 : 0) + formatLearning(r).length;
+    if (Math.ceil(next / 4) > opts.tokenBudget) continue;
+    selected.push(r);
+    chars = next;
+  }
+  return selected;
+}
+
+/** Render records as memory.md-format lines, oldest→newest (by `at`; stable), joined with "\n". */
+export function renderLearnings(records: MemoryRecord[]): string {
+  return [...records]
+    .sort((a, b) => ((a.at ?? "") < (b.at ?? "") ? -1 : (a.at ?? "") > (b.at ?? "") ? 1 : 0))
+    .map(formatLearning)
+    .join("\n");
 }
 
 /**

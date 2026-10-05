@@ -55,11 +55,21 @@ import {
   type Decision,
 } from "../build/interactive.ts";
 import type { LimitHit } from "../sdk/backend.ts";
-import { appendLearning, readMemory, hasLearning, hasTechniqueNote, distillTechnique } from "../memory.ts";
+import {
+  appendLearning,
+  readMemory,
+  readRecords,
+  selectLearnings,
+  renderLearnings,
+  hasLearning,
+  hasTechniqueNote,
+  distillTechnique,
+  type Learning,
+} from "../memory.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 import type { AssertionId, Verdict, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
-import { normalizeRefuteConfig, type RoleConfig } from "../config.ts";
+import { normalizeMemoryConfig, normalizeRefuteConfig, type RoleConfig } from "../config.ts";
 import { writeStopReport, writeRunStopReport, formatMinutes, type StopReportInput, type MaybeNumber, type RunStopReportInput } from "../stopReport.ts";
 import { readiness, validateDepGraph } from "../build/depGraph.ts";
 
@@ -81,6 +91,8 @@ export interface BuildDeps {
   reconcilePlan: typeof reconcilePlan;
   appendLearning: typeof appendLearning;
   readMemory: typeof readMemory;
+  /** The `memory.retrieval: "relevant"` source (memory.jsonl records). */
+  readRecords: typeof readRecords;
   commitItem: typeof commitItem;
   waitForLimit: typeof waitForLimit;
   provisionWorkspaceDeps: typeof provisionWorkspaceDeps;
@@ -120,6 +132,7 @@ const defaultDeps: BuildDeps = {
   reconcilePlan,
   appendLearning,
   readMemory,
+  readRecords,
   commitItem,
   waitForLimit,
   provisionWorkspaceDeps,
@@ -348,6 +361,7 @@ export async function cmdBuild(
     });
   const overBudget = (s: ItemState) => budgetExceeded(cap, s.costUsd ?? 0) || tokensExceeded(tokenCap, s.tokensUsed ?? 0) || overZeroCostFallback(s);
   const stamp = () => new Date().toISOString();
+  const memoryCfg = normalizeMemoryConfig(ctx.config.memory);
   const effectiveTokenCapName = (): string => {
     if (tokenCap > 0) return `build.maxTokensPerItem (${tokenCap} tokens)`;
     if (zeroCostTokenCap > 0) return `build.zeroCostTokenCap (${zeroCostTokenCap} tokens)`;
@@ -640,6 +654,20 @@ export async function cmdBuild(
     return true;
   };
 
+  // The ONE build-loop learning writer: every item learning goes through here so its record in
+  // memory.jsonl carries the item's `relevantPaths` and id-only provenance (run, round, and the
+  // round's repo-relative verdict path once that round was evaluated). Call sites keep their own
+  // kind/detail; nothing verdict- or holdout-derived is added beyond those already-redacted strings.
+  const appendItemLearning = (st: ItemState, item: WorkItem, l: Learning): Promise<void> => {
+    const evaluated = st.lastVerdict?.round === st.round ? path.relative(ctx.root, st.lastVerdict.verdictPath) : "";
+    const verdictPath = evaluated && !evaluated.startsWith("..") && !path.isAbsolute(evaluated) ? evaluated : undefined;
+    return d.appendLearning(ctx.paths, {
+      ...l,
+      ...(item.relevantPaths?.length ? { paths: [...item.relevantPaths] } : {}),
+      provenance: { runId, round: st.round, ...(verdictPath ? { verdictPath } : {}) },
+    });
+  };
+
   // Config-gated (`build.distillTechnique`) terminal step: distill ONE transferable technique from
   // the item's durable round history and append it as a MARKED, holdout-redacted `note` — never the
   // score. Deterministic (no model). Dedup keys on the technique marker in memory.md (NOT the `note`
@@ -657,7 +685,7 @@ export async function cmdBuild(
       const detail = distillTechnique({ item: item.id, status, lastReport: st.lastReport, attempts: st.attempts });
       if (!detail) return;
       const redacted = redactHoldout(detail, await readHoldout(ctx));
-      await d.appendLearning(ctx.paths, { item: item.id, kind: "note", detail: redacted, at: stamp() });
+      await appendItemLearning(st, item, { item: item.id, kind: "note", detail: redacted, at: stamp() });
     } catch {
       // memory is best-effort; a distillation hiccup must never break the build.
     }
@@ -698,7 +726,7 @@ export async function cmdBuild(
       postAcceptNoted.add(item.id);
       const { capDesc } = describeTrip(st, trips.item);
       warn(`${item.id}: ${capDesc} crossed during post-accept (${phase}) — already accepted, stays passed.`);
-      await d.appendLearning(ctx.paths, {
+      await appendItemLearning(st, item, {
         item: item.id,
         kind: "note",
         detail: `${capDesc} crossed during post-accept (${phase}) — already accepted, stays passed ($${(st.costUsd ?? 0).toFixed(3)}, ${formatMinutes(st.elapsedMs ?? 0)} active).`,
@@ -754,7 +782,7 @@ export async function cmdBuild(
       try {
         const mr = await d.measureAccepted(ctx, workspaceDir);
         const summary = renderMeasureLearning(mr);
-        await d.appendLearning(ctx.paths, { item: item.id, kind: "measure", detail: summary, at: stamp() });
+        await appendItemLearning(st, item, { item: item.id, kind: "measure", detail: summary, at: stamp() });
         if (mr.regressions.length) {
           warn(
             `${item.id}: measure flagged ${mr.regressions.length} regression(s) — SIGNAL only, commit proceeds` +
@@ -816,7 +844,7 @@ export async function cmdBuild(
     // even when the flag-save was lost.
     if (!acc.memoryAppended) {
       if (!(await hasLearning(ctx.paths, item.id, "passed"))) {
-        await d.appendLearning(ctx.paths, { item: item.id, kind: "passed", detail: opts.memoryDetail ?? passedDetail(st), at: stamp() });
+        await appendItemLearning(st, item, { item: item.id, kind: "passed", detail: opts.memoryDetail ?? passedDetail(st), at: stamp() });
       }
       // Alongside the `passed` line: the config-gated transferable technique (own marker-based dedup).
       await maybeDistillTechnique(st, item, "passed");
@@ -1002,8 +1030,14 @@ export async function cmdBuild(
     step(`${item.id}: ${item.title}`);
     if (unmetNote) warn(unmetNote);
 
-    // Prior cross-run learnings — read once per item, threaded into every role.
-    const priorLearnings = await d.readMemory(ctx.paths);
+    // Prior cross-run learnings — read once per item, threaded into every role. `"recent"` (default)
+    // is the most-recent memory.md text; `"relevant"` ranks memory.jsonl records by the item's paths.
+    const priorLearnings =
+      memoryCfg.retrieval === "relevant"
+        ? renderLearnings(
+            selectLearnings(await d.readRecords(ctx.paths), { item: item.id, paths: item.relevantPaths, tokenBudget: memoryCfg.tokenBudget })
+          )
+        : await d.readMemory(ctx.paths);
 
     // Hybrid generation: items tagged `gen: "local"` route to the optional local generator
     // (e.g. a local LM Studio model) for trivially-simple/privacy-sensitive work; everything
@@ -1026,7 +1060,7 @@ export async function cmdBuild(
       await ctx.store.save();
       const { which, capDesc } = describeTrip(st, trip);
       warn(`${item.id} halted on budget: ${which} (during ${phase}).`);
-      await d.appendLearning(ctx.paths, {
+      await appendItemLearning(st, item, {
         item: item.id,
         kind: "budget_exceeded",
         detail: `halted (${phase}) at ${which}; spent $${(st.costUsd ?? 0).toFixed(3)} / ${st.tokensUsed ?? 0} tokens; best score ${st.lastScore ?? 0} in ${st.round} round(s).`,
@@ -1143,7 +1177,7 @@ export async function cmdBuild(
       const humanWasFail = (st.lastScore ?? 0) < ctx.config.rubric.passThreshold;
       if (res.decision === "abandon") {
         st.status = "abandoned";
-        await d.appendLearning(ctx.paths, { item: item.id, kind: "note", detail: `human-abandoned round ${st.round} (score ${st.lastScore ?? 0}).`, at: stamp() });
+        await appendItemLearning(st, item, { item: item.id, kind: "note", detail: `human-abandoned round ${st.round} (score ${st.lastScore ?? 0}).`, at: stamp() });
         await ledger({
           round: st.round,
           kind: pausedKind,
@@ -1257,7 +1291,7 @@ export async function cmdBuild(
         st.generatorSessionId = undefined;
         st.generatorBackend = undefined;
         info(`${item.id}: escalating generator to ${genRole.escalation.model} after ${st.failedRounds} failed round(s).`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "note",
           detail: `escalated generator to ${genRole.escalation.model} after ${st.failedRounds} failed round(s) (quality escalation).`,
@@ -1296,7 +1330,7 @@ export async function cmdBuild(
         } catch (e) {
           const msg = (e as Error).message;
           st.status = "failed";
-          await d.appendLearning(ctx.paths, {
+          await appendItemLearning(st, item, {
             item: item.id,
             kind: "note",
             detail: `round ${st.round}: pivot workspace reset FAILED — ${msg.slice(0, 200)}`,
@@ -1422,7 +1456,7 @@ export async function cmdBuild(
           warn(
             `${item.id}: PREFLIGHT bounce in round ${st.round} — ${preflightFails.length} of the contract's own verify command(s) failed deterministically; skipping the evaluator this round.`
           );
-          await d.appendLearning(ctx.paths, {
+          await appendItemLearning(st, item, {
             item: item.id,
             kind: "failed",
             detail: `round ${st.round}: preflight bounce — ${preflightFails.map((o) => o.command).join("; ").slice(0, 200)}`,
@@ -1602,7 +1636,7 @@ export async function cmdBuild(
           );
           warn(`${item.id}: pass demoted by the rerun gate — ${rerunBad.length} verify command(s) did not stay green over ${reruns} rerun(s).`);
           noteFailedRound();
-          await d.appendLearning(ctx.paths, {
+          await appendItemLearning(st, item, {
             item: item.id,
             kind: "failed",
             detail: `round ${st.round}: pass demoted by rerun gate — ${rerunBad.map((r) => `${r.command} (${r.status})`).join("; ").slice(0, 200)}`,
@@ -1687,7 +1721,7 @@ export async function cmdBuild(
                 `${item.id}: SECOND-OPINION disagreement — ${second.model} FAILED a primary PASS in round ${st.round}; demoting the accept.`
               );
               noteFailedRound();
-              await d.appendLearning(ctx.paths, {
+              await appendItemLearning(st, item, {
                 item: item.id,
                 kind: "failed",
                 detail: `round ${st.round}: second-opinion disagreement — ${ev2.verdict.blocking.slice(0, 3).join("; ").slice(0, 200)}`,
@@ -1770,7 +1804,7 @@ export async function cmdBuild(
         // Behaviorally passing but code review blocked → fail the round with review feedback.
         warn(`${item.id}: exercise passed but code review found ${review.blocking.length} blocking issue(s) in round ${st.round}.`);
         noteFailedRound();
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "failed",
           detail: `round ${st.round}: code review blocked — ${review.blocking.slice(0, 3).join("; ").slice(0, 200)}`,
@@ -1792,7 +1826,7 @@ export async function cmdBuild(
       if (blocked) lastRoundInconclusive = true;
       if (blocked) {
         warn(`${item.id}: exercise BLOCKED in round ${st.round} — could not verify (environment, not the artifact); not a behavioral fail, not pivoting.`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "note",
           detail: `round ${st.round}: exercise BLOCKED (inconclusive) — ${(ev.verdict.blocking.slice(0, 2).join("; ") || ev.verdict.notes).slice(0, 200)}`,
@@ -1823,7 +1857,7 @@ export async function cmdBuild(
       if (allUnrun) {
         lastRoundInconclusive = true;
         warn(`${item.id}: all contract assertions were UN-RUN in round ${st.round} — no behavioral signal; not counting as a failed round or pivoting.`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "note",
           detail: `round ${st.round}: all assertions UN-RUN (inconclusive) — ${(ev.verdict.notes || ev.verdict.blocking.join("; ")).slice(0, 200)}`,
@@ -1931,7 +1965,7 @@ export async function cmdBuild(
           rounds: ctx.config.pivot.N,
         });
         warn(`${item.id}: GAN pivot on "${decision.criterion}" → restarting from scratch (pivot #${st.pivots}).`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "pivot",
           detail: `criterion "${decision.criterion}" stayed <${ctx.config.pivot.threshold} for ${ctx.config.pivot.N} rounds → rebuilt from scratch (pivot #${st.pivots}). Blocking: ${(ev.verdict.blocking.join("; ") || ev.verdict.notes || "n/a").slice(0, 200)}`,
@@ -1963,7 +1997,7 @@ export async function cmdBuild(
     // (Q7c) The item just completed (terminal either way): one memory note when any evaluated
     // round showed a claims-vs-verdict calibration gap, so future generators self-report honestly.
     if (claimGapIds.length) {
-      await d.appendLearning(ctx.paths, {
+      await appendItemLearning(st, item, {
         item: item.id,
         kind: "note",
         detail: `calibration gap: the generator's assertionsClaimed contradicted the evaluator on ${claimGapIds.length} assertion(s) (ids ${claimGapIds.join(", ")}) — self-reported passes ran hot; verify before claiming.`,
@@ -1980,7 +2014,7 @@ export async function cmdBuild(
       if (lastBlocked) {
         // Inconclusive, not a behavioral failure: the exercise never ran, so we couldn't verify.
         warn(`${item.id} is INCONCLUSIVE — the exercise was BLOCKED (could not run; environment, not the artifact) and it was never verified within ${ctx.config.build.maxRoundsPerItem} rounds. Needs human attention; not a behavioral failure.`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "note",
           detail: `INCONCLUSIVE after ${ctx.config.build.maxRoundsPerItem} rounds — exercise BLOCKED (never ran); not verified, not a behavioral failure. $${(st.costUsd ?? 0).toFixed(3)} spent.`,
@@ -1988,7 +2022,7 @@ export async function cmdBuild(
         });
       } else {
         warn(`${item.id} did not pass within ${ctx.config.build.maxRoundsPerItem} rounds (best score ${st.lastScore ?? 0}).`);
-        await d.appendLearning(ctx.paths, {
+        await appendItemLearning(st, item, {
           item: item.id,
           kind: "failed",
           detail: `did not pass in ${ctx.config.build.maxRoundsPerItem} rounds; best score ${st.lastScore ?? 0}, ${st.pivots} pivot(s), $${(st.costUsd ?? 0).toFixed(3)} spent.`,

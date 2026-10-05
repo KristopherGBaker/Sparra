@@ -71,7 +71,9 @@ export async function negotiateContract(
   item: WorkItem,
   traceDir: string,
   traceSeqStart: number,
-  /** Prior learnings to inject (from .sparra/memory.md). Falls back to reading the file. */
+  /** Prior learnings to inject (the build loop's per-item read: recent memory.md text, or
+   *  path-ranked memory.jsonl records under `memory.retrieval: "relevant"`). When omitted, falls
+   *  back to reading memory.md. */
   priorLearnings?: string,
   /** The worktree for an isolated build, else `ctx.root`; selects a holdout-free cwd. */
   workspaceDir?: string,

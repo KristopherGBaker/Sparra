@@ -248,7 +248,7 @@ build:
                               #   bounce before the evaluator must run; false (default) = off
   distillTechnique: false     # on item terminal (pass OR fail) distill ONE transferable TECHNIQUE —
                               #   what FIXED (or was tried on) the item — from the item's durable round
-                              #   history (last report + attempt ledger) and append it to memory.md as a
+                              #   history (last report + attempt ledger) and append it to memory.md (and memory.jsonl) as a
                               #   marked (`technique:`), holdout-redacted `note`, within the existing
                               #   memory caps. Deterministic (no model call), never the score/bookkeeping,
                               #   once per item across resume; false (default) = no distilled-technique note appended
@@ -327,6 +327,12 @@ reflect:
     roles: [evaluator]                     # gated roles; only `evaluator` is replay-supported (others fail closed)
     maxBudgetUsd: 10                       # cumulative USD cap across all replay sessions of one gate run
     maxCases: 10                           # max gold cases replayed per role (lowest ids first)
+
+memory:                                    # cross-run memory retrieval (`memory.jsonl`; see docs/build-loop.md "Cross-run memory")
+  retrieval: recent                        # recent (default) = inject the most recent memory.md text, byte-identical to before
+                                           #   relevant = rank memory.jsonl records by path overlap with the item's relevantPaths
+                                           #   (exact > directory prefix > same item > recency), dropping superseded ones
+  tokenBudget: 1000                        # token budget (chars/4) for the `relevant` selection; positive number
 
 scriptHooks: {}                            # user scripts at lifecycle points; {} = no hooks (default). See "Script hooks" below.
 ```
@@ -460,7 +466,8 @@ your-project/
 └─ .sparra/
    ├─ config.yaml      # every knob
    ├─ state.json       # phase machine + per-item status/cost/tokens + session ids (resume) + persistent unit-worktree registry (name→dir/branch/src)
-   ├─ memory.md        # durable cross-run learnings (capped); roles read it each item
+   ├─ memory.md        # human-facing view of the cross-run learnings (capped); the `memory.retrieval: recent` source
+   ├─ memory.jsonl     # structured learning records (append-only, uncapped; ids/paths/provenance); the `relevant` source
    ├─ environment.md   # optional user/reflect-authored environment notes injected into writer prompts
    ├─ frozen/          # PLAN.frozen.md, CODEBASE_MAP.frozen.md, HOLDOUT.frozen.md (build input)
    ├─ snapshots/       # timestamped PLAN/MAP checkpoints
@@ -523,7 +530,7 @@ written **only when absent** — a `.sparra/.gitignore` you have edited is never
 
 | | Rides git (durable, shareable) | Stays local / never committed (volatile) |
 |---|---|---|
-| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
+| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
 | **Why** | role/model config + prompt overrides + taste samples are the same everywhere | absolute paths, per-machine toolchain, and every **holdout-derived** artifact must not travel |
 
 **Working across machines.** Commit the human-facing docs (`CODEBASE_MAP.md`, `PLAN.md`,
@@ -546,7 +553,7 @@ run. `--upstream --clear` (no triage flags) archives ALL inbox files at once. `-
 (see `reflect.shippedCheck`) only prints `--done` suggestions for findings a recent commit already fixed.
 See [phases](phases.md).
 
-`memory.md`, `CHANGELOG.md`, `CODEBASE_MAP.md`, `config.yaml`, `calibration/`, and `prompts/`
+`memory.md`, `memory.jsonl`, `CHANGELOG.md`, `CODEBASE_MAP.md`, `config.yaml`, `calibration/`, and `prompts/`
 persist across cycles; the rest of the working set is archived per cycle by `sparra new` (or
 `sparra finish`). Each `cycles/<n-slug>/` now also includes the cycle's archived **`HOLDOUT.md`**
 (moved out of the live tree so a stale per-cycle holdout never bleeds into the next cycle).

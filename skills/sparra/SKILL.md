@@ -7,7 +7,7 @@ description: >-
   build`; setting up or editing `.sparra/config.yaml`; choosing per-role backends/models;
   configuring the iOS/macOS exerciser (xcodebuildmcp/XcodeGen); authoring a `HOLDOUT.md`;
   doing cross-backend (Codex builds, Claude judges) runs; or diagnosing a run from its
-  artifacts (state.json, contracts, verdicts, traces, memory.md). Trigger on mentions of
+  artifacts (state.json, contracts, verdicts, traces, memory.md, memory.jsonl). Trigger on mentions of
   "sparra", a `.sparra/` directory, "the build harness", a stalled/failed/over-budget
   build item, contract negotiation, GAN pivots, or an iOS Simulator build via Sparra —
   even if the user doesn't say "skill".
@@ -119,14 +119,14 @@ spend**: `--status <runId> [--attempts]` / `--list`. A decision engine parks jud
 (park / park-timeout / `--auto`), answerable via file, TTY, `--decide <runId> <seq> <answer>`, or
 the HTTP bridge. Opt-in `conduct.shadowJudge.enabled` (sends the holdout-safe decision request to
 TypeSafe) records Jev's answer beside each decision as `shadow` in `run.json` — informational, never
-decides. Cross-unit learning appends holdout-safe outcome lines to `.sparra/memory.md`.
+decides. Cross-unit learning appends holdout-safe outcome lines to `.sparra/memory.md` (and structured records to `.sparra/memory.jsonl`).
 Full flag-by-flag reference (brain modes, resume semantics, bridge parity, multi-round re-grades,
 push/land gating details): **[subskills/configure.md](subskills/configure.md)** and
 **[docs/conduct.md](../../docs/conduct.md)**.
 
 **Starting the next feature in the same project:** run `sparra new ["<title>"]`. It archives
 the finished cycle's working set (PLAN, frozen input, workitems, contracts, verdicts, reviews,
-the run's traces) to `.sparra/cycles/<NNNN>-<slug>/`, carries forward `memory.md` /
+the run's traces) to `.sparra/cycles/<NNNN>-<slug>/`, carries forward `memory.md` / `memory.jsonl` /
 `CHANGELOG.md` / `CODEBASE_MAP.md` / config / calibration / prompts, writes a fresh `PLAN.md`,
 and returns to `plan`. Then it's `plan → freeze → build` again (no `--fresh` needed). Without
 it, you'd manually clear the working set and remember `build --fresh` — and `build` now warns
@@ -274,7 +274,7 @@ location, unresolved blocking + failed assertions, and a next action; decomposit
 `verdicts/<run>/<id>.r<n>.verdict.md` (run-scoped subdir; interactive evaluator runs persist
 `verdicts/role-run-evaluator-<stamp>.verdict.md`) — blocking with failed assertion evidence +
 UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/`; recurring learnings
-→ `memory.md`.
+→ `memory.md` / `memory.jsonl`.
 
 ## Hard-won gotchas (cheat sheet)
 

@@ -266,8 +266,8 @@ export function makeHoldoutReadDecider(
 
   // The ONE required positive fixture (#1): a root-anchored RECURSIVE Glob whose final segment is
   // PROVEN to never correspond to a real Sparra artifact. Every artifact `Paths` (src/paths.ts) can
-  // ever produce ends in `.md`/`.json`/`.yaml` and is drawn from a small closed name set (config.yaml,
-  // state.json, memory.md, environment.md, `*.contract.md`, `*.rN.verdict.md`, `*.rN.review.md`,
+  // ever produce ends in `.md`/`.json`/`.jsonl`/`.yaml` and is drawn from a small closed name set (config.yaml,
+  // state.json, memory.md, memory.jsonl, environment.md, `*.contract.md`, `*.rN.verdict.md`, `*.rN.review.md`,
   // `<NN>-<role>.md` traces, `<item>-<n>.md` proposals, reflect's SUMMARY.md/upstream.md/INDEX.md,
   // `.baseline.json`, …) — none of which is `vitest.config.<ext>`, a dev-tooling file that legitimately
   // lives at the repo root. Scoped NARROWLY: only exempts a pattern whose sole path-shape ahead of the

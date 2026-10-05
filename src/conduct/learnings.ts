@@ -82,7 +82,13 @@ export function composeUnitLearning(input: UnitLearningInput): Learning {
   const detail =
     `run ${input.runId} · ${input.outcome} · ${condense(input.title, 80)} (${rounds}, ${score})` +
     (reason ? ` — ${reason}` : "");
-  return { item: input.unitId, kind, detail, ...(input.at ? { at: input.at } : {}) };
+  return {
+    item: input.unitId,
+    kind,
+    detail,
+    ...(input.at ? { at: input.at } : {}),
+    provenance: { runId: input.runId, unitId: input.unitId },
+  };
 }
 
 /** The dedup needles (ALL must appear in one memory entry) for a terminal line — keyed on
@@ -110,7 +116,13 @@ export function composeDecisionLearning(input: DecisionLearningInput): Learning 
   const detail =
     `run ${input.runId} · ${input.decision} @ ${input.unitId} round ${input.round}` +
     (reason ? ` — ${condense(reason, 120)}` : "");
-  return { item: input.unitId, kind, detail, ...(input.at ? { at: input.at } : {}) };
+  return {
+    item: input.unitId,
+    kind,
+    detail,
+    ...(input.at ? { at: input.at } : {}),
+    provenance: { runId: input.runId, unitId: input.unitId, round: input.round },
+  };
 }
 
 /** Dedup needles for a decision line — keyed on runId + unitId + decision + round (a decision's stable

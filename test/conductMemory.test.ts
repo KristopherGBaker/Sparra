@@ -280,6 +280,40 @@ describe("holdout canary (assertion 6)", () => {
 
 // ─────────────────────────────── writer tests ───────────────────────────────
 
+describe("structured provenance (U9: memory.jsonl records carry runId/unitId[/round])", () => {
+  it("composeUnitLearning → {runId, unitId}; composeDecisionLearning → {runId, unitId, round}", () => {
+    const u = composeUnitLearning({ runId: "conduct-P", unitId: "unit-007", title: "T", outcome: "exhausted", rounds: 3, summary: summary({ weightedTotal: 40 }) });
+    expect(u.provenance).toEqual({ runId: "conduct-P", unitId: "unit-007" });
+    const dcs = composeDecisionLearning({ runId: "conduct-P", unitId: "unit-007", decision: "pivot", round: 2 });
+    expect(dcs.provenance).toEqual({ runId: "conduct-P", unitId: "unit-007", round: 2 });
+  });
+
+  it("through the serialized writer + real appendLearning: memory.jsonl holds the fields, memory.md line text unchanged", async () => {
+    const dir = tmpdir();
+    try {
+      const ctx = await makeCtx(dir);
+      const w = new ConductLearningWriter(ctx.paths, { now: () => "2026-07-01T00:00:00Z" });
+      const unit = { runId: "conduct-S", unitId: "unit-001", title: "Ship it", outcome: "accepted" as const, rounds: 2, summary: summary({ weightedTotal: 91 }) };
+      const dec = { runId: "conduct-S", unitId: "unit-002", decision: "pivot" as const, round: 3, summary: summary({ blocking: ["craft stuck"] }) };
+      await w.write(composeUnitLearning(unit), unitLearningDedup(unit));
+      await w.write(composeDecisionLearning(dec), ["unit-002 ·", "pivot @ unit-002 round 3"]);
+      await w.drain();
+      const recs = fs.readFileSync(ctx.paths.memoryRecords, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(recs.map((r) => r.provenance)).toEqual([
+        { runId: "conduct-S", unitId: "unit-001" },
+        { runId: "conduct-S", unitId: "unit-002", round: 3 },
+      ]);
+      // The memory.md line text is exactly what the pre-U9 composer rendered.
+      expect(memEntries(ctx)).toEqual([
+        "- [2026-07-01] unit-001 · PASSED: run conduct-S · accepted · Ship it (2 rounds, score 91)",
+        "- [2026-07-01] unit-002 · PIVOT: run conduct-S · pivot @ unit-002 round 3 — craft stuck",
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("ConductLearningWriter — serialization, dedup, best-effort (assertions 7, 8, 11, 12)", () => {
   it("concurrency: ≥3 units through the real writer via Promise.all → all present, file well-formed", async () => {
     const dir = tmpdir();

@@ -61,11 +61,11 @@ When a cycle is done and you want to build the *next* feature in the same projec
 **`sparra new ["<title>"]`**. It archives the finished cycle's working set — `PLAN.md`, the
 frozen input, `workitems/`, `contracts/`, `verdicts/`, `reviews/`, and the run's traces —
 into **`.sparra/cycles/<NNNN>-<slug>/`** (with a `cycle.json` manifest), **carries forward**
-the cross-cycle artifacts (`memory.md`, `CHANGELOG.md`, `CODEBASE_MAP.md`, config,
+the cross-cycle artifacts (`memory.md`, `memory.jsonl`, `CHANGELOG.md`, `CODEBASE_MAP.md`, config,
 calibration, prompts), writes a fresh `PLAN.md`, and returns to the **`plan`** phase. Then
 it's the normal `plan → freeze → build` again — no `--fresh` needed (the cycle starts clean).
 
-Each cycle's contracts/verdicts are preserved as a permanent record, and `memory.md` makes
+Each cycle's contracts/verdicts are preserved as a permanent record, and `memory.md` / `memory.jsonl` make
 the harness smarter across features. (Without `new` you'd have to manually clear the working
 set and remember `build --fresh`; `build` now also *warns* if the frozen plan changed but the
 run wasn't re-decomposed.)

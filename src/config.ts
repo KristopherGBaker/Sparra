@@ -662,6 +662,9 @@ export interface SparraConfig {
    */
   scriptHooks: ScriptHooks;
 
+  /** Cross-run memory retrieval (`src/memory.ts`). */
+  memory: MemoryConfig;
+
   /** `reflect` phase knobs. */
   reflect: {
     /** Opt-in semantic recurrence matching for the upstream (harness-level) inbox. */
@@ -764,6 +767,39 @@ export interface EnvBlockJudgeConfig {
   concurrency: number;
   /** Whole-classification budget (ms) per verdict. */
   timeoutMs: number;
+}
+
+/** `memory` — how the roles' PRIOR LEARNINGS are retrieved (see `src/memory.ts`). */
+export interface MemoryConfig {
+  /**
+   * `"recent"` (default): inject the most recent memory.md text — byte-identical to before.
+   * `"relevant"`: rank `.sparra/memory.jsonl` records by path overlap with the item's
+   * `relevantPaths` (then same item, then recency), drop superseded ones, fill to `tokenBudget`.
+   */
+  retrieval: "recent" | "relevant";
+  /** Token budget (chars/4) for the `"relevant"` selection's rendered lines. */
+  tokenBudget: number;
+}
+
+/**
+ * Sanitize a possibly-hand-edited `memory` block: every bad value falls back to its default and ONE
+ * `warn` names them all. Never throws.
+ */
+export function normalizeMemoryConfig(cfg: Partial<MemoryConfig> | null | undefined): MemoryConfig {
+  const def = defaultConfig().memory;
+  const src = (cfg && typeof cfg === "object" ? cfg : {}) as Record<string, unknown>;
+  const out: MemoryConfig = { ...def };
+  const bad: string[] = [];
+  if (src.retrieval !== undefined) {
+    if (src.retrieval === "recent" || src.retrieval === "relevant") out.retrieval = src.retrieval;
+    else bad.push("retrieval");
+  }
+  if (src.tokenBudget !== undefined) {
+    if (typeof src.tokenBudget === "number" && Number.isFinite(src.tokenBudget) && src.tokenBudget > 0) out.tokenBudget = src.tokenBudget;
+    else bad.push("tokenBudget");
+  }
+  if (bad.length > 0) warn(`memory: invalid ${bad.join(", ")} — using defaults for ${bad.length === 1 ? "it" : "them"}.`);
+  return out;
 }
 
 /** `build.refute` — see `src/build/refute.ts`. */
@@ -937,6 +973,8 @@ export function defaultConfig(): SparraConfig {
     },
     docsDir: "",
     scriptHooks: {},
+    // "recent" = today's most-recent memory.md injection, byte-identical; "relevant" opts into retrieval.
+    memory: { retrieval: "recent", tokenBudget: 1000 },
     reflect: {
       dedupe: {
         enabled: false,

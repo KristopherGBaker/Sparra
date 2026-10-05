@@ -6,7 +6,7 @@ import { ensureDir, writeTextIfAbsent } from "./util/io.ts";
  * ALLOWLIST: the first effective rule ignores everything under `.sparra/`, then re-includes ONLY
  * the durable, cross-machine-shareable set — this file, `config.yaml`, `prompts/` (incl.
  * `.baseline.json`), and `calibration/`. Everything else — `state.json` (machine-local absolute
- * paths), `environment.md`/`memory.md` (per-machine), `frozen/` (holds `HOLDOUT.frozen.md`),
+ * paths), `environment.md`/`memory.md`/`memory.jsonl` (per-machine), `frozen/` (holds `HOLDOUT.frozen.md`),
  * `traces/`, `verdicts/`, `runs/`, and ANY future dir — stays ignored by construction. A new
  * holdout-bearing subdir is ignored automatically: it must be explicitly allowlisted to ride git.
  *
@@ -20,7 +20,7 @@ export const SPARRA_GITIGNORE = `# Sparra-owned nested .gitignore — fail-close
 #
 # Ignore EVERYTHING under .sparra/ by default, then re-include ONLY the durable set that is
 # safe to commit and share across machines. Machine-local and holdout-bearing artifacts
-# (state.json, environment.md, memory.md, frozen/, traces/, verdicts/, runs/, conduct/, …
+# (state.json, environment.md, memory.md, memory.jsonl, frozen/, traces/, verdicts/, runs/, conduct/, …
 # and any FUTURE dir) stay ignored by construction — a new subdir must be explicitly
 # allowlisted here to be tracked, so a future holdout-bearing dir is ignored automatically.
 #
@@ -83,8 +83,13 @@ export class Paths {
   get state() {
     return path.join(this.dir, "state.json");
   }
+  /** Human-facing rendered view of the learnings (capped; the `"recent"` retrieval source). */
   get memory() {
     return path.join(this.dir, "memory.md");
+  }
+  /** Structured learning record store: append-only JSONL, one versioned record per line. */
+  get memoryRecords() {
+    return path.join(this.dir, "memory.jsonl");
   }
   get environment() {
     return path.join(this.dir, "environment.md");

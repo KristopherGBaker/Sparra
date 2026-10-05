@@ -238,7 +238,9 @@ export async function evaluateItem(args: {
   runId?: string;
   traceDir: string;
   traceSeq: number;
-  /** Prior learnings to inject (from .sparra/memory.md). Falls back to reading the file. */
+  /** Prior learnings to inject (the build loop's per-item read: recent memory.md text, or
+   *  path-ranked memory.jsonl records under `memory.retrieval: "relevant"`). When omitted, falls
+   *  back to reading memory.md. */
   priorLearnings?: string;
   /** Per-session USD budget (remaining item budget). Defaults to the per-item cap. */
   maxBudgetUsd?: number;

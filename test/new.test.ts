@@ -6,6 +6,7 @@ import { cmdNew } from "../src/phases/new.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
+import { appendLearning, readRecords } from "../src/memory.ts";
 import type { Ctx } from "../src/context.ts";
 
 async function project(): Promise<{ ctx: Ctx; dir: string; paths: Paths }> {
@@ -75,6 +76,19 @@ describe("cmdNew", () => {
     expect(ctx.store.data.build.runId).toBeUndefined();
     expect(ctx.store.data.freeze.frozenAt).toBeUndefined();
 
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("carries memory.jsonl forward in place with its records unchanged (archiveCycle + cmdNew)", async () => {
+    const { ctx, dir, paths } = await project();
+    await appendLearning(paths, { item: "item-001", kind: "passed", detail: "kept across cycles", provenance: { runId: "build-x", round: 2 } });
+    const before = fs.readFileSync(paths.memoryRecords, "utf8");
+    const recsBefore = await readRecords(paths);
+    expect(recsBefore.some((r) => r.detail === "kept across cycles")).toBe(true);
+    await cmdNew(ctx, "Second Feature");
+    expect(fs.readFileSync(paths.memoryRecords, "utf8")).toBe(before);
+    expect(await readRecords(paths)).toEqual(recsBefore);
+    expect(fs.existsSync(path.join(paths.cycleDir("0001-second-feature"), "memory.jsonl"))).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

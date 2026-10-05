@@ -43,7 +43,7 @@ export interface ArchiveResult {
  * Archive the finished cycle's working set into `.sparra/cycles/<NNNN>-<slug>/`: the plan,
  * the live HOLDOUT.md, the frozen input, work items, contracts, verdicts, reviews, and the
  * run's traces (move, not copy — the next cycle starts clean), plus a `cycle.json` manifest.
- * Cross-cycle artifacts (memory.md, CHANGELOG.md, CODEBASE_MAP.md, config.yaml, calibration/,
+ * Cross-cycle artifacts (memory.md, memory.jsonl, CHANGELOG.md, CODEBASE_MAP.md, config.yaml, calibration/,
  * prompts/, proposals/, snapshots/) are deliberately left in place. Shared by `new` and
  * `finish`; it does NOT re-scaffold or reset build state — that stays in `cmdNew`.
  */
@@ -114,7 +114,7 @@ export async function archiveCycle(ctx: Ctx, title: string): Promise<ArchiveResu
 
 /**
  * Start a NEW plan→build cycle in the same project. Archives the finished cycle's working
- * set (via `archiveCycle`), carries forward the cross-cycle artifacts (memory.md,
+ * set (via `archiveCycle`), carries forward the cross-cycle artifacts (memory.md, memory.jsonl,
  * CHANGELOG.md, CODEBASE_MAP.md, config, calibration, prompts), resets the build state,
  * writes a fresh PLAN.md, and returns to the `plan` phase.
  */
@@ -136,7 +136,7 @@ export async function cmdNew(ctx: Ctx, title: string): Promise<void> {
   await store.transition("plan", true);
 
   ok(`Cycle ${n} archived → ${path.relative(ctx.root, dest)} (${archived} artifact group(s)).`);
-  info(`Carried forward: memory.md, CHANGELOG.md${exists(paths.codebaseMap) ? ", CODEBASE_MAP.md" : ""}, config, calibration, prompts.`);
+  info(`Carried forward: memory.md, memory.jsonl, CHANGELOG.md${exists(paths.codebaseMap) ? ", CODEBASE_MAP.md" : ""}, config, calibration, prompts.`);
   info(`Fresh PLAN.md ready — phase reset to \`plan\`.`);
   info(`Next: \`sparra plan\`${b.mode === "existing" ? "  (or `sparra orient` first to refresh the map)" : ""}.`);
 }

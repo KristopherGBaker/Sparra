@@ -70,7 +70,9 @@ export async function generateItem(args: {
    *  ONLY on a fresh (pivot) restart, so the new approach can't repeat a failed one. Built
    *  solely from redacted Verdict fields + the generator's own reports (no holdout path). */
   priorAttempts?: string;
-  /** Prior learnings to inject (from .sparra/memory.md). Falls back to reading the file. */
+  /** Prior learnings to inject (the build loop's per-item read: recent memory.md text, or
+   *  path-ranked memory.jsonl records under `memory.retrieval: "relevant"`). When omitted, falls
+   *  back to reading memory.md. */
   priorLearnings?: string;
   /** Per-session USD budget (remaining item budget). Defaults to the per-item cap. */
   maxBudgetUsd?: number;
