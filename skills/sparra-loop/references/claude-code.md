@@ -25,3 +25,9 @@ returned holdout-free `traceDir` is allowed; never dump the transcript.
 
 The MCP server is persistent and may retain pre-edit Sparra code. When modifying the runner itself,
 exercise current code through the fresh-process CLI path unless the server has restarted.
+
+Optional host mods (`make install-mods`; see `docs/mods.md` in the Sparra repo) enforce these rules
+in code. `sparra-loop-guard` denies host reads of holdout files and evaluator traces, and flags
+same-model grades. `sparra-loop-discipline` adds a note when you under-schedule, refuses
+work-discarding git while a run is live, and lints briefs. When a mod denies a call or adds a note,
+the rule has fired: fix the launch, brief, or git step rather than working around it.

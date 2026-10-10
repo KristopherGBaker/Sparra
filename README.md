@@ -45,6 +45,10 @@ claude plugin install sparra@sparra-skills                 # gives you /sparra-l
 (Or let the Makefile drive both steps: `make link setup-claude` — plus `make setup-codex` /
 `make setup-pi` for the other conductor hosts. `make help` lists everything.)
 
+Optional: `make install-mods` adds three Claude Code **mods** that back the loop's rules with code
+(host-side holdout wall, same-model-grade alarm, under-scheduling tripwire, live-run git guard,
+brief lint) and add a role-run band, a `/loop-board` pane and `/loop-resume`. See [docs/mods.md](docs/mods.md).
+
 Open Claude Code **in your project** and type `/sparra-loop`. The conductor sets the project up
 (`sparra init`, per-role backend/model split, optional holdout) and drives the loop:
 
@@ -137,6 +141,7 @@ Sparra is a harness, not a fixed pipeline. The [iOS/macOS support](docs/ios.md) 
 | [Phases](docs/phases.md) | orient → plan ⇄ prototype → freeze → build → reflect; greenfield vs brownfield |
 | [The build loop](docs/build-loop.md) | contract negotiation, exercising, pivots, budgets, code review, measure, memory |
 | [Role-runner](docs/role-runner.md) | the interactive seam: `/sparra-loop`, MCP `run_role`, `sparra eval`, the holdout wall |
+| [Claude Code mods](docs/mods.md) | optional `mods/` for `/sparra-loop`: host holdout wall, independence alarm, scheduling tripwire, git guard, brief lint, loop board/resume |
 | [Conduct](docs/conduct.md) | `sparra conduct "<prompt>"` — the headless conductor: decompose → per-unit negotiate/generate/evaluate/decide, run artifacts, safety |
 | [Agent backends](docs/backends.md) | Claude + Codex, per-role backends, OpenAI-compatible endpoints, skills |
 | [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen, multimodal UI grading |

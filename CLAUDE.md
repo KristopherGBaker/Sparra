@@ -13,6 +13,7 @@ npm run typecheck     # tsc --noEmit — run after every change
 npm test              # vitest run (15 test files); keep green
 npm run sparra -- …   # run the CLI locally via tsx (or `node bin/sparra.mjs …`)
 npm link              # put `sparra` on PATH (once)
+make mods-check       # validate + test the Claude Code mods in mods/ (claude CLI; not part of npm test)
 ```
 
 No build step — bins run the TypeScript directly via `tsx` (`type: module`, `.ts` imports use explicit extensions). **Always run `npm run typecheck && npm test` before committing.**
@@ -31,6 +32,7 @@ No build step — bins run the TypeScript directly via `tsx` (`type: module`, `.
 - `src/mcp/` — `runRoleServer.ts` (the stdio `run_role`/`remove_unit_worktree` MCP server) + `heartbeat.ts` (a `notifications/progress` keep-alive for the life of a long tool call, so a client's idle guard doesn't kill a working verify-heavy run).
 - `src/util/` — `git`, `io`, `log`, `extract`, `provision` (worktree dep copy + SwiftPM prewarm + the path-bound module-cache prune).
 - `conductors/` — building blocks for interactive **conductor hosts** (the host that drives the loop, vs a backend that plays a role). `conductors/core` is the host-agnostic core (holdout-safe `toParentSummary` allowlist, `runRole`, `roleWorker`, bounded `pool`) consuming `src/roleEnvelope.ts`; `conductors/pi/` is the Pi adapter (`sparra_role` tool + `runIsolatedRoleViaPiSdk`, Pi/typebox are optional peer deps — kept out of the tested path). See `conductors/README.md`.
+- `mods/` — optional **Claude Code mods** (function-hook plugins, listed in `.claude-plugin/marketplace.json`) for `/sparra-loop` hosts: `sparra-loop-guard` (host-side holdout wall, same-model-grade alarm, role-run band), `sparra-loop-discipline` (under-scheduling tripwire, live-run git guard, brief/contract lint), `sparra-loop-companion` (`/loop-board`, `/loop-resume`, loop context, stale-MCP warning, push, post-merge checklist). Not covered by vitest/tsc — `make mods-check` runs `claude plugin validate` + `claude plugin test`. See `docs/mods.md`.
 
 ## Conventions & invariants (don't break these)
 
