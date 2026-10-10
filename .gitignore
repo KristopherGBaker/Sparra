@@ -19,3 +19,7 @@ dist/
 # Local development worktrees may live here; Sparra's build worktrees are created
 # as siblings (../Sparra-build-*), outside this repo.
 .worktrees/
+
+# Claude Code mods: the engine lays generated typings + a tsconfig beside each mod when it loads one.
+mods/*/.claude-plugin/types/
+mods/*/tsconfig.json

@@ -32,11 +32,20 @@ describe("sparra-loop skill and dual-manifest integrity", () => {
     for (const file of crossHostEvals) expect(fs.existsSync(path.join(skillDir, "evals", file)), file).toBe(true);
 
     const claude = JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "marketplace.json"), "utf8")) as {
-      plugins: Array<{ source: string; skills: string[]; agents?: string[] }>;
+      plugins: Array<{ source: string; skills?: string[]; agents?: string[] }>;
     };
     for (const plugin of claude.plugins) {
       expect(fs.existsSync(path.resolve(root, plugin.source))).toBe(true);
-      for (const target of [...plugin.skills, ...(plugin.agents ?? [])]) expect(fs.existsSync(path.resolve(root, target))).toBe(true);
+      for (const target of [...(plugin.skills ?? []), ...(plugin.agents ?? [])]) expect(fs.existsSync(path.resolve(root, target))).toBe(true);
+    }
+    // A Claude Code mod entry (mods/<name>) carries its own manifest and the hooks module it names.
+    const mods = claude.plugins.filter(p => p.source.startsWith("./mods/"));
+    expect(mods.length).toBeGreaterThan(0);
+    for (const mod of mods) {
+      const dir = path.resolve(root, mod.source);
+      expect(fs.existsSync(path.join(dir, ".claude-plugin", "plugin.json")), mod.source).toBe(true);
+      const hooks = JSON.parse(fs.readFileSync(path.join(dir, "hooks", "hooks.json"), "utf8")) as { modules: string[] };
+      for (const m of hooks.modules) expect(fs.existsSync(path.resolve(dir, "hooks", m)), `${mod.source} ${m}`).toBe(true);
     }
     const codex = JSON.parse(fs.readFileSync(path.join(root, ".codex-plugin", "plugin.json"), "utf8")) as {
       skills: string; mcpServers: string; interface: { logo: string };

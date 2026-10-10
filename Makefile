@@ -6,7 +6,7 @@ BRIDGE_PLIST := $(HOME)/Library/LaunchAgents/$(BRIDGE_LABEL).plist
 
 .DEFAULT_GOAL := help
 .PHONY: help link setup-claude setup-codex setup-pi remove-pi \
-	update-plugin update-codex-plugin \
+	update-plugin update-codex-plugin install-mods mods-check \
 	bridge-install bridge-update bridge-remove bridge-status bridge-logs bridge-token \
 	typecheck test check
 
@@ -50,6 +50,16 @@ update-plugin: ## Refresh the installed sparra plugin/skills from the repo's com
 	claude plugin marketplace update $(MARKETPLACE)
 	claude plugin update $(PLUGIN)
 	@echo "↻ Re-snapshotted. Start a FRESH Claude Code session to load the changes."
+
+MODS := sparra-loop-guard sparra-loop-discipline sparra-loop-companion
+
+install-mods: ## Install the optional Claude Code mods (mods/) from this checkout's marketplace
+	-claude plugin marketplace add "$(CURDIR)"
+	@for m in $(MODS); do claude plugin install $$m@$(MARKETPLACE) || exit 1; done
+	@echo "✓ Mods installed — they load in a fresh Claude Code session (edits: /reload-plugins)."
+
+mods-check: ## Validate + test every Claude Code mod (needs the claude CLI; not part of npm test)
+	@for m in $(MODS); do claude plugin validate mods/$$m && claude plugin test mods/$$m || exit 1; done
 
 ## A Codex plugin install is a cached snapshot keyed on .codex-plugin/plugin.json's
 ## semver-plus-cachebuster version — bump that version FIRST when .codex-plugin content

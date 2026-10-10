@@ -1,0 +1,29 @@
+{
+  "name": "sparra-loop-companion",
+  "version": "0.1.0",
+  "description": "Sparra loop companion: /loop-board pane, /loop-resume, loop context in the system prompt, stale-MCP warning, push on long role runs, post-merge checklist.",
+  "author": {
+    "name": "Kristopher Baker"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "notifyAfterMinutes": {
+      "type": "number",
+      "title": "Push after (minutes)",
+      "description": "Push a notification when a role run that took at least this long finishes (0 = only flagged runs).",
+      "default": 5
+    },
+    "loopContext": {
+      "type": "boolean",
+      "title": "Loop context in system prompt",
+      "description": "Add the active Sparra loop's unit status + standing rules to the system prompt.",
+      "default": true
+    },
+    "sparraRepo": {
+      "type": "string",
+      "title": "Sparra checkout",
+      "description": "Path to the Sparra checkout the sparra-run MCP server runs from (for the stale-server check outside the Sparra repo). Empty = only check inside the Sparra repo.",
+      "default": ""
+    }
+  }
+}

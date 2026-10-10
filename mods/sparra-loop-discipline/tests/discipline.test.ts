@@ -1,0 +1,145 @@
+import { describe, expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { idleUnits, judgeGit, lintBrief, lintKindOf, unitKey, unitOf } from '../hooks/register'
+
+const RUN_ROLE = 'mcp__sparra-run__run_role'
+const why = (r: { deny?: string; isError?: boolean; text?: string }) => r.deny ?? (r.isError ? r.text : undefined)
+
+type Agent = { id: string; description: string; type: string; status: 'running' | 'completed' }
+
+function base(on: On, opts: { agents?: Agent[] } = {}) {
+  on('session.root', () => ({ value: '/proj' }))
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('clock.now', () => ({ value: Date.parse('2026-10-09T12:00:00Z') }))
+  on('fs.exists', () => ({ value: false }))
+  on('agent.list', () => ({ value: opts.agents ?? [] }))
+  on('ui.toast', () => ({ value: undefined }))
+}
+
+describe('pure', () => {
+  test('unitOf / unitKey', () => {
+    expect(unitOf('run_role { unitWorktree: "u3-best-round", roleKind: "generator" }')).toBe('u3-best-round')
+    expect(unitOf('contractPath .sparra/contracts/u7-refute.contract.md')).toBe('u7-refute')
+    expect(unitOf('U4 evaluator round 2')).toBe('U4')
+    expect(unitKey('u3-best-round')).toBe('U3')
+    expect(unitKey('U3')).toBe('U3')
+    expect(unitKey('ad-hoc')).toBe('ad-hoc')
+    expect(idleUnits(['U1', 'U2', 'U3'], new Set(['U1']), new Set(['U3']))).toEqual(['U2'])
+  })
+
+  test('judgeGit: always-deny cases', () => {
+    expect(judgeGit('git checkout --ours src/a.ts', false, false).kind).toBe('deny')
+    expect(judgeGit('cd .sparra/worktrees/u3 && git checkout main && git merge sparra/u3', false, false).kind).toBe('deny')
+    expect(judgeGit('git checkout main', false, true).kind).toBe('deny')
+    expect(judgeGit('git checkout main', false, false).kind).toBe('ok')
+  })
+
+  test('judgeGit: discards are denied only while live; commits warn', () => {
+    for (const c of ['git reset --hard HEAD', 'git checkout -- src/a.ts', 'git checkout src/a.ts', 'git restore src/a.ts', 'git clean -fd', 'git stash']) {
+      expect(judgeGit(c, true, false).kind).toBe('deny')
+      expect(judgeGit(c, false, false).kind).toBe('ok')
+    }
+    expect(judgeGit('git restore --staged src/a.ts', true, false).kind).toBe('ok')
+    expect(judgeGit('git stash list', true, false).kind).toBe('ok')
+    expect(judgeGit('git checkout -b sparra/topic', true, false).kind).toBe('ok')
+    expect(judgeGit('git status && git diff', true, false).kind).toBe('ok')
+    expect(judgeGit('git add -A && git commit -m wip', true, false).kind).toBe('warn')
+  })
+
+  test('lintBrief', () => {
+    expect(lintBrief('Verify with npm test (suite is ~2478 tests).', 'brief')).toHaveLength(1)
+    expect(lintBrief('Assert >= 2478 passing.', 'brief')).toHaveLength(1)
+    expect(lintBrief('run it; echo $?', 'brief')).toHaveLength(1)
+    expect(lintBrief('A4: run make update-codex-plugin after merge', 'contract')).toHaveLength(1)
+    expect(lintBrief('A4: run make update-codex-plugin after merge', 'brief')).toHaveLength(0)
+    expect(lintBrief('no NEW failures vs the measured baseline; cmd; rc=$?; test "$rc" -eq 0', 'contract')).toHaveLength(0)
+    expect(lintBrief('suite is ~2478 tests <!-- sparra-lint: ok -->', 'brief')).toHaveLength(0)
+    expect(lintKindOf('/proj/.sparra/contracts/u1.md')).toBe('contract')
+    expect(lintKindOf('/proj/.sparra/briefs/u1.md')).toBe('brief')
+    expect(lintKindOf('/proj/src/cli.ts')).toBeUndefined()
+  })
+})
+
+describe('tripwire', () => {
+  test('one launch while another known unit is idle gets a note', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: '{"roleKind":"generator","ok":true}' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u2-deps' })
+    const r = await $.tool.call({
+      tool: 'Agent',
+      description: 'U1 evaluator',
+      prompt: 'run_role evaluator unitWorktree: u1-build',
+      subagent_type: 'sparra:sparra-role',
+    })
+    expect((r.context ?? []).join('\n')).toMatch(/under-scheduling tripwire .*U2/)
+  })
+
+  test('no note when the other unit is accepted or in flight', async ($, on) => {
+    base(on, { agents: [{ id: 'a9', description: 'U3 generator', type: 'sparra:sparra-role', status: 'running' }] })
+    on('tool.call', (_$, e) => ({
+      result: { content: [] },
+      text: (e as { roleKind?: string }).roleKind === 'evaluator' ? '{"roleKind":"evaluator","verdict":"PASS"}' : 'launched',
+    }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'evaluator', unitWorktree: 'u2-deps' }) // U2 accepted
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u3-x' }) // U3 known, agent running
+    const r = await $.tool.call({
+      tool: 'Agent',
+      description: 'U1 evaluator',
+      prompt: 'unitWorktree: u1-build',
+      subagent_type: 'sparra:sparra-role',
+    })
+    expect(r.context ?? []).toEqual([])
+  })
+
+  test('a same-model PASS does not count as accepted', async ($, on) => {
+    base(on)
+    on('tool.call', (_$, e) => ({
+      result: { content: [] },
+      text: (e as { roleKind?: string }).roleKind === 'evaluator' ? '{"roleKind":"evaluator","verdict":"PASS","sameModelGrade":true}' : 'launched',
+    }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'evaluator', unitWorktree: 'u2-deps' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/U2/)
+  })
+})
+
+describe('git guard + lint hooks', () => {
+  test('reset --hard is refused while a sparra-role worker runs, allowed when idle', async ($, on) => {
+    base(on, { agents: [{ id: 'a1', description: 'U1 gen', type: 'sparra:sparra-role', status: 'running' }] })
+    on('tool.call', () => ({ result: { stdout: '', stderr: '' }, text: 'ok' }))
+    const r = await $.tool.call({ tool: 'Bash', command: 'git reset --hard HEAD' })
+    expect(why(r)).toMatch(/discard uncommitted work.*live: 1 sparra-role/)
+  })
+
+  test('reset --hard passes with nothing live', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { stdout: '', stderr: '' }, text: 'ok' }))
+    const r = await $.tool.call({ tool: 'Bash', command: 'git reset --hard HEAD' })
+    expect(r.text).toBe('ok')
+  })
+
+  test('an inline run_role brief with a suite-count floor is refused before spending', async ($, on) => {
+    base(on)
+    let spent = false
+    on('tool.call', () => {
+      spent = true
+      return { result: { content: [] }, text: '{}' }
+    })
+    const r = await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', brief: 'Keep >= 2478 tests passing.' })
+    expect(why(r)).toMatch(/test-suite count/)
+    expect(spent).toBe(false)
+  })
+
+  test('writing a contract with a host-only step lands, with a lint note', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { type: 'create' }, text: 'written' }))
+    const r = await $.tool.call({
+      tool: 'Write',
+      file_path: '/proj/.sparra/contracts/u5.md',
+      content: '- A9: git push to origin succeeds',
+    })
+    expect(r.text).toBe('written')
+    expect((r.context ?? []).join('\n')).toMatch(/host-only/)
+  })
+})

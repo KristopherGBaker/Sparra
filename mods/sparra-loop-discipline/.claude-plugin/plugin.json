@@ -1,0 +1,8 @@
+{
+  "name": "sparra-loop-discipline",
+  "version": "0.1.0",
+  "description": "Sparra loop discipline: under-scheduling tripwire, destructive-git guard while a run is live, and brief/contract lint.",
+  "author": {
+    "name": "Kristopher Baker"
+  }
+}

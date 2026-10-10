@@ -1,0 +1,9 @@
+{
+  "name": "sparra-loop-guard",
+  "version": "0.1.0",
+  "description": "Sparra loop guardrails: host-side holdout wall, same-model-grade alarm, and a live role-run band above the prompt.",
+  "author": {
+    "name": "Kristopher Baker"
+  },
+  "types": "./types/index.d.ts"
+}
