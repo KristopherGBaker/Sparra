@@ -542,10 +542,19 @@ whipsaw-bounce an already-accepted fix or reverse an accepted out-of-scope carve
 the RUNNER reads the generator's report, applies the verdict-persistence holdout scrub, and inlines it
 into the evaluator task under a generator-report label so a *"X ran, or a deviation note explains why"*
 clause is satisfiable through this durable channel; contents are never returned, files under `.sparra/`
-work, and a non-evaluator role or a missing path is rejected before any backend call).
+work, and a non-evaluator role or a missing path is rejected before any backend call), and
+`--baseline-backend <b>` / `--baseline-model <m>` (evaluator only — the CLI form of the MCP
+`crossModelBaseline` field: pass the GENERATOR's `backend`/`model` so the `--json` envelope reports
+`sameModelGrade` — `true` when the evaluator's actual post-fallback backend+model match, `false`
+when they differ, absent when no baseline was given — plus `fallbackFrom` when a fallback ran).
+The shorthand `--cross-model-baseline <backend>/<model>` sets both (split on the FIRST `/`, so the
+model may itself contain `/`; a bare `<backend>` omits the model). The shorthand cannot be combined
+with the long flags; an empty/`/model`-only/`backend/`/value-less shorthand, a value-less long flag,
+or any baseline flag on a non-evaluator role is rejected before any backend call (zero spend).
 
 **Standalone WIP eval** has a shortcut — `sparra eval [dir] --contract contract.md
 [--backend codex] [--holdout .sparra/HOLDOUT.md] [--out v.md] [--budget <usd>] [--max-turns <n>]
+[--baseline-backend <b> --baseline-model <m> | --cross-model-baseline <backend>/<model>]
 [--json]` (alias for `role run --kind
 evaluator`, with the brief defaulted) — to grade whatever you've been building, no full
 plan→freeze→build.

@@ -148,6 +148,8 @@ export function validateRoleRunFlags(
   if (!briefText && !briefPath && kind !== "evaluator") {
     throw new Error('provide a brief: --brief <file> or --brief-text "…"');
   }
+  // Cross-model baseline flags: shorthand/long-flag conflicts, malformed values, non-evaluator roles.
+  validateCrossModelBaselineFlags(kind, flags);
   const req = roleRequestFromFlags(ctx, kind, flags, { briefText, briefPath });
   // `--prior-critique` is meaningful ONLY for the two negotiation roles — the contract-evaluator
   // (re-critique) and the contract-generator (revision). Reject it PRE-LAUNCH for any other role so
@@ -249,11 +251,70 @@ export function roleRequestFromFlags(
   };
 }
 
-/** Build a `crossModelBaseline` from `--baseline-backend`/`--baseline-model`, or undefined when
- *  neither is supplied (fully backwards-compatible). */
+const BASELINE_FLAGS = ["baseline-backend", "baseline-model", "cross-model-baseline"] as const;
+
+/**
+ * Pure pre-model validation of the cross-model baseline flags (`--baseline-backend`,
+ * `--baseline-model`, `--cross-model-baseline <backend>[/<model>]`). THROWS (zero spend) when:
+ *  - any of them is present on a non-evaluator role (the runner only computes `sameModelGrade` for
+ *    the evaluator, so a baseline elsewhere is a silent no-op — rejected, like `--report`);
+ *  - a flag is value-less / empty (a bare `--baseline-model` would otherwise be silently dropped);
+ *  - the shorthand is combined with `--baseline-backend` or `--baseline-model`;
+ *  - the shorthand has an empty backend (`/model`) or an empty model after the slash (`claude/`).
+ */
+export function validateCrossModelBaselineFlags(
+  kind: RoleKind,
+  flags: Record<string, string | boolean | string[]>
+): void {
+  const present = BASELINE_FLAGS.filter((f) => flags[f] !== undefined);
+  if (present.length === 0) return;
+  if (kind !== "evaluator") {
+    throw new Error(
+      `--${present[0]} is the cross-model-baseline channel for an evaluator run only; rejected for "${kind}". Drop it, or run an evaluator role.`
+    );
+  }
+  for (const f of present) {
+    const v = flags[f];
+    if (typeof v !== "string" || v.trim() === "") {
+      throw new Error(
+        f === "cross-model-baseline"
+          ? "--cross-model-baseline requires a value: <backend> or <backend>/<model> (e.g. codex/gpt-5.5)"
+          : `--${f} requires a non-empty value`
+      );
+    }
+  }
+  const short = flags["cross-model-baseline"] as string | undefined;
+  if (short !== undefined) {
+    if (flags["baseline-backend"] !== undefined || flags["baseline-model"] !== undefined) {
+      throw new Error(
+        "--cross-model-baseline cannot be combined with --baseline-backend/--baseline-model; use one form or the other"
+      );
+    }
+    const slash = short.indexOf("/");
+    const backend = (slash === -1 ? short : short.slice(0, slash)).trim();
+    if (backend === "") {
+      throw new Error(`--cross-model-baseline "${short}" has an empty backend; expected <backend> or <backend>/<model>`);
+    }
+    if (slash !== -1 && short.slice(slash + 1).trim() === "") {
+      throw new Error(`--cross-model-baseline "${short}" has an empty model after "/"; expected <backend>/<model> or just <backend>`);
+    }
+  }
+}
+
+/** Build a `crossModelBaseline` from `--cross-model-baseline <backend>[/<model>]` (split on the FIRST
+ *  `/`) or `--baseline-backend`/`--baseline-model`, or undefined when none is supplied (fully
+ *  backwards-compatible). Malformed/conflicting input is rejected earlier by
+ *  {@link validateCrossModelBaselineFlags}; this stays lenient so direct callers never throw. */
 function crossModelBaselineFromFlags(
   flags: Record<string, string | boolean | string[]>
 ): { backend?: string; model?: string } | undefined {
+  const short = flags["cross-model-baseline"];
+  if (typeof short === "string" && short.trim() !== "") {
+    const slash = short.indexOf("/");
+    const backend = (slash === -1 ? short : short.slice(0, slash)).trim();
+    const model = slash === -1 ? "" : short.slice(slash + 1).trim();
+    if (backend !== "") return { backend, ...(model !== "" ? { model } : {}) };
+  }
   const backend = typeof flags["baseline-backend"] === "string" ? (flags["baseline-backend"] as string) : undefined;
   const model = typeof flags["baseline-model"] === "string" ? (flags["baseline-model"] as string) : undefined;
   if (backend === undefined && model === undefined) return undefined;

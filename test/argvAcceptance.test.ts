@@ -185,6 +185,61 @@ describe("seam — U2 F2 `--report` (evaluator-only) (assertion 8)", () => {
   });
 });
 
+describe("seam — U2 cross-model baseline flags (evaluator-only)", () => {
+  it("`role run --kind evaluator … --cross-model-baseline codex/gpt-5.5` is ACCEPTED", () => {
+    const res = acceptArgv(
+      ["role", "run", "--kind", "evaluator", "--contract", contractPath, "--cross-model-baseline", "codex/gpt-5.5", "--json"],
+      { root: tmp },
+    );
+    expect(res.accepted, `shorthand should be accepted: ${res.reason}`).toBe(true);
+    expect(res.kind).toBe("evaluator");
+  });
+
+  it("`eval … --baseline-backend … --baseline-model …` (alias, long flags) is ACCEPTED", () => {
+    const res = acceptArgv(
+      ["eval", tmp, "--baseline-backend", "claude", "--baseline-model", "opus", "--json"],
+      { root: tmp },
+    );
+    expect(res.accepted, `long flags should be accepted: ${res.reason}`).toBe(true);
+    expect(res.kind).toBe("evaluator");
+  });
+
+  it("`eval … --cross-model-baseline claude` (bare backend) is ACCEPTED", () => {
+    expect(acceptArgv(["eval", tmp, "--cross-model-baseline", "claude", "--json"], { root: tmp }).accepted).toBe(true);
+  });
+
+  it("malformed shorthand is REJECTED pre-model on both entry points, naming the flag", () => {
+    for (const bad of ["", "/gpt-5.5", "codex/"]) {
+      for (const head of [["role", "run", "--kind", "evaluator"], ["eval", tmp]]) {
+        const res = acceptArgv([...head, "--cross-model-baseline", bad, "--json"], { root: tmp });
+        expect(res.accepted, `${head[0]} with shorthand ${JSON.stringify(bad)} should be rejected`).toBe(false);
+        expect(res.reason).toMatch(/--cross-model-baseline/);
+      }
+    }
+  });
+
+  it("shorthand combined with a long flag is REJECTED; a value-less shorthand is REJECTED", () => {
+    const both = acceptArgv(
+      ["eval", tmp, "--cross-model-baseline", "codex/gpt-5.5", "--baseline-model", "opus", "--json"],
+      { root: tmp },
+    );
+    expect(both.accepted).toBe(false);
+    expect(both.reason).toMatch(/--cross-model-baseline cannot be combined/);
+    const bare = acceptArgv(["eval", tmp, "--cross-model-baseline", "--json"], { root: tmp });
+    expect(bare.accepted).toBe(false);
+    expect(bare.reason).toMatch(/--cross-model-baseline requires a value/);
+  });
+
+  it("baseline flags on a non-evaluator role are REJECTED", () => {
+    const res = acceptArgv(
+      ["role", "run", "--kind", "generator", "--brief-text", "build it", "--baseline-backend", "claude", "--json"],
+      { root: tmp },
+    );
+    expect(res.accepted).toBe(false);
+    expect(res.reason).toMatch(/--baseline-backend.*evaluator run only/);
+  });
+});
+
 describe("roleSpecs.ts — every builder variant accepted (assertion 6)", () => {
   let specs: ReturnType<typeof buildUnitRoleSpecs>;
   beforeAll(() => {

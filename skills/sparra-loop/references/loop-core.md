@@ -38,7 +38,9 @@ Call `run_role` with `roleKind: "evaluator"`, `contractPath`, the optional `hold
 backend different from the generator. Whenever tests/builds run, pass `worktree: true` for a
 writable throwaway WIP snapshot with provisioned dependencies.
 
-Always pass `crossModelBaseline: { backend, model }` from the generator result. If the actual
+Always pass `crossModelBaseline: { backend, model }` from the generator result (CLI path:
+`--baseline-backend <b> --baseline-model <m>` or `--cross-model-baseline <backend>/<model>` on
+`sparra eval` / `sparra role run --kind evaluator`). If the actual
 fallback grader matches it, `sameModelGrade: true` means the independence gate collapsed;
 `fallbackFrom` names the requested grader. A passing same-model grade is not cross-model evidence.
 

@@ -19,6 +19,10 @@ Classify from the canonical summary before changing the artifact:
   a known verify-heavy role, pre-size its turn budget with MCP `run_role`'s `maxTurns` (see its
   description for the override semantics) or the CLI/JSON path `sparra role run … --max-turns <n>`.
 - `sameModelGrade: true`: reject the grade as cross-model evidence and choose a distinct grader.
+  It is only reported when a baseline was supplied: MCP `crossModelBaseline: { backend, model }`, or
+  on the CLI path `sparra eval …` / `sparra role run --kind evaluator …` with
+  `--baseline-backend <b> --baseline-model <m>` (or `--cross-model-baseline <backend>/<model>`) set
+  to the generator's `backend`/`model`; without it the field is absent, not `false`.
 - `verifyGateWarning`: enable the named configured gates with `allowVerify`/`--verify` before
   trusting verification claims.
 
