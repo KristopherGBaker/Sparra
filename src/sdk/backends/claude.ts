@@ -193,6 +193,16 @@ export async function consumeQuery(
         if (m.subtype === "success") {
           result.ok = true;
           result.resultText = m.result ?? "";
+          // The provider can deliver a session/usage limit AS a "success" result whose whole text
+          // is the notice (no error subtype). That is a limit, not a completion: fail it so
+          // runRole's fallback chain runs. A pending REJECTED rate_limit_event supplies the
+          // structured fields (kind/resetAt); a substantive reply stays a success.
+          const notice = limitNoticeFromText(result.resultText);
+          if (notice) {
+            result.ok = false;
+            result.errors = [result.resultText.trim()];
+            result.limitHit = pendingLimit ?? notice;
+          }
         } else {
           result.errors = m.errors ?? [m.subtype];
           result.hitMaxTurns = m.subtype === "error_max_turns";
@@ -258,6 +268,45 @@ function limitFromRateInfo(info: any): LimitHit {
     rateLimitType: type,
     raw: JSON.stringify(info).slice(0, 300),
   };
+}
+
+/** Longest text still treated as "essentially just the notice" (real notices are ~60 chars). */
+const LIMIT_NOTICE_MAX_CHARS = 200;
+// "You've hit your session limit · resets 12:30pm (Asia/Tokyo)", "You've hit your weekly limit",
+// "You've reached your usage limit", "Claude usage limit reached|1760000000". Anchored at both ends,
+// and the tail is the REAL notice grammar only — "resets <day/date/time> (<zone>)" or "try again
+// <later | in N hours>" plus an optional period — never free prose, so a completion report that
+// merely opens like the notice ("…limit · resets 12:30pm (Tokyo), but I finished…") is not a limit.
+const DAY = String.raw`(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?`;
+const MONTH_DAY = String.raw`(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?`;
+const CLOCK = String.raw`\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}`;
+const WHEN =
+  String.raw`(?:(?:today|tomorrow|${DAY}|${MONTH_DAY})(?:\s*,\s*|\s+))?(?:at\s+)?(?:${CLOCK})` +
+  String.raw`(?:\s*\(\s*[a-z][a-z0-9_+\-]*(?:/[a-z0-9_+\-]+)*\s*\))?`;
+const RESET_TAIL = String.raw`resets?\s+(?:${WHEN}|in\s+\d+\s*(?:hours?|hrs?|minutes?|mins?|days?))`;
+const RETRY_TAIL = String.raw`(?:please\s+)?try\s+again\s+(?:later|in\s+\d+\s*(?:hours?|hrs?|minutes?|mins?|days?))`;
+// The scope before "limit" is an ALLOWLIST of real provider windows/plans (or none: "your limit") —
+// never free words, so "You've hit your file size / patience / token / context limit" is not a notice.
+const MODEL = String.raw`(?:opus|sonnet|haiku|fable)`;
+const PERIOD = String.raw`(?:session|usage|weekly|daily|monthly|hourly|(?:5|five)[- ]hours?)`;
+const SCOPE = String.raw`(?:${PERIOD}|${MODEL}(?:\s+(?:usage|weekly|daily|monthly))?|(?:weekly|daily|monthly)\s+${MODEL})`;
+const LIMIT_NOTICE_RE = new RegExp(
+  String.raw`^(?:you(?:['’]ve|\s+have)\s+(?:hit|reached)\s+(?:your|the)\s+(?:(${SCOPE})\s+)?limit|claude(?:\s+ai)?\s+(usage)\s+limit\s+reached)` +
+    String.raw`(?:\s*[·•|–—:.,-]\s*(?:${RESET_TAIL}|${RETRY_TAIL})|\s+(?:${RESET_TAIL}|${RETRY_TAIL})|(?:\|\d+)?)\s*[.!]?$`,
+  "i",
+);
+
+/** Classify a success-result text that is a provider limit NOTICE (kind from the wording; the
+ *  reset time comes from the structured rate_limit_event, not parsed here). Pure + exported so the
+ *  anchoring is unit-testable: only a SHORT single-line text that is essentially the notice
+ *  matches — a long reply that merely mentions "session limit" does not. */
+export function limitNoticeFromText(text: string | undefined | null): LimitHit | undefined {
+  const t = (text ?? "").trim();
+  if (!t || t.length > LIMIT_NOTICE_MAX_CHARS) return undefined;
+  const m = LIMIT_NOTICE_RE.exec(t);
+  if (!m) return undefined;
+  const scope = (m[1] ?? m[2] ?? "").toLowerCase();
+  return { kind: /session/.test(scope) ? "session" : "usage", raw: t.slice(0, 300) };
 }
 
 /** Case-insensitive auth/transport failure signatures (session never ran → a limit, not a FAIL). */

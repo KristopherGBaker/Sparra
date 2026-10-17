@@ -318,6 +318,20 @@ would clobber the landed work); it also surfaces `filesChanged` (always, for a w
 `roles.*.fallback`) and the interactive role-runner (auto-fallback in `run_role`) act on
 `limitHit` — switch to a fallback backend/model or wait — rather than failing the work.
 
+**A limit delivered as a "success" result.** Claude can end a session with a terminal `result` of
+subtype `success` whose entire text is the provider's notice — "You've hit your session limit ·
+resets 12:30pm (Asia/Tokyo)" (also "…usage limit…", "…weekly limit…") — instead of an error
+subtype. `consumeQuery` classifies that as a limit: `ok: false`, `limitHit` set (`kind` from the
+wording, or the structured fields — `resetAt`, `rateLimitType` — of a pending rejected
+`rate_limit_event` when one was seen), the notice recorded in `errors`, and `sessionId` kept so the
+run can be resumed after the reset. Detection (`limitNoticeFromText`) is anchored to a SHORT
+single-line text that is essentially just the notice — a long reply that merely mentions "session
+limit" stays a success, as does a substantive reply after a rejected event the SDK recovered from.
+Because the result now carries `limitHit`, the role-runner falls back / surfaces it like any other
+limit (and never mislabels a zero-file limit-killed writer `noProgress`). Codex has no analogous
+shape: `@openai/codex-sdk` reports failures as `turn.failed` / `error` events (already classified
+via `limitFromErrors`), and an `agent_message` is free model text with no provider-notice channel.
+
 ## Adding a backend
 Implement `AgentBackend` (`id`, `capabilities`, `runTask(req) → AgentResult`) in `src/sdk/backends/<id>.ts`, `registerBackend(...)` it, and import it for its side effect in `session.ts`. The engine reads `capabilities` and uses the richest path available, degrading otherwise. Nothing else changes.
 

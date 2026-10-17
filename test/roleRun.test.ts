@@ -5,6 +5,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { unitWorktreeWipGap, unitWorktreeWipWarning } from "../src/build/unitWorktree.ts";
 import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind } from "../src/build/roleRun.ts";
+import { consumeQuery } from "../src/sdk/backends/claude.ts";
+import { TraceWriter } from "../src/sdk/trace.ts";
 import { branchExists, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
 import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
@@ -4017,5 +4019,79 @@ describe("unitWorktreeWipGap — the generator's tree vs the judge's snapshot", 
       unitWorktreeWipGap({ srcWip: wip, src, worktreeDir: wt, text: "Tests/Fixtures/response.json", existsFn: () => true })
     ).toEqual([]);
     expect(unitWorktreeWipGap({ srcWip: wip, src, worktreeDir: wt, text: "", existsFn: () => false })).toEqual([]);
+  });
+});
+
+// ── U5: a provider limit delivered as a "success" result is a limit, not a completion ──
+describe("runRole — notice-as-success (session limit) takes the limit path (U5)", () => {
+  const NOTICE = "You've hit your session limit · resets 12:30pm (Asia/Tokyo)";
+  const FILE = "/ws/src/new.ts";
+
+  /** A fake session whose CLAUDE attempt runs the REAL consumeQuery over a stream that ends in
+   *  the notice-as-success result (the 2026-10-17 field shape); other backends return a success. */
+  function noticeSession() {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      if ((p.backend ?? "claude") !== "claude") {
+        return {
+          ok: true, subtype: "success", resultText: "done", sessionId: "sess-fb", costUsd: 0, tokens: 5, numTurns: 1,
+          hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+        };
+      }
+      const msgs = [
+        { type: "system", subtype: "init", session_id: "sess-notice", model: "m", uuid: "u1" },
+        { type: "result", subtype: "success", is_error: false, result: NOTICE, num_turns: 9, total_cost_usd: 1.7, session_id: "sess-notice", uuid: "u2" },
+      ];
+      const stream: AsyncIterable<any> = { async *[Symbol.asyncIterator]() { for (const m of msgs) yield m; } };
+      const tmp = path.join(os.tmpdir(), `sparra-u5-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
+      const result: RunResult = {
+        ok: false, subtype: "unknown", resultText: "", sessionId: "", costUsd: 0, tokens: 0, numTurns: 0,
+        hitMaxTurns: false, hitBudget: false, errors: [], tracePath: tmp,
+      };
+      const req = { role: p.role, prompt: "p", systemPrompt: "s", model: "m", cwd: "/tmp", traceDir: os.tmpdir(), traceSeq: 1 } as any;
+      return consumeQuery(stream, { result, trace: new TraceWriter(tmp, "# t\n"), req, echo: false });
+    };
+    return { calls, fn };
+  }
+
+  it("zero-file writer, no fallback: limitHit surfaces; NO noProgress / 'unactionable brief' message; sessionId + backend kept", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" }; // no fallback → surfaces the limit
+    const s = noticeSession();
+    const r = await runRole({ ctx, roleKind: "generator", brief: "Build it.", runSessionFn: s.fn, changedFilesFn: scripted([[], []]) });
+    expect(r.ok).toBe(false);
+    expect(r.limitHit?.kind).toBe("session");
+    expect(r.noProgress).toBeUndefined();
+    expect(r.errors.join(" ")).not.toMatch(/unactionable brief/);
+    expect(r.sessionId).toBe("sess-notice");
+    expect(r.backend).toBe("claude");
+    expect(r.filesChanged).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("landed WIP is preserved and reported: filesChanged > 0 alongside the limit, resumable sessionId", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const s = noticeSession();
+    const r = await runRole({ ctx, roleKind: "generator", brief: "Build it.", runSessionFn: s.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(r.limitHit).toBeDefined();
+    expect(r.filesChanged).toBe(1);
+    expect(r.noProgress).toBeUndefined();
+    expect(r.sessionId).toBe("sess-notice");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the configured fallback chain RUNS when the primary returns the notice-as-success", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const s = noticeSession();
+    const r = await runRole({ ctx, roleKind: "generator", brief: "Build it.", runSessionFn: s.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(s.calls.map((c) => c.backend ?? "claude")).toEqual(["claude", "codex"]);
+    expect(r.ok).toBe(true);
+    expect(r.backend).toBe("codex");
+    expect(r.limitHit).toBeUndefined();
+    expect(r.fallbackFrom).toEqual({ backend: "claude", model: "opus" });
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

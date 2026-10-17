@@ -3,7 +3,9 @@
 Classify from the canonical summary before changing the artifact:
 
 - `limitHit`: provider unavailable/limited. Do not send behavioral FAIL feedback; use the fallback
-  chain, change backend/model, or retry later.
+  chain, change backend/model, or retry later. This includes a "You've hit your session limit ·
+  resets …" notice delivered as a success result (current runners set `limitHit` for it; older ones
+  reported `ok: true`) — keep `sessionId` and any `filesChanged` WIP, resume after the reset.
 - Evaluator stopped with no verdict and artifact unchanged: skip regeneration and rerun only the
   evaluator.
 - Evaluator stopped with no verdict after landed or ambiguous generator changes: resume the

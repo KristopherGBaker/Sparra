@@ -18,7 +18,7 @@ vi.mock("@openai/codex-sdk", () => ({
     }
   },
 }));
-import { consumeQuery, limitFromErrors as claudeLimit } from "../src/sdk/backends/claude.ts";
+import { consumeQuery, limitFromErrors as claudeLimit, limitNoticeFromText } from "../src/sdk/backends/claude.ts";
 import { TraceWriter } from "../src/sdk/trace.ts";
 import "../src/sdk/session.ts"; // side-effect: registers the claude + codex backends
 
@@ -529,6 +529,160 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
       );
       expect(r.emptyCompletion).toBeUndefined();
       expect(r.ok).toBe(true); // genuine run with 1 turn but no result text — still a valid outcome
+    });
+  });
+
+  // U5: a provider limit delivered as a "success" result whose text is the notice (field evidence
+  // 2026-10-17: `ok:true`, cost > $1, no limitHit, resultText "You've hit your session limit · …").
+  describe("consumeQuery — success result carrying a provider limit notice → limitHit (U5)", () => {
+    const NOTICE = "You've hit your session limit · resets 12:30pm (Asia/Tokyo)";
+    const rejected = (extra: Record<string, unknown> = {}) => ({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1_900_000_000, rateLimitType: "five_hour", ...extra },
+      uuid: "u-rl",
+      session_id: "s-lim",
+    });
+    const success = (text: string, turns = 7) => ({
+      type: "result", subtype: "success", is_error: false, result: text, num_turns: turns, total_cost_usd: 1.4, session_id: "s-lim", uuid: "u-res",
+    });
+    const init = { type: "system", subtype: "init", session_id: "s-lim", model: "m", uuid: "u-init" };
+
+    it("notice-as-success (no rate_limit_event) → ok:false, limitHit from the text, notice in errors, sessionId kept", async () => {
+      const ctx = makeCtx();
+      const r = await consumeQuery(fakeStream([init, success(NOTICE)]), ctx);
+      expect(r.ok).toBe(false);
+      expect(r.limitHit?.kind).toBe("session");
+      expect(r.limitHit?.raw).toContain("session limit");
+      expect(r.errors).toEqual([NOTICE]);
+      expect(r.emptyCompletion).toBeUndefined(); // a real run (7 turns, $1.4) — not the 0-turn marker
+      expect(r.sessionId).toBe("s-lim"); // resumable after the reset
+      expect(r.costUsd).toBe(1.4);
+    });
+
+    it("pending REJECTED rate_limit_event + notice → the event's structured fields (resetAt, rateLimitType) win", async () => {
+      const ctx = makeCtx();
+      const r = await consumeQuery(fakeStream([init, rejected(), success(NOTICE)]), ctx);
+      expect(r.ok).toBe(false);
+      expect(r.limitHit?.resetAt).toBe(1_900_000_000_000);
+      expect(r.limitHit?.rateLimitType).toBe("five_hour");
+      expect(r.limitHit?.kind).toBe("usage");
+      expect(r.errors).toEqual([NOTICE]);
+    });
+
+    it("pending REJECTED rate_limit_event + a substantive success reply → stays a success (SDK recovered)", async () => {
+      const ctx = makeCtx();
+      const r = await consumeQuery(fakeStream([init, rejected(), success("Implemented the feature; all 12 tests pass.")]), ctx);
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+      expect(r.errors).toEqual([]);
+    });
+
+    it("pending REJECTED five_hour event + a substantive reply that opens by quoting the notice → stays ok:true (SDK recovered)", async () => {
+      const ctx = makeCtx();
+      const reply =
+        "You've hit your session limit · resets 12:30pm (Asia/Tokyo), but I completed the implementation and all 42 tests pass.";
+      const r = await consumeQuery(fakeStream([init, rejected({ rateLimitType: "five_hour" }), success(reply)]), ctx);
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+      expect(r.errors).toEqual([]);
+      expect(r.resultText).toBe(reply);
+    });
+
+    it("a long reply that merely mentions 'session limit' is NOT a limit", async () => {
+      const ctx = makeCtx();
+      const long = "You've hit your session limit handling bug? No — " + "I fixed the retry path and verified it. ".repeat(10);
+      const r = await consumeQuery(fakeStream([init, success(long)]), ctx);
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+    });
+  });
+
+  // Short, notice-shaped sentences whose "<category> limit" is NOT a provider window/plan.
+  const NON_PROVIDER_LIMIT_SENTENCES = [
+    "You've hit your file size limit.",
+    "You've hit your patience limit.",
+    "You've hit your rate limit.",
+    "You've hit your token limit",
+    "You've hit your context limit · resets 3pm",
+    "You've hit your character limit.",
+    "You've hit your upload size limit · try again later",
+    "You have reached the max file size limit",
+    "You've hit your free tier limit.",
+  ];
+
+  describe("consumeQuery — pending rejected event + non-provider 'limit' sentence stays a success (U5)", () => {
+    it.each(NON_PROVIDER_LIMIT_SENTENCES)("rejected five_hour event + %j → ok:true, no limitHit", async (sentence) => {
+      const ctx = makeCtx();
+      const r = await consumeQuery(
+        fakeStream([
+          { type: "system", subtype: "init", session_id: "s-np", model: "m", uuid: "u1" },
+          { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1_900_000_000, rateLimitType: "five_hour" }, uuid: "u2", session_id: "s-np" },
+          { type: "result", subtype: "success", is_error: false, result: sentence, num_turns: 3, total_cost_usd: 0.5, session_id: "s-np", uuid: "u3" },
+        ]),
+        ctx,
+      );
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+      expect(r.errors).toEqual([]);
+      expect(r.resultText).toBe(sentence);
+    });
+  });
+
+  describe("limitNoticeFromText — pure, anchored notice matcher (U5)", () => {
+    it.each([
+      ["You've hit your session limit · resets 12:30pm (Asia/Tokyo)", "session"],
+      ["You’ve hit your session limit · resets 3pm", "session"],
+      ["You've hit your usage limit · resets Oct 20, 9am", "usage"],
+      ["You've hit your weekly limit · resets Mon 9am (UTC)", "usage"],
+      ["You've hit your Opus limit · resets 5pm", "usage"],
+      ["You've hit your limit", "usage"],
+      ["  You've hit your session limit.\n", "session"],
+      ["Claude usage limit reached|1760000000", "usage"],
+      ["You've hit your session limit · resets 3am", "session"],
+      ["You've hit your session limit · resets Oct 18, 9am", "session"],
+      ["You've hit your session limit · resets Oct 18, 9:30am (America/Los_Angeles)", "session"],
+      ["You've hit your session limit · resets tomorrow at 9am (UTC).", "session"],
+      ["You've hit your session limit · resets 12:30pm (Asia/Tokyo).", "session"],
+      ["You've hit your session limit. Try again later.", "session"],
+      ["You've hit your usage limit, please try again in 5 hours", "usage"],
+      ["You've hit your 5-hour limit · resets 3pm", "usage"],
+      ["YOU’VE HIT YOUR FIVE-HOUR LIMIT · resets 3pm (UTC)", "usage"],
+      ["You've hit your daily limit · resets 9am", "usage"],
+      ["You've hit your monthly limit · resets Nov 1, 9am", "usage"],
+      ["You've hit your Sonnet limit · resets 5pm", "usage"],
+      ["You've hit your Fable usage limit · resets 5pm", "usage"],
+      ["You've hit your Opus weekly limit · resets Mon 9am (UTC)", "usage"],
+      ["You've hit your weekly Opus limit · resets Mon 9am (UTC)", "usage"],
+      ["You have reached the session limit · resets 3pm", "session"],
+    ])("matches %j → %s", (text, kind) => {
+      expect(limitNoticeFromText(text)?.kind).toBe(kind);
+    });
+
+    it.each([
+      "",
+      "done",
+      ...NON_PROVIDER_LIMIT_SENTENCES,
+      "I fixed the session limit bug in retry.ts.",
+      "The session limit · resets 12:30pm is shown in the UI now.", // mentions it, not the notice
+      "You've hit your session limit handler and it works", // prefix-alike with a substantive tail
+      "You've hit your session limit · resets 12:30pm\nThen I continued and wrote src/a.ts with all the changes.", // notice + more content
+      "Summary: You've hit your session limit · resets 12:30pm",
+      "You've hit your session limit · resets " + "x".repeat(300), // over-long
+      // Notice-shaped OPENING followed by a real completion report / more prose — must NOT be a limit.
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo), but I completed the implementation and all 42 tests pass.",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo). I completed the implementation.",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo) — done: edited src/a.ts, tests pass",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo) and I finished anyway",
+      "You've hit your session limit · resets 3am; the work is complete",
+      "You've hit your session limit · resets soon, work done",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo) {\"done\":true,\"filesChanged\":5}",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo)\n```json\n{\"done\":true}\n```",
+      "You've hit your session limit, but I completed the implementation and all 42 tests pass.",
+      "You've hit your usage limit · try again later because I already finished the task",
+      "You've hit your session limit · resets 12:30pm (Asia/Tokyo) (see notes)",
+      "You've hit your weekly limit · please try again in 5 hours, but first here is my report",
+    ])("does NOT match %j", (text) => {
+      expect(limitNoticeFromText(text)).toBeUndefined();
     });
   });
 
