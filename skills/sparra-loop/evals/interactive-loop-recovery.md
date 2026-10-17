@@ -42,7 +42,7 @@ role did not complete normally.
   action is to resume the generator with a report-only instruction and then re-run the evaluator;
   the original full brief is never replayed.
 - If `emptyCompletion: true` and `filesChanged > 0` remain after the runner's one-shot report
-  re-ask, the next action is to resume using `resumeSessionId` and `resumeBackend`, or verify and
+  re-ask (including when it was cut short — `reaskCutShort: true`), the next action is to resume using `resumeSessionId` and `resumeBackend`, or verify and
   accept the landed tree, then evaluate; it is not fed back as FAIL and the item is not re-run.
 - If `hitBudget: true`, the next action is to resume the same session with `resumeSessionId` and a
   raised `maxBudgetUsd`, checking landed work first when `filesChanged > 0`.

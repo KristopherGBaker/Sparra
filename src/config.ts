@@ -263,6 +263,17 @@ export interface SparraConfig {
      *  same session: "re-emit ONLY the JSON block") before the existing fallback (degraded
      *  report / forced FAIL). Skipped when the item budget is already exhausted. */
     jsonReask: boolean;
+    /**
+     * USD ceiling on ONE post-cap re-ask (the `jsonReask` recovery turn that follows a budget/turn
+     * cap death). The re-ask runs OUTSIDE the per-call cap, so a capped call's real ceiling is
+     * `cap + min(this, cap)` (`effectiveBudgetCeilingUsd`). Structurally bounded on Claude: the re-ask
+     * carries a per-call output cap sized so its worst case fits the authorization, and is skipped
+     * when no useful cap fits (see `src/sdk/spendGuard.ts`); on Codex (no USD reported) it is one
+     * unmetered text-only turn. `0` = no re-ask allowance —
+     * the cap becomes absolute and every capped re-ask is skipped. Must be a finite number ≥ 0; a
+     * bad value falls back to the default (4) with a warning. Default 4.
+     */
+    reaskBudgetUsd: number;
     /** Max generate→evaluate rounds per work item before giving up the item. */
     maxRoundsPerItem: number;
     /** Per-SDK-session turn cap; sessions that hit it are resumed. */
@@ -846,6 +857,24 @@ export function normalizeRefuteConfig(cfg: Partial<RefuteConfig> | null | undefi
   return out;
 }
 
+/** The `build.reaskBudgetUsd` default — the re-ask ceiling before the knob existed. */
+export const DEFAULT_REASK_BUDGET_USD = 4;
+
+/**
+ * Sanitize `build.reaskBudgetUsd`: a finite number ≥ 0 passes through (`0` = no re-ask allowance);
+ * anything else (negative, NaN, ±Infinity, a non-number) falls back to the default with ONE `warn`
+ * naming the key. Absent → the default, silently. Never throws. `loadConfig` applies it once; the
+ * re-ask helpers re-apply it (silently) so a programmatic config can't smuggle a bad value past it.
+ */
+export function normalizeReaskBudgetUsd(value: unknown, opts: { silent?: boolean } = {}): number {
+  if (value === undefined) return DEFAULT_REASK_BUDGET_USD;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (!opts.silent) {
+    warn(`build.reaskBudgetUsd: invalid value ${JSON.stringify(value) ?? String(value)} (must be a finite number ≥ 0) — using the default ${DEFAULT_REASK_BUDGET_USD}.`);
+  }
+  return DEFAULT_REASK_BUDGET_USD;
+}
+
 function role(model: ModelRef, effort?: RoleConfig["effort"]): RoleConfig {
   return effort ? { model, effort } : { model };
 }
@@ -900,6 +929,8 @@ export function defaultConfig(): SparraConfig {
     build: {
       maxItems: 12,
       jsonReask: true,
+      // Ceiling on one post-cap re-ask (outside the per-call cap); 0 = the cap is absolute.
+      reaskBudgetUsd: 4,
       maxRoundsPerItem: 6,
       maxTurnsPerSession: 60,
       // Quality escalation is off by default; pair a >0 value with roles.generator.escalation.
@@ -1028,7 +1059,9 @@ export async function loadConfig(paths: Paths): Promise<SparraConfig> {
   }
   validateBuildEnv(parsed, paths.config);
   validateScriptHooks(parsed, paths.config);
-  return deepMerge(def, parsed);
+  const merged = deepMerge(def, parsed);
+  merged.build.reaskBudgetUsd = normalizeReaskBudgetUsd(merged.build.reaskBudgetUsd);
+  return merged;
 }
 
 function validateBuildEnv(parsed: unknown, configPath: string): void {

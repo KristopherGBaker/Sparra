@@ -105,6 +105,12 @@ export interface RunRolePayload {
   limitHit?: RoleRunResult["limitHit"];
   hitBudget?: boolean;
   hitMaxTurns?: boolean;
+  /** A post-cap report/verdict re-ask (`build.jsonReask`) was wanted but recovered NOTHING: skipped
+   *  because its spend couldn't be kept within `build.reaskBudgetUsd`'s authorization, aborted
+   *  by the defense-in-depth watchdog, killed by its own budget cap, or returned no usable block — an
+   *  `errors` line says which. The cap flags stand; a missing report/verdict here is not a FAIL.
+   *  Absent when the re-ask recovered the block or none was attempted. */
+  reaskCutShort?: boolean;
   emptyCompletion?: boolean;
   noProgress?: boolean;
   verifyGateWarning?: string;

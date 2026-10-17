@@ -28,9 +28,15 @@ Classify from the canonical summary before changing the artifact:
 - `verifyGateWarning`: enable the named configured gates with `allowVerify`/`--verify` before
   trusting verification claims.
 
-The runner may make one tightly capped report-only re-ask after a writer's budget or turn-cap
-completion failure. A recovered report appears in `resultText` while `errors` records recovery;
-`hitMaxTurns` remains true. If recovery cannot produce a report, landed work is still preserved.
+The runner may make one report-only (writer) or verdict-only (evaluator) re-ask after a budget or
+turn-cap death. It runs outside the per-call cap, bounded by `build.reaskBudgetUsd` (default 4;
+`0` = no re-ask): on Claude it is output-capped per request so its worst case fits, and skipped up
+front when no useful cap fits (an expensive model over a big context); on Codex it is one unmetered
+text-only turn. A recovered report appears in `resultText` (a verdict in `verdict`) while `errors` records
+recovery; `hitMaxTurns`/`hitBudget` remain true. When the re-ask recovered nothing the result carries
+`reaskCutShort: true` and an `errors` line `… recovery CUT SHORT — …: <why>`: treat the missing
+report/verdict as "not recovered", never as a FAIL — landed work is still preserved, so resume the
+session with a raised `maxBudgetUsd` (or verify and accept the landed tree).
 
 For MCP resume, pass `resumeSessionId` and `resumeBackend` from the prior result. For CLI resume,
 pass `--resume-session <id>` and `--resume-backend <backend>`. Session IDs are backend-specific.

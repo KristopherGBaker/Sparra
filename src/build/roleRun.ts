@@ -35,7 +35,7 @@ import { ensureUnitWorktree, unitWorktreeWipGap, unitWorktreeWipWarning, type Un
 import { provisionWorkspaceDeps, prewarmSwiftPackages } from "../util/provision.ts";
 import { appleSandboxWarning, exerciseSandboxMode, fullAccessRefusalWarning } from "./exerciseScratch.ts";
 import { costUsdOrZero } from "./budget.ts";
-import { reaskBudgetUsd, reaskOverageNote, VERDICT_REASK_PROMPT, reportReaskOverrides } from "./jsonReask.ts";
+import { planReask, reaskCutShortLine, reaskOverageNote, settleReask, VERDICT_REASK_PROMPT, reportReaskOverrides } from "./jsonReask.ts";
 import { normalizeOutCapture } from "./outCapture.ts";
 import { mergedBuildEnv } from "./env.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
@@ -637,6 +637,14 @@ export interface RoleRunResult {
    *  `sessionId`/`backend` (raising the cap if warranted) rather than re-running or treating it
    *  as a FAIL. */
   hitBudget?: boolean;
+  /** Set when a post-cap report/verdict re-ask (`build.jsonReask`) was wanted but recovered NOTHING:
+   *  skipped because its spend couldn't be bounded (a USD backend that can't guard a turn, an unpriced
+   *  dying session, or a worst case above `build.reaskBudgetUsd`'s authorization even with the minimum
+   *  output cap), aborted by the defense-in-depth watchdog, killed by its own budget cap, or returned
+   *  no usable block. An `errors` line says which. The cap
+   *  flags still stand; nothing was recovered, so never read the missing report/verdict as a FAIL.
+   *  Absent when the re-ask recovered the block, or none was attempted (incl. `reaskBudgetUsd: 0`). */
+  reaskCutShort?: boolean;
   /** Set for a `unitWorktree` writer run (U-W): the PERSISTENT per-unit worktree the generator ran
    *  in — its name, dir, branch, and whether THIS call created it. Surfaced over MCP + CLI so the
    *  conductor knows WHERE the WIP lives (to reuse next round, or tear down on accept/abandon). */
@@ -2144,8 +2152,27 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // than once (no loop).
   const turnCapNoReport =
     result.hitMaxTurns === true && isWriter && (filesChanged ?? 0) > 0 && !hasCompletionReport(res.resultText);
-  if ((result.emptyCompletion || turnCapNoReport) && !res.limitHit && ctx.config.build.jsonReask) {
-    const reaskBudget = reaskBudgetUsd(costUsd, effectiveUsdCap);
+  // The plan (shared with the evaluator re-ask below) decides BEFORE any resumed session starts:
+  // `off` (build.reaskBudgetUsd: 0) behaves like jsonReask:false; `skip` (spend can't be bounded) is
+  // reported as cut short; `run` carries the hard spend guard the backend enforces inside the turn.
+  const planCapReask = () =>
+    planReask({
+      observedCostUsd: costUsd,
+      runCapUsd: effectiveUsdCap,
+      reaskCapUsd: ctx.config.build.reaskBudgetUsd,
+      backend: ranRole.backend,
+      profile: res.spendProfile,
+    });
+  const reaskCutShort = (what: "report" | "verdict", reason: string) => {
+    result.reaskCutShort = true;
+    const msg = reaskCutShortLine(`role-run-${roleKind}`, what, reason);
+    if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+    warn(msg);
+  };
+  const writerPlan = (result.emptyCompletion || turnCapNoReport) && !res.limitHit && ctx.config.build.jsonReask ? planCapReask() : undefined;
+  if (writerPlan?.kind === "skip") reaskCutShort("report", writerPlan.reason);
+  if (writerPlan?.kind === "run") {
+    const reaskBudget = writerPlan.authorizedUsd;
     const retry = await run({
       ...commonReq,
       backend: ranRole.backend,
@@ -2157,12 +2184,14 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       ...reportReaskOverrides({
         role: `role-run-${roleKind}-reask`,
         sessionId: res.sessionId,
-        tightCap: { maxBudgetUsd: reaskBudget },
+        tightCap: writerPlan.tightCap,
       }),
     });
-    result.costUsd += costUsdOrZero(retry.costUsd);
+    // The re-ask's OWN spend — never a resumed session's carried-over total (see `reaskSpentUsd`).
+    const settled = settleReask(retry, costUsd);
+    result.costUsd += settled.spentUsd;
     result.tokens += retry.tokens;
-    if (retry.resultText.trim() && !retry.emptyCompletion && !retry.limitHit) {
+    if (!settled.cutShort && retry.resultText.trim() && !retry.emptyCompletion && !retry.limitHit) {
       // The report was recovered — surface it and clear the empty-report flag, but KEEP the cap
       // telemetry (hitBudget, hitMaxTurns, filesChanged) so the summary still records that a cap was
       // hit and the report came from a re-ask. `hitMaxTurns` is deliberately left set on the turn-cap
@@ -2172,9 +2201,11 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       const recovered =
         `role-run-${roleKind}: recovered the final report via a one-shot re-ask (build.jsonReask) after the cap — ` +
         `the cap telemetry above still stands.` +
-        reaskOverageNote(costUsdOrZero(retry.costUsd), reaskBudget, effectiveUsdCap);
+        reaskOverageNote(settled.spentUsd, reaskBudget, effectiveUsdCap, ctx.config.build.reaskBudgetUsd);
       if (!result.errors.includes(recovered)) result.errors = [...result.errors, recovered];
       info(recovered);
+    } else {
+      reaskCutShort("report", settled.cutShort ?? "the re-ask returned no usable report");
     }
   }
 
@@ -2195,8 +2226,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // "no verdict parsed" verdict for the conductor to decide a full re-eval. Fires at most once.
   const evaluatorCapNoVerdict =
     evaluator && (res.hitBudget === true || res.hitMaxTurns === true) && !res.limitHit && !hasVerdictShape(res.resultText);
-  if (evaluatorCapNoVerdict && ctx.config.build.jsonReask) {
-    const reaskBudget = reaskBudgetUsd(costUsd, effectiveUsdCap);
+  const evaluatorPlan = evaluatorCapNoVerdict && ctx.config.build.jsonReask ? planCapReask() : undefined;
+  if (evaluatorPlan?.kind === "skip") reaskCutShort("verdict", evaluatorPlan.reason);
+  if (evaluatorPlan?.kind === "run") {
+    const reaskBudget = evaluatorPlan.authorizedUsd;
     const retry = await run({
       ...commonReq,
       backend: ranRole.backend,
@@ -2208,24 +2241,27 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       ...reportReaskOverrides({
         role: `role-run-${roleKind}-reask`,
         sessionId: res.sessionId,
-        tightCap: { maxBudgetUsd: reaskBudget },
+        tightCap: evaluatorPlan.tightCap,
         prompt: VERDICT_REASK_PROMPT,
       }),
     });
-    result.costUsd += costUsdOrZero(retry.costUsd);
+    const settled = settleReask(retry, costUsd);
+    result.costUsd += settled.spentUsd;
     result.tokens += retry.tokens;
     // Recover ONLY on a usable, verdict-shaped reply (never a limited retry). The recovered text
     // flows through the evaluator branch's `parseVerdict(result.resultText, …)` below, so the
     // recovered scores/verdict surface in `result.verdict`/`verdictPath`/`--out`. The cap flags are
     // deliberately left untouched — recovery never launders a capped run as complete.
-    if (retry.resultText.trim() && !retry.limitHit && hasVerdictShape(retry.resultText)) {
+    if (!settled.cutShort && retry.resultText.trim() && !retry.limitHit && hasVerdictShape(retry.resultText)) {
       result.resultText = retry.resultText;
       const recovered =
         `role-run-${roleKind}: recovered the JSON verdict via a one-shot re-ask (build.jsonReask) after the cap — ` +
         `the cap telemetry above still stands.` +
-        reaskOverageNote(costUsdOrZero(retry.costUsd), reaskBudget, effectiveUsdCap);
+        reaskOverageNote(settled.spentUsd, reaskBudget, effectiveUsdCap, ctx.config.build.reaskBudgetUsd);
       if (!result.errors.includes(recovered)) result.errors = [...result.errors, recovered];
       info(recovered);
+    } else {
+      reaskCutShort("verdict", settled.cutShort ?? "the re-ask returned no usable JSON verdict");
     }
   }
 

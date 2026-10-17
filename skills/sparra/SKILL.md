@@ -153,8 +153,10 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   crossing halts the item `BUDGET_EXCEEDED`, and the build proceeds unless a run cap also tripped
   (`0` = no cap). `zeroCostTokenCap`
   is the fallback when the USD cap is active but cost reports `$0`/unknown. The USD cap is a
-  **pre-re-ask** ceiling: a cap death that forfeited its report adds one bounded recovery turn
-  (≤ **$4**), so size for `cap + min($4, cap)` (`build.jsonReask: false` makes it absolute).
+  **pre-re-ask** ceiling: a cap death that forfeited its report adds one recovery turn
+  (≤ **`build.reaskBudgetUsd`**, default 4 — on Claude output-capped so it can't overspend, or skipped;
+  on Codex one unmetered turn), so size for
+  `cap + min(reaskBudgetUsd, cap)` (`build.reaskBudgetUsd: 0` or `build.jsonReask: false` makes it absolute).
 - **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
   run-level caps (all `0` = off): total USD per runId (cumulative across resumes) and ACTIVE
   wall-clock minutes per item / per run (autoRestart waits count). An item wall-clock trip acts like

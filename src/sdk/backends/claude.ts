@@ -12,7 +12,12 @@ import {
   type AgentResult,
   type BackendCapabilities,
   type LimitHit,
+  type SpendGuardStop,
 } from "../backend.ts";
+import { billingFromModelUsage, describeSpendGuardStop, maxPrices, preflightStop, REASK_CLI_ENV, SpendWatchdog, usageFromApi } from "../spendGuard.ts";
+
+/** The SDK entry point the backend drives — injectable so tests can feed a scripted message stream. */
+export type QueryFn = (params: { prompt: string; options: Options }) => AsyncIterable<SDKMessage>;
 
 /**
  * The Claude Agent SDK backend. This is the original `runSession` implementation,
@@ -21,7 +26,7 @@ import {
  * backend-agnostic intent (writeScope/readOnly/outputSchema) so the same calling
  * convention the Codex backend will use already works here.
  */
-class ClaudeBackend implements AgentBackend {
+export class ClaudeBackend implements AgentBackend {
   readonly id = "claude";
   readonly capabilities: BackendCapabilities = {
     resume: true,
@@ -33,9 +38,19 @@ class ClaudeBackend implements AgentBackend {
     sandbox: false,
     skills: true, // native: declared skills load via plugins + skills, settingSources stays []
     cost: "usd",
+    // Structural bound: per-call output cap via CLAUDE_CODE_MAX_OUTPUT_TOKENS + thinking disabled +
+    // full-price input (caching/compaction off), refused pre-flight when it can't fit; plus a
+    // defense-in-depth watchdog over partial messages aborting via `Options.abortController`.
+    spendGuard: true,
   };
 
+  constructor(private readonly queryFn: QueryFn = query as QueryFn) {}
+
   async runTask(req: AgentRequest): Promise<AgentResult> {
+    // A spend-guarded request that can't be afforded (or priced) never reaches the model.
+    const refused = req.spendGuard ? preflightStop(req.spendGuard) : undefined;
+    if (refused) return refusedResult(refused);
+
     // Resolve safety: prefer caller-supplied native settings; else derive from intent.
     const permissionMode: PermissionMode =
       req.permissionMode ?? (req.readOnly ? "plan" : req.writeScope?.length ? "acceptEdits" : "default");
@@ -80,6 +95,25 @@ class ClaudeBackend implements AgentBackend {
     if (req.maxTurns) options.maxTurns = req.maxTurns;
     if (req.maxBudgetUsd && req.maxBudgetUsd > 0) options.maxBudgetUsd = req.maxBudgetUsd;
     if (req.abortController) options.abortController = req.abortController;
+    // Spend guard — the STRUCTURAL bound (see `src/sdk/spendGuard.ts`): cap every model call's output
+    // at N via `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (the bundled CLI sends `max_tokens = min(…, N)`), disable
+    // thinking, and price all input at the full uncached rate with no compaction call. `Options.env`
+    // REPLACES the subprocess env (sdk.d.ts), so merge over the caller's/ambient env. Then, as
+    // defense-in-depth only, stream partials into a watchdog that owns the abort controller (still
+    // honoring a caller's).
+    let watchdog: Guarded | undefined;
+    if (req.spendGuard) {
+      const cap = req.spendGuard.maxOutputTokens!; // preflightStop refused a missing cap above
+      options.thinking = { type: "disabled" };
+      options.env = { ...(req.env ?? process.env), ...REASK_CLI_ENV, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) };
+      const controller = new AbortController();
+      const outer = req.abortController?.signal;
+      if (outer?.aborted) controller.abort();
+      else outer?.addEventListener("abort", () => controller.abort(), { once: true });
+      options.abortController = controller;
+      options.includePartialMessages = true;
+      watchdog = { meter: new SpendWatchdog(req.spendGuard.limitUsd, maxPrices(req.spendGuard.profile!, cap), cap), controller };
+    }
 
     // Declared skills load as a throwaway local plugin so settingSources can stay [] (no
     // ambient leak): only these skills become discoverable, then enabled by name.
@@ -110,7 +144,7 @@ class ClaudeBackend implements AgentBackend {
     try {
       // Delegate the per-message consumption to the testable seam below; it tolerates the
       // SDK's trailing exit-throw once a terminal `result` has been observed (see consumeQuery).
-      await consumeQuery(query({ prompt: req.prompt, options }), { result, trace, req, echo });
+      await consumeQuery(this.queryFn({ prompt: req.prompt, options }), { result, trace, req, echo, watchdog });
     } finally {
       skillPlugin?.cleanup();
     }
@@ -131,6 +165,46 @@ interface ConsumeCtx {
   req: AgentRequest;
   /** Whether to echo tool activity to the console. */
   echo: boolean;
+  /** Present on a spend-guarded request: the meter every message is priced by + the controller it aborts. */
+  watchdog?: Guarded;
+}
+
+/** A spend-guarded run's meter and the abort controller it trips. */
+interface Guarded {
+  meter: SpendWatchdog;
+  controller: AbortController;
+}
+
+/** The result of a guarded request refused before any model call: no session, no spend. */
+function refusedResult(stop: SpendGuardStop): AgentResult {
+  return {
+    ok: false,
+    subtype: "spend_guard_refused",
+    resultText: "",
+    sessionId: "",
+    costUsd: 0,
+    tokens: 0,
+    numTurns: 0,
+    hitMaxTurns: false,
+    hitBudget: false,
+    streamedCostUsd: 0,
+    spendGuardStop: stop,
+    errors: [`spend guard: ${describeSpendGuardStop(stop)}`],
+    tracePath: "",
+  };
+}
+
+/** A guarded session the watchdog aborted before its terminal result: no billed total exists, so the
+ *  spend reported is the meter's estimate of everything that streamed (including post-trip frames). */
+function guardAborted(result: AgentResult, meter: SpendWatchdog): AgentResult {
+  const stop = meter.stop();
+  result.ok = false;
+  result.subtype = "spend_guard_aborted";
+  result.costUsd = meter.estimateUsd;
+  result.streamedCostUsd = meter.estimateUsd;
+  result.spendGuardStop = stop;
+  result.errors = [...result.errors, `spend guard: ${describeSpendGuardStop(stop)}`];
+  return result;
 }
 
 /**
@@ -149,7 +223,7 @@ interface ConsumeCtx {
  */
 export async function consumeQuery(
   stream: AsyncIterable<SDKMessage>,
-  { result, trace, req, echo }: ConsumeCtx,
+  { result, trace, req, echo, watchdog }: ConsumeCtx,
 ): Promise<AgentResult> {
   // The SDK emits `rate_limit_event` (plan limits) and retries transient errors itself.
   // Record the latest REJECTED limit; only promote it to result.limitHit if the run
@@ -157,9 +231,25 @@ export async function consumeQuery(
   let pendingLimit: LimitHit | undefined;
   // Set true ONLY when a terminal `result` message is processed — gates the trailing-throw swallow.
   let gotResult = false;
+  // The last main-loop model call's full context (input categories + its output) — what a resumed
+  // turn re-reads. Feeds `result.spendProfile` for a later spend-guarded re-ask.
+  // `trailingBytes` bounds what was appended AFTER that call (tool results): bytes ≥ tokens.
+  let lastContextTokens = 0;
+  let trailingBytes = 0;
+  const noteUsage = (usage: unknown) => {
+    const u = usageFromApi(usage);
+    const total = u.input + u.cacheWrite + u.cacheRead + u.output;
+    if (total > 0) {
+      lastContextTokens = total;
+      trailingBytes = 0; // this call's input already contained everything before it
+    }
+  };
 
   try {
     for await (const msg of stream) {
+      // Price every pre-terminal message; abort the session the moment the estimate reaches the limit.
+      if (watchdog && msg.type !== "result" && watchdog.meter.observe(msg)) watchdog.controller.abort();
+      if (msg.type === "stream_event") continue; // partials exist only for the meter; the full message follows
       await trace.record(msg as SDKMessage);
 
       if (msg.type === "rate_limit_event") {
@@ -171,6 +261,7 @@ export async function consumeQuery(
         result.sessionId = (msg as any).session_id;
         req.onEvent?.({ kind: "init", sessionId: result.sessionId, model: (msg as any).model });
       } else if (msg.type === "assistant") {
+        if ((msg as any).parent_tool_use_id == null) noteUsage((msg as any).message?.usage);
         const content = (msg as any).message?.content ?? [];
         for (const block of content) {
           if (block.type === "text" && block.text) {
@@ -181,6 +272,11 @@ export async function consumeQuery(
             req.onEvent?.({ kind: "tool", name: block.name, summary: summarizeToolInput(block.name, block.input).replace(/\x1b\[[0-9;]*m/g, "") });
           }
         }
+      } else if (msg.type === "user") {
+        // Tool results etc. appended after the last call — the resumed turn re-reads them too.
+        if ((msg as any).parent_tool_use_id == null) {
+          trailingBytes += Buffer.byteLength(JSON.stringify((msg as any).message?.content ?? ""), "utf8");
+        }
       } else if (msg.type === "result") {
         gotResult = true;
         const m = msg as any;
@@ -189,6 +285,10 @@ export async function consumeQuery(
         result.costUsd = Number(m.total_cost_usd ?? 0);
         result.tokens = totalTokens(m.modelUsage);
         result.numTurns = Number(m.num_turns ?? 0);
+        const billing = billingFromModelUsage(m.modelUsage);
+        if (billing.length && lastContextTokens > 0) {
+          result.spendProfile = { lastContextTokens, trailingInputTokensUpper: trailingBytes, billing };
+        }
         req.onEvent?.({ kind: "result", ok: m.subtype === "success", costUsd: result.costUsd, subtype: m.subtype });
         if (m.subtype === "success") {
           result.ok = true;
@@ -219,6 +319,8 @@ export async function consumeQuery(
     // Trailing exit-throw after a terminal result (see the ordering note above): the populated
     // result is the real, resumable outcome — return it rather than reject. If NO terminal result
     // was consumed (genuine pre-result failure: spawn error, abort, etc.) inspect the error first.
+    // Our own watchdog abort surfaces as a pre-result throw — that is a bounded stop, not a crash.
+    if (!gotResult && watchdog?.meter.tripped) return guardAborted(result, watchdog.meter);
     if (!gotResult) {
       // Auth/transport failure before ANY result — the session never ran. Classify it as a
       // limitHit.kind="auth" so the build loop retries (INFRA path) rather than re-throwing
@@ -233,6 +335,15 @@ export async function consumeQuery(
       }
       throw err;
     }
+  }
+
+  if (watchdog) {
+    // The abort can also end the stream quietly (no throw, no result) — still OUR bounded stop.
+    if (!gotResult && watchdog.meter.tripped) return guardAborted(result, watchdog.meter);
+    result.streamedCostUsd = watchdog.meter.estimateUsd;
+    // A terminal result that raced the abort: keep the real result, but an UNSUCCESSFUL one after a
+    // trip is still the guard's stop (a success that landed first is a genuine reply).
+    if (watchdog.meter.tripped && !result.ok) result.spendGuardStop = watchdog.meter.stop();
   }
 
   // "Never ran" predicate: ok:true + numTurns===0 + no result text — the SDK returned a

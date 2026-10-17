@@ -14,7 +14,7 @@ import { isLinkedWorktree } from "../util/git.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { budgetExceeded, costUsdOrZero } from "./budget.ts";
 import { extractAllJson, extractJsonWhere } from "../util/extract.ts";
-import { reaskBudgetUsd, reportReaskOverrides, verdictReaskPrompt } from "./jsonReask.ts";
+import { planReask, reaskCutShortLine, reportReaskOverrides, settleReask, verdictReaskPrompt } from "./jsonReask.ts";
 import { readText, writeText } from "../util/io.ts";
 import { info, ok, warn } from "../util/log.ts";
 import { readMemory, memorySection } from "../memory.ts";
@@ -411,7 +411,21 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
   const itemBudget = args.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem;
   const allBlocks = extractAllJson(resultText);
   const noJson = allBlocks.length === 0;
-  if (!parsed && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)) {
+  // `planReask` decides before any resumed session: `off` (build.reaskBudgetUsd: 0) skips silently
+  // like jsonReask:false; `skip` (the spend can't be bounded) and an aborted/empty re-ask are logged
+  // as CUT SHORT — the forced-FAIL fallback below then stands, never a recovered verdict.
+  const plan =
+    !parsed && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)
+      ? planReask({
+          observedCostUsd: costUsd,
+          runCapUsd: itemBudget,
+          reaskCapUsd: ctx.config.build.reaskBudgetUsd,
+          backend: role.backend,
+          profile: res.spendProfile,
+        })
+      : undefined;
+  if (plan?.kind === "skip") warn(reaskCutShortLine(`Evaluator for ${item.id} round ${round}`, "verdict", plan.reason));
+  if (plan?.kind === "run") {
     const candidate = noJson ? undefined : bestVerdictLike(allBlocks);
     const reaskPrompt = candidate
       ? verdictReaskPrompt(missingVerdictFields(candidate))
@@ -425,15 +439,19 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
         role: `evaluator-${item.id}-r${round}-reask`,
         sessionId: res.sessionId,
         prompt: reaskPrompt,
-        tightCap: { maxBudgetUsd: reaskBudgetUsd(costUsd, itemBudget) },
+        tightCap: plan.tightCap,
       }),
     });
-    costUsd += costUsdOrZero(retry.costUsd);
+    // The re-ask's OWN spend — never a resumed session's carried-over total (see `reaskSpentUsd`).
+    const settled = settleReask(retry, costUsd);
+    costUsd += settled.spentUsd;
     tokens += retry.tokens;
-    const reparsed = extractJsonWhere<Verdict>(retry.resultText, isVerdict);
+    const reparsed = settled.cutShort ? null : extractJsonWhere<Verdict>(retry.resultText, isVerdict);
     if (reparsed) {
       parsed = reparsed;
       resultText = `${res.resultText}\n\n${retry.resultText}`;
+    } else {
+      warn(reaskCutShortLine(`Evaluator for ${item.id} round ${round}`, "verdict", settled.cutShort ?? "the re-ask returned no usable JSON verdict"));
     }
   }
 

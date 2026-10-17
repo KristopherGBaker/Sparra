@@ -287,6 +287,7 @@ export function buildRunRolePayload(
         limitHit: r.limitHit, // present → provider limit/unavailability: retry/fall back, NOT a real fail
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
+        reaskCutShort: r.reaskCutShort, // present → the post-cap verdict re-ask recovered NOTHING (errors say why): the forced-fail verdict is not a grade
         // Fallback provenance: present when the run fell back from the requested backend/model.
         // backend/model above already carry the ACTUAL post-fallback identity — do not rename.
         fallbackFrom: r.fallbackFrom, // {backend, model?} of the requested role that hit a limit
@@ -341,6 +342,7 @@ export function buildRunRolePayload(
         emptyCompletion: r.emptyCompletion, // writer's report failed to emit but files changed → work LANDED: resume/accept, NOT a fail
         filesChanged: r.filesChanged, // writer telemetry: newly-changed path count (>0 → work landed)
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
+        reaskCutShort: r.reaskCutShort, // present → the post-cap report re-ask recovered NOTHING (errors say why): resume/accept, NOT a fail
         unitWorktree: r.unitWorktree, // persistent per-unit writer tree {name,dir,branch,created} — reuse next round / tear down on accept
         // Verify-gate advisory: present when the contract gates on configured verify commands but
         // self-verify is off → these commands were approval-blocked, claims may be "unverified".
@@ -448,7 +450,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
       maxBudgetUsd: z
         .number()
         .optional()
-        .describe("Per-call USD budget override for THIS run; overrides build.maxBudgetUsdPerItem. 0 = unlimited. Omit to use the config default."),
+        .describe("Per-call USD budget override for THIS run; overrides build.maxBudgetUsdPerItem. 0 = unlimited. Omit to use the config default. A post-cap report/verdict re-ask runs OUTSIDE this cap, bounded by build.reaskBudgetUsd (default 4; structurally output-capped on Claude, one unmetered turn on Codex; 0 = the cap is absolute, no re-ask) — size for cap + min(reaskBudgetUsd, cap); a re-ask that recovers nothing sets reaskCutShort."),
       maxTurns: z
         .number()
         .optional()

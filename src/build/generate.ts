@@ -15,7 +15,7 @@ import { readHoldout, assertNoHoldoutLeak, makeHoldoutReadDecider } from "./hold
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { deviationPolicy, selfVerifyGuidance } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
-import { reportReaskOverrides, reaskBudgetUsd } from "./jsonReask.ts";
+import { planReask, reaskCutShortLine, reportReaskOverrides, settleReask } from "./jsonReask.ts";
 import { changedFiles } from "../util/git.ts";
 import type { WorkItem } from "./types.ts";
 import type { RoleConfig } from "../config.ts";
@@ -188,21 +188,40 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
   const noJson = extractAllJson(res.resultText).length === 0;
   const turnCapNoReport = res.hitMaxTurns && !parsed && listChanges(workspaceDir).length > 0;
   const doReask = !parsed && (res.hitMaxTurns ? turnCapNoReport : noJson);
-  if (doReask && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)) {
+  // The TURN-CAP re-ask (shape a) runs outside the cap, so `planReask` bounds it before any resumed
+  // session: `off` (build.reaskBudgetUsd: 0) skips it silently, `skip` (spend can't be bounded) logs
+  // it as CUT SHORT, `run` carries the hard spend guard. The clean-end re-ask (b) is unchanged.
+  const wantReask = doReask && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd);
+  const plan =
+    wantReask && res.hitMaxTurns
+      ? planReask({
+          observedCostUsd: costUsd,
+          runCapUsd: itemBudget,
+          reaskCapUsd: ctx.config.build.reaskBudgetUsd,
+          backend: role.backend,
+          profile: res.spendProfile,
+        })
+      : undefined;
+  if (plan?.kind === "skip") warn(reaskCutShortLine(`Generator for ${item.id}`, "report", plan.reason));
+  if (wantReask && (!res.hitMaxTurns || plan?.kind === "run")) {
     warn(`Generator for ${item.id} returned no parseable report JSON — re-asking once for the JSON block.`);
-    const reaskBudget = reaskBudgetUsd(costUsd, itemBudget);
     const retry = await run({
       ...baseReq,
       ...reportReaskOverrides({
         role: `generator-${item.id}-reask`,
         sessionId: res.sessionId,
-        ...(res.hitMaxTurns ? { tightCap: { maxBudgetUsd: reaskBudget } } : {}),
+        ...(plan?.kind === "run" ? { tightCap: plan.tightCap } : {}),
       }),
     });
-    costUsd += costUsdOrZero(retry.costUsd);
+    // The re-ask's OWN spend — never a resumed session's carried-over total (see `reaskSpentUsd`).
+    const settled = settleReask(retry, costUsd);
+    costUsd += settled.spentUsd;
     tokens += retry.tokens;
     hitBudget ||= retry.hitBudget; // a re-ask that ALSO dies on budget still surfaces the death
-    parsed = extractJsonWhere<Report>(retry.resultText, isReport);
+    parsed = settled.cutShort && plan ? null : extractJsonWhere<Report>(retry.resultText, isReport);
+    if (plan && !parsed) {
+      warn(reaskCutShortLine(`Generator for ${item.id}`, "report", settled.cutShort ?? "the re-ask returned no usable report"));
+    }
   }
 
   const p = parsed ?? {};

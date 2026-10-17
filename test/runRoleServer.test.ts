@@ -65,6 +65,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       emptyCompletion: true, filesChanged: true, hitBudget: true, unitWorktree: true,
       fallbackFrom: true, sameModelGrade: true, verifyGateWarning: true, remapCount: true,
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true,
+      reaskCutShort: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -78,17 +79,18 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       degraded: true, deniedInputs: [{ tool: "Read", target: "/p/.sparra/briefs/u.md", reason: "denied" }],
       critiquePath: "/p/.sparra/critiques/role-run-contract-evaluator-x.critique.md",
       wipGapWarning: "unit worktree \"u1\" was branched from HEAD…",
+      reaskCutShort: true,
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
       "costUsd", "tokens", "errors", "limitHit", "noProgress", "hitMaxTurns", "emptyCompletion",
       "filesChanged", "hitBudget", "unitWorktree", "fallbackFrom", "verifyGateWarning", "remapCount",
-      "degraded", "deniedInputs", "critiquePath", "wipGapWarning",
+      "degraded", "deniedInputs", "critiquePath", "wipGapWarning", "reaskCutShort",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
-      "remapCount", "degraded", "deniedInputs",
+      "remapCount", "degraded", "deniedInputs", "reaskCutShort",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };

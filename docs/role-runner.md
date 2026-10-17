@@ -293,7 +293,8 @@ sparra eval . --eval-base HEAD~5 --baseline-command "npm test"
 `effort` (`low|medium|high|xhigh|max`)
 overrides the role's configured reasoning effort for that one call — handy to raise an
 adversarial pass (e.g. `xhigh`) without editing config. `maxBudgetUsd` overrides
-`build.maxBudgetUsdPerItem` for that one call (`0` = unlimited; omit to use the config cap).
+`build.maxBudgetUsdPerItem` for that one call (`0` = unlimited; omit to use the config cap; the
+post-cap re-ask runs outside it, bounded by `build.reaskBudgetUsd`).
 `maxTurns` overrides `build.maxTurnsPerSession` for that one call — pre-size a verify-heavy role
 instead of falling back to the config cap. **Unlike `maxBudgetUsd`, a `0` here is NOT an unlimited
 sentinel:** only a positive integer is honored; `0`/negative/fractional (an unbounded turn cap is a
@@ -470,8 +471,9 @@ report** (empty text, prose, or incidental/wrong-shape JSON — a properly-shape
 alone), the runner does the **same one-shot re-ask** it does for a budget-cap death: with
 `build.jsonReask` on it resumes the same session ONCE, tightly capped (1 turn, a model-aware budget
 derived from this session's own observed cost — `jsonReask.ts`'s `reaskBudgetUsd`, sized to cover
-one turn on an expensive model like opus, never exceeding the run's own cap — tightness comes from
-the 1-turn text-only pin, not the USD number)
+one turn on an expensive model like opus, never exceeding the run's own cap or
+`build.reaskBudgetUsd`, and on Claude **structurally enforced** by the spend guard — see *Re-ask cap
+semantics* below)
 and **text-only** (`tools: []`/`readOnly: true`/`permissionMode: "default"`/hooks cleared — tool-stripping
 is the write-block for Claude; plan mode was dropped because plan mode's own prompt induces a
 plan-file Write that the sandbox blocks, burning the single turn with no JSON emitted), with a report-only prompt (never the full brief). On a
@@ -496,6 +498,49 @@ usable verdict-shaped reply the recovered verdict is parsed into `result.verdict
 **stay set** (cap telemetry is never laundered). A failed/disabled re-ask, or a provider-limit death
 (resuming a limited session is futile — mirrors the generator rule), leaves today's **forced-fail
 "no verdict parsed" verdict** so the conductor can decide a full re-eval. Fires at most once.
+
+**Re-ask cap semantics.** Both re-asks run **outside** the per-call cap (`maxBudgetUsd` / `--budget`),
+authorized up to `min(build.reaskBudgetUsd, cap)` (knob default **4**), so the true per-call ceiling is
+`cap + min(reaskBudgetUsd, cap)` (`effectiveBudgetCeilingUsd`); `build.reaskBudgetUsd: 0` makes the cap
+absolute (no re-ask, exactly like `build.jsonReask: false`). **One turn alone does not bound spend** — a
+single resumed turn re-reads the dying session's whole context, and the SDK's `maxBudgetUsd` is only
+checked once spend accrues (field, 2026-10-17: a $5-capped fable eval's re-ask reported "$8.35
+(authorized ≤ $4.00)"), and a streamed token is already billed when it is seen. So on **Claude** the
+re-ask carries a **spend guard** (`AgentRequest.spendGuard`, `src/sdk/spendGuard.ts`) that bounds it
+**structurally, before the request is sent**:
+- **output** — every model request is capped at N tokens: `CLAUDE_CODE_MAX_OUTPUT_TOKENS=N` in
+  `Options.env` (merged over the inherited env — `Options.env` replaces it), which the bundled CLI sends
+  as `max_tokens = min(override, N)`, with `Options.thinking: { type: "disabled" }`;
+- **input** — billed at the full uncached price (`DISABLE_PROMPT_CACHING=1`) with no compaction call
+  (`DISABLE_COMPACT=1`, `DISABLE_AUTO_COMPACT=1`); the resumed context is bounded by the dying session's
+  last call (input + output) + the byte length of tool results appended after it + a 4k allowance;
+- **requests** — one turn may still make 6 (1 + 3 max-output-tokens recovery continuations, which
+  `maxTurns` does not gate, + a refusal retry + a thinking-only nudge); N is the largest cap whose
+  worst case over all 6 fits the authorization, and the re-ask is **skipped** (no session) when even a
+  1,024-token cap doesn't — or refused by the backend when the dying run left no billed usage to price it;
+- a mid-stream **watchdog** (output clamped to N, aborting between requests when another worst-case
+  request no longer fits) is **defense-in-depth only**.
+
+**Codex** reports no USD per call, so this overspend can't occur in Sparra's accounting: its re-ask runs
+as before — one text-only, read-only turn, **unmetered in USD** (bounded only by the single turn) —
+and `build.reaskBudgetUsd: 0` still skips it. `effectiveBudgetCeilingUsd` is therefore an upper bound
+**only on the structurally-capped Claude path**, modulo its pricing assumptions and the bundled CLI's
+semantics. Prices are inferred from the dying run's bill **without fixing the output/input ratio**:
+pᵢ(r) = C / (Ieq + r·O), and N must fit under both endpoints of the assumed range **r ∈ [3, 8]**
+(standard 5×, long-context 3.75×). Cache tokens are read at their lowest published multipliers
+(maximizing pᵢ), and a 2× long-context premium applies when a request's prompt can pass 200K.
+
+A re-ask that was skipped, aborted, killed by its own budget cap, or returned no usable block sets
+**`reaskCutShort: true`** on the result and the JSON envelope (MCP payload + `--json`) plus an `errors`
+line `… recovery CUT SHORT — … : <why>` — and never surfaces a recovered report/verdict or the
+"recovered … via a one-shot re-ask" line. A successful re-ask leaves it unset, and its recovery line
+quotes the re-ask's **own** spend: a resumed session's `total_cost_usd` "continues from the total its
+transcript saved" (installed `sdk.d.ts`), so the runner subtracts that carried total (decided by the
+guard's streamed estimate) before quoting it or adding it to `costUsd`. **Residuals:** the assumed
+pricing range (output/input ratio in [3, 8], cache multipliers ≥ write 1.25× / read 0.1×, long-context
+premium ≤ 2×) and the bundled CLI's request count / env semantics — a model priced outside that range,
+or a CLI that changes them, can break the bound (the recovery line then says the spend went OVER its authorization rather than quoting a
+ceiling it broke); an aborted session has no billed total, so its spend is the watchdog's estimate.
 
 **Keep-alive over MCP.** An MCP client aborts a tool call that sends nothing for its idle window
 (observed: `sent no response or progress for 1800s`), and the runs that go quiet are the
@@ -552,7 +597,8 @@ sparra role run --kind evaluator --backend codex \
 Flags: `--kind` (generator | contract-generator | contract-evaluator | evaluator |
 reviewer), `--backend`, `--model`, `--effort <low|medium|high|xhigh|max>`, `--brief <file>` |
 `--brief-text "…"`, `--contract <file>`, `--holdout <file>`, `--workspace <dir>`, `--out <file>`,
-`--budget <usd>` (overrides `build.maxBudgetUsdPerItem` for this run; `0` = unlimited),
+`--budget <usd>` (overrides `build.maxBudgetUsdPerItem` for this run; `0` = unlimited; a post-cap
+re-ask runs outside it, bounded by `build.reaskBudgetUsd` — see *Re-ask cap semantics*),
 `--max-turns <n>` (overrides `build.maxTurnsPerSession` for this run — a positive integer only;
 `0`, negative, fractional, or non-numeric falls back to the config default, unlike `--budget`'s
 `0` = unlimited, since an unbounded turn cap is a footgun),

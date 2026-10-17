@@ -17,6 +17,9 @@ Two backends ship today:
 | Skills | native (scoped local plugin) | `SKILL.md` inlined into input |
 | Env injection | `Options.env` | `CodexOptions.env` |
 | Cost | USD + tokens | tokens |
+| Spend guard (`spendGuard`) | ✓ — structural: per-request output cap via `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `Options.thinking` disabled, `DISABLE_PROMPT_CACHING`/`DISABLE_COMPACT`, refused pre-turn when no useful cap fits; a partial-message watchdog (`includePartialMessages` + `Options.abortController`) as defense-in-depth | — (no USD reported): a guarded request is refused; Codex re-asks run unguarded and **unmetered in USD** (one text-only turn) |
+
+`spendGuard` is what bounds the post-cap re-ask (`build.reaskBudgetUsd`): the SDK's `maxBudgetUsd` stops a query only once spend accrues, so one long resumed turn can overrun it. A Claude result also carries a `spendProfile` (the last main-loop call's context + a USD/token price derived from its billed `modelUsage`) for a later guarded resume, and a guarded result carries `streamedCostUsd` (the guard's own estimate — unlike `total_cost_usd`, which on a resumed session "continues from the total its transcript saved"). See [configuration](configuration.md#notes-on-a-few-knobs). A third-party backend that omits the capability is treated as unsupported.
 
 The Codex SDK is **optional**: install only if you use it — `npm i @openai/codex-sdk` plus the `codex` CLI on PATH (auth comes from `~/.codex`). Absent, the backend no-ops with a clear message; the rest of the harness runs fine.
 

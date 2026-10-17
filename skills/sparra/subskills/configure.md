@@ -89,7 +89,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   covering those seams (plus a listing of the files) over a blind head-slice of the map. Paths only —
   no file bodies. Omitted → the head-slice (unchanged). Editable in `items.json`. See `docs/build-loop.md`.
 - **`build.maxBudgetUsdPerItem` / `maxTokensPerItem` / `zeroCostTokenCap`** — per-item caps (the USD
-  cap is **pre-re-ask**: a capped run may add one ≤ $4 recovery turn — size for `cap + min($4, cap)`);
+  cap is **pre-re-ask**: a capped run may add one recovery turn bounded by `build.reaskBudgetUsd`
+  (default 4, structurally on Claude, unmetered on Codex; `0` = absolute cap, no re-ask) — size for `cap + min(reaskBudgetUsd, cap)`);
   crossing USD/tokens halts the item `BUDGET_EXCEEDED`; the build proceeds unless a run cap also
   tripped. `0` = no cap.
   `zeroCostTokenCap` applies only when the USD cap is active, cost reports zero/unknown, and

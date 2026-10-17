@@ -49,6 +49,69 @@ export interface BackendCapabilities {
   skills: boolean;
   /** What cost figure the backend reports. */
   cost: "usd" | "tokens" | "none";
+  /**
+   * Honors `AgentRequest.spendGuard`: refuses the request before any model call when its worst case
+   * can't fit the limit (or it can't be priced), and otherwise enforces the guard's per-call output
+   * cap + full-price input structurally (Claude: `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, thinking disabled,
+   * prompt caching and compaction off), with a mid-stream watchdog as defense-in-depth. A backend
+   * without it must refuse a guarded request. Optional so an existing third-party backend degrades
+   * to "unsupported" (absent = false).
+   */
+  spendGuard?: boolean;
+}
+
+/**
+ * What a later, bounded resume of this session needs to price itself — derived from the run's own
+ * billed usage, so there is no hard-coded price table to rot. Claude only today.
+ */
+export interface SpendProfile {
+  /** Tokens the resumed turn re-reads: the LAST model call's full input (uncached + cache-write +
+   *  cache-read) plus that call's output, which becomes input on resume. */
+  lastContextTokens: number;
+  /** Upper bound (tokens) on what the session appended AFTER that last call (tool results): their
+   *  UTF-8 byte length, since a token is never shorter than a byte. 0/absent when nothing followed. */
+  trailingInputTokensUpper?: number;
+  /** This run's BILLED totals per model (`ModelUsage.costUSD` + its token counts). The price is NOT
+   *  pinned to one output/input ratio: `src/sdk/spendGuard.ts` infers it under every ratio in a
+   *  conservative range and bounds the re-ask by the worst case. */
+  billing: ModelBilling[];
+}
+
+/** One model's billed totals from a result's `modelUsage`. */
+export interface ModelBilling {
+  costUsd: number;
+  inputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+}
+
+/**
+ * A hard spend bound on ONE request, fixed STRUCTURALLY before it is sent. The Claude SDK's own
+ * `maxBudgetUsd` is checked once spend accrues, so a single long turn can overrun it; a guarded
+ * request instead carries a per-call output cap sized so the worst case fits (`src/sdk/spendGuard.ts`).
+ */
+export interface SpendGuard {
+  /** The run must not spend more than this (USD). */
+  limitUsd: number;
+  /** Pricing for the run (normally the profile of the session being resumed). Absent → the backend
+   *  cannot price the run and refuses it without starting a session. */
+  profile?: SpendProfile;
+  /** Per-model-call output cap N chosen so `worstCaseReaskUsd(profile, N) ≤ limitUsd`. The Claude
+   *  backend sends it as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` with thinking disabled; absent/too small →
+   *  refused. */
+  maxOutputTokens?: number;
+}
+
+/** Why a backend stopped a guarded request (`AgentResult.spendGuardStop`). */
+export interface SpendGuardStop {
+  /** `unsupported`: the backend can't guard spend · `unpriced`: no profile to price it ·
+   *  `preflight`: the estimate exceeded the limit, no session started · `aborted`: the streamed
+   *  estimate reached the limit and the session was aborted mid-turn. */
+  reason: "unsupported" | "unpriced" | "preflight" | "aborted";
+  /** The estimate that tripped it (USD), when there was one. */
+  estimatedUsd?: number;
+  limitUsd: number;
 }
 
 /**
@@ -133,6 +196,10 @@ export interface AgentRequest {
   maxBudgetUsd?: number;
   /** Per-task token ceiling — the portable budget lever (Codex reports tokens, not USD). */
   maxTokens?: number;
+  /** Hard spend bound for THIS request (structural output cap + pre-flight refusal; a mid-stream
+   *  watchdog as defense-in-depth). Only a backend whose
+   *  `capabilities.spendGuard` is true honors it; any other refuses the request. */
+  spendGuard?: SpendGuard;
 
   resume?: string;
   /** Which backend to run on (default "claude"). */
@@ -184,6 +251,13 @@ export interface AgentResult {
    * distinguishable from a silent empty completion (whose work may have landed on disk).
    */
   emptyCompletion?: boolean;
+  /** Pricing a later bounded resume of this session can use (absent when the backend can't derive it). */
+  spendProfile?: SpendProfile;
+  /** The backend's own estimate of THIS request's spend from streamed usage — set on a guarded
+   *  request. Unlike `costUsd` it never includes totals a resumed transcript carried over. */
+  streamedCostUsd?: number;
+  /** Present when a `spendGuard` refused or aborted the request. */
+  spendGuardStop?: SpendGuardStop;
   errors: string[];
   tracePath: string;
 }

@@ -2,6 +2,7 @@ import { color, detail } from "../../util/log.ts";
 import { extractJson } from "../../util/extract.ts";
 import { inlineSkillsBlock } from "../skills.ts";
 import { TraceWriter } from "../trace.ts";
+import { describeSpendGuardStop } from "../spendGuard.ts";
 import {
   registerBackend,
   type AgentBackend,
@@ -32,9 +33,29 @@ class CodexBackend implements AgentBackend {
     sandbox: true,
     skills: false, // no native skill loading; SKILL.md is inlined into the input instead
     cost: "tokens", // Codex reports tokens, not USD
+    // No USD pricing and no usage before `turn.completed` → a single turn's spend can't be bounded.
+    spendGuard: false,
   };
 
   async runTask(req: AgentRequest): Promise<AgentResult> {
+    // A spend-guarded request is refused, never run unbounded (callers already skip on the capability).
+    if (req.spendGuard) {
+      const stop = { reason: "unsupported" as const, limitUsd: req.spendGuard.limitUsd };
+      return {
+        ok: false,
+        subtype: "spend_guard_refused",
+        resultText: "",
+        sessionId: "",
+        costUsd: 0,
+        tokens: 0,
+        numTurns: 0,
+        hitMaxTurns: false,
+        hitBudget: false,
+        spendGuardStop: stop,
+        errors: [`spend guard: ${describeSpendGuardStop(stop)}`],
+        tracePath: "",
+      };
+    }
     const sandboxMode = codexSandboxMode(req);
     // Codex's SDK has no system-prompt channel — the input string is the only one. Fold the
     // role's system prompt (and any inlined skills) in ahead of the task, or it's lost.
