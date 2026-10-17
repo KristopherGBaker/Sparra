@@ -9,7 +9,10 @@ import type { RoleRun } from '../types'
 //    HOLDOUT.md / HOLDOUT.frozen.md or an evaluator's trace dir
 //    (`role-run-evaluator-*`). Sparra's
 //    runner enforces this for ROLE sessions; the skill only asks the HOST to
-//    behave. This makes the host side code, not prose. Bash is best-effort.
+//    behave. This makes the host side code, not prose. Bash is best-effort: a command naming a
+//    holdout file is denied unless the WHOLE line is one `echo`/`printf` writing the name as
+//    literal data into the repo-root `.gitignore` / `.git/info/exclude`; a file reader given a
+//    glob that could expand to a holdout is denied too.
 // 2. Independence alarm: a run_role evaluator result with sameModelGrade /
 //    fallbackFrom (or an evaluator matching its unit's generator) gets a
 //    toast, a status line and a model-facing note — a same-model PASS is not
@@ -64,22 +67,438 @@ export const globMatches = (glob: string, name: string) => {
  * Strip the one legitimate holdout mention in a command: passing its PATH to
  * Sparra's runner (`sparra role run … --holdout <path>` / `"holdoutPath": …`).
  */
-export const stripHoldoutArgs = (cmd: string) =>
+export const stripHoldoutArgs = (cmd: string, placeholder = '<path>') =>
   cmd
-    .replace(/--holdout(=|\s+)("[^"]*"|'[^']*'|\S+)/g, '--holdout <path>')
-    .replace(/"holdoutPath"\s*:\s*"[^"]*"/g, '"holdoutPath":"<path>"')
+    .replace(/--holdout(=|\s+)("[^"]*"|'[^']*'|\S+)/g, `--holdout ${placeholder}`)
+    .replace(/"holdoutPath"\s*:\s*"[^"]*"/g, `"holdoutPath":"${placeholder}"`)
+
+// ------------------------------------------------- ignore-file carve-out
+
+type Redir = { op: string; target: string; pat: string }
+/** `pats[i]` is `words[i]` as a glob: quoted/escaped glob metacharacters are `\`-escaped. */
+type Simple = { words: string[]; pats: string[]; redirs: Redir[]; next: string }
+
+/** A literal (quoted or escaped) run of text, as glob-pattern text. */
+const literalPat = (s: string) => s.replace(/[*?[\]{}\\]/g, '\\$&')
+
+/**
+ * Split a shell line into simple commands (words, redirections, the operator that follows) with
+ * quotes resolved. Returns undefined for anything this check will not reason about — command or
+ * process substitution, `$'…'`, heredocs/herestrings, an unterminated quote, a dangling operator.
+ */
+export function simpleCommands(line: string): Simple[] | undefined {
+  const out: Simple[] = []
+  let cur: Simple = { words: [], pats: [], redirs: [], next: '' }
+  let word: string | undefined
+  let pat = ''
+  let pending: string | undefined // a redirection operator waiting for its target word
+  let closed = false // the last token was `)`: an operator after it joins the group to what follows
+  const add = (text: string, asPat: string) => {
+    word = (word ?? '') + text
+    pat += asPat
+    closed = false
+  }
+  const endWord = () => {
+    if (word === undefined) return
+    if (pending !== undefined) cur.redirs.push({ op: pending, target: word, pat })
+    else {
+      cur.words.push(word)
+      cur.pats.push(pat)
+    }
+    pending = undefined
+    word = undefined
+    pat = ''
+  }
+  const endCmd = (op: string): boolean => {
+    endWord()
+    if (pending !== undefined) return false
+    if (cur.words.length || cur.redirs.length) {
+      out.push({ ...cur, next: op })
+      cur = { words: [], pats: [], redirs: [], next: '' }
+      return true
+    }
+    const prev = out[out.length - 1]
+    if (closed && prev && op) {
+      prev.next = op // `(…) && x`, `(…) | x`
+      closed = false
+      return true
+    }
+    return op === ';' || op === '' // a lone separator or the end is fine; `&& &&` or a leading `|` is not
+  }
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    const nx = line[i + 1] ?? ''
+    if (ch === "'") {
+      const j = line.indexOf("'", i + 1)
+      if (j < 0) return undefined
+      add(line.slice(i + 1, j), literalPat(line.slice(i + 1, j)))
+      i = j
+    } else if (ch === '"') {
+      let s = ''
+      let j = i + 1
+      for (; j < line.length && line[j] !== '"'; j++) {
+        const d = line[j]!
+        const n = line[j + 1] ?? ''
+        if (d === '`' || (d === '$' && /[({]/.test(n))) return undefined
+        if (d === '\\') {
+          if (!n) return undefined
+          s += /["\\$`]/.test(n) ? n : d + n
+          j++
+        } else s += d
+      }
+      if (j >= line.length) return undefined
+      add(s, literalPat(s))
+      i = j
+    } else if (ch === '\\') {
+      if (!nx) return undefined
+      if (nx !== '\n') add(nx, literalPat(nx))
+      i++
+    } else if (ch === '`' || (ch === '$' && /['"({]/.test(nx))) {
+      return undefined
+    } else if (ch === ' ' || ch === '\t') {
+      endWord()
+    } else if (ch === '#' && word === undefined) {
+      const j = line.indexOf('\n', i)
+      i = j < 0 ? line.length : j - 1
+    } else if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') {
+      // a subshell / group boundary separates commands like `;` does: `(cat H*)` runs `cat H*`
+      if (!endCmd(';')) return undefined
+      closed = ch === ')'
+    } else if (ch === '|') {
+      const op = nx === '|' ? '||' : nx === '&' ? '|&' : '|'
+      if (!endCmd(op)) return undefined
+      if (op.length > 1) i++
+    } else if (ch === '&' && nx !== '>') {
+      const op = nx === '&' ? '&&' : '&'
+      if (!endCmd(op)) return undefined
+      if (op === '&&') i++
+    } else if (ch === '&' || ch === '>' || ch === '<') {
+      // a redirection: `>` `>>` `>|` `>&` `<` `<&` `&>` `&>>`, optionally fd-prefixed (`2>`)
+      if (nx === '(' || (ch === '<' && (nx === '<' || nx === '>'))) return undefined
+      let op: string = ch
+      if (ch === '&') {
+        op = line[i + 2] === '>' ? '&>>' : '&>'
+        i += op.length - 1
+      } else if (nx === '>' || nx === '|' || nx === '&') {
+        op += nx
+        i++
+      }
+      if (word !== undefined && /^\d+$/.test(word)) {
+        op = word + op
+        word = undefined
+        pat = ''
+      }
+      endWord()
+      if (pending !== undefined) return undefined
+      pending = op
+    } else {
+      add(ch, ch)
+    }
+  }
+  return endCmd('') ? out : undefined
+}
+
+const IGNORE_FILES = new Set(['.gitignore', './.gitignore', '.git/info/exclude', './.git/info/exclude'])
+const MENTION_G = new RegExp(HOLDOUT_MENTION.source, 'gi')
+const mentions = (s: string) => (s.match(MENTION_G) ?? []).length
+
+/**
+ * True when the WHOLE command is one allowed write: a single `echo`/`printf` whose only
+ * destination is exactly the repo-root `.gitignore` or `.git/info/exclude` (via `>`/`>>`, or
+ * `| tee [-a] <that file>`), and every holdout filename in it is that command's literal data.
+ * Fail-closed: any other segment (`&&`, `||`, `;`, a newline, a further pipe, `&`), substitution,
+ * a subshell, a heredoc, a prefix destination such as `.gitignore.evil` or an extra operand
+ * returns false, and the caller runs the ordinary check over the whole line.
+ */
+export function writesHoldoutNameToIgnoreFileOnly(cmd: string): boolean {
+  const cmds = simpleCommands(cmd)
+  if (!cmds || cmds.length === 0 || cmds.length > 2) return false
+  const [data, tee] = cmds as [Simple, Simple | undefined]
+  const last = tee ?? data
+  if (last.next !== '' && last.next !== ';') return false // only a trailing `;`/newline may follow
+  if (data.words[0] !== 'echo' && data.words[0] !== 'printf') return false
+  if (tee) {
+    const dests = tee.words.slice(1).filter(a => a !== '-a' && a !== '--append')
+    if (data.next !== '|' || data.redirs.length || tee.words[0] !== 'tee' || tee.redirs.length) return false
+    if (!dests.length || !dests.every(a => IGNORE_FILES.has(a))) return false
+  } else if (!data.redirs.length || !data.redirs.every(r => (r.op === '>' || r.op === '>>') && IGNORE_FILES.has(r.target))) {
+    return false
+  }
+  // Destinations are ignore files, so every tokenized name is data; a raw surplus is a comment.
+  const n = mentions(data.words.join('\n'))
+  return n > 0 && mentions(cmd) <= n
+}
+
+/** A holdout filename in the raw text, or once quotes/escapes are resolved (`'HOLD'OUT.md`). */
+function namesHoldout(cmd: string): boolean {
+  if (HOLDOUT_MENTION.test(cmd)) return true
+  const cmds = simpleCommands(cmd)
+  return !!cmds?.some(c => [...c.words, ...c.redirs.map(r => r.target)].some(w => HOLDOUT_MENTION.test(w)))
+}
+
+// ------------------------------------------------ glob reads (best effort)
+
+/**
+ * Commands whose file operands are read (or copied, archived, hashed). Best effort, not exhaustive.
+ * Interpreters (`python`, `node`, …) are left out: their operands are script arguments, and what a
+ * script opens is out of reach of a shell check.
+ */
+const READERS = new Set(
+  (
+    'cat tac nl head tail less more most bat batcat view vi vim nvim nano emacs ed ex sed awk gawk mawk nawk ' +
+    'grep egrep fgrep zgrep rg ag ack cp mv scp rsync install ' +
+    'tar zip gzip gunzip zcat bzip2 bzcat xz xzcat zstd 7z xxd od hexdump strings base64 base32 wc sort uniq ' +
+    'cut paste join diff cmp comm sdiff fold fmt pr iconv tee jq yq column split csplit shuf rev ' +
+    'md5 md5sum sha1sum sha256sum sha512sum shasum cksum b2sum openssl gpg source'
+  ).split(' '),
+)
+/** Shells whose `-c <string>` is itself a command line; checked recursively, like `eval`. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'fish'])
+/** Words that precede the command that actually runs, with the flags that take a value. */
+const WRAPPERS = new Map<string, string[]>([
+  ['sudo', ['-u', '-g', '-C', '-p', '-h', '-U']],
+  ['doas', ['-u', '-C']],
+  ['env', ['-u', '-C', '-S']],
+  ['command', []],
+  ['builtin', []],
+  ['exec', ['-a']],
+  ['nice', ['-n']],
+  ['nohup', []],
+  ['stdbuf', ['-i', '-o', '-e']],
+  ['timeout', ['-s', '-k']],
+  ['caffeinate', ['-t', '-w']],
+  ['time', []],
+])
+const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '!', '{', '}', '[[', ']]'])
+const XARGS_VALUE_FLAGS = new Set(['-I', '-i', '-n', '-L', '-l', '-P', '-d', '-E', '-e', '-s', '-a', '-R', '-S', '-J'])
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir'])
+const NESTED_DEPTH = 3
+const HOLDOUT_FILES = ['HOLDOUT.md', 'HOLDOUT.frozen.md']
+const HOLDOUT_DIRS = ['.sparra', 'frozen']
+const FIND_PATTERN_FLAGS = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename'])
+
+/**
+ * One path segment of a shell glob as a regex — `*`, `?`, `[…]`/`[!…]`, `{a,b}` — or undefined
+ * when it has no live (unescaped) glob metacharacter. Case-insensitive: the default macOS
+ * filesystem is, so `h*` reaches `HOLDOUT.md` there.
+ */
+export function globSegmentRegex(seg: string): RegExp | undefined {
+  let re = ''
+  let live = false
+  let depth = 0
+  const braces = (seg.replace(/\\./g, '').match(/\{/g) ?? []).length === (seg.replace(/\\./g, '').match(/\}/g) ?? []).length
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!
+    if (ch === '\\') {
+      re += (seg[i + 1] ?? '').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+      i++
+    } else if (ch === '*') {
+      re += '.*'
+      live = true
+    } else if (ch === '?') {
+      re += '.'
+      live = true
+    } else if (ch === '[') {
+      const end = seg.indexOf(']', i + 2)
+      if (end < 0) {
+        re += '\\['
+        continue
+      }
+      const body = seg.slice(i + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\')
+      re += `[${body}]`
+      live = true
+      i = end
+    } else if (ch === '{' && braces) {
+      re += '(?:'
+      depth++
+      live = true
+    } else if (ch === '}' && braces && depth > 0) {
+      re += ')'
+      depth--
+    } else if (ch === ',' && depth > 0) {
+      re += '|'
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    }
+  }
+  if (!live) return undefined
+  try {
+    return new RegExp(`^${re}$`, 'i')
+  } catch {
+    return /^/ // an unparseable pattern: assume it could match
+  }
+}
+
+/** Where a holdout (or a dir holding one) sits, relative to the project root, as path segments. */
+const HOLDOUT_TARGETS: string[][] = [[], ['.sparra'], ['.sparra', 'frozen'], ['frozen']].flatMap(dir => [
+  ...HOLDOUT_FILES.map(f => [...dir, f]),
+  ...(dir.length ? [dir] : []),
+])
+
+/** Does one glob path segment match one name? A glob never matches a leading dot it does not spell. */
+function segmentMatches(seg: string, name: string): boolean {
+  const re = globSegmentRegex(seg)
+  if (!re) return seg.replace(/\\(.)/g, '$1').toLowerCase() === name.toLowerCase()
+  if (name.startsWith('.') && !seg.startsWith('.') && !seg.startsWith('\\.')) return false
+  return re.test(name)
+}
+
+function segmentsMatch(segs: string[], target: string[]): boolean {
+  const [s, ...rest] = segs
+  if (s === undefined) return target.length === 0
+  if (s === '**') return target.some((_, i) => segmentsMatch(rest, target.slice(i))) || segmentsMatch(rest, [])
+  const [t, ...tail] = target
+  return t !== undefined && segmentMatches(s, t) && segmentsMatch(rest, tail)
+}
+
+/**
+ * Could this glob operand expand to a holdout file, or to a dir holding one? Relative patterns are
+ * matched against the holdout spots under the project root (`./` ignored), so `docs/*.md` is fine
+ * and `H*`, `./HOLDOUT.*`, `.sparra/*`, `.s*` are not. A pattern anchored elsewhere (`/…`, `~…`,
+ * `..`) whose last segment could match a holdout name is treated as reaching one.
+ */
+export function globCouldReachHoldout(pattern: string): boolean {
+  const segs = pattern.split('/').filter(s => s && s !== '.')
+  if (!segs.some(s => globSegmentRegex(s))) return false // a literal path: the name checks cover it
+  const anchoredElsewhere = pattern.startsWith('/') || pattern.startsWith('~') || segs.includes('..')
+  if (anchoredElsewhere) {
+    const last = segs[segs.length - 1] ?? ''
+    return [...HOLDOUT_FILES, ...HOLDOUT_DIRS].some(n => segmentMatches(last, n))
+  }
+  return HOLDOUT_TARGETS.some(t => segmentsMatch(segs, t))
+}
+
+/** Index of the word that actually runs — past `VAR=x`, shell keywords and wrappers — or -1. */
+export function commandIndex(words: string[], from = 0): number {
+  let i = from
+  while (i < words.length) {
+    const w = words[i]!
+    const wrapper = WRAPPERS.get(basename(w))
+    if (/^[A-Za-z_]\w*=/.test(w) || KEYWORDS.has(w)) i++
+    else if (wrapper) {
+      i++
+      while (i < words.length && words[i]!.startsWith('-')) i += wrapper.includes(words[i]!) ? 2 : 1
+      if (basename(w) === 'timeout' && i < words.length) i++ // the duration
+    } else return i
+  }
+  return -1
+}
+
+/** The command a simple command runs (`.` in command position is `source`), and where it sits. */
+function runs(words: string[], from = 0): { name: string; at: number } | undefined {
+  const at = commandIndex(words, from)
+  if (at < 0) return undefined
+  return { name: words[at] === '.' ? 'source' : basename(words[at]!), at }
+}
+
+/** For `xargs [flags] <cmd> …`: what xargs runs, and where. */
+function xargsTarget(words: string[], at: number): { name: string; at: number } | undefined {
+  let i = at + 1
+  while (i < words.length && words[i]!.startsWith('-')) i += XARGS_VALUE_FLAGS.has(words[i]!) ? 2 : 1
+  return runs(words, i)
+}
+
+/** A command reached through `xargs` or `find -exec` that reads its (name) arguments. */
+const readsNames = (t: { name: string } | undefined) => !!t && (READERS.has(t.name) || SHELLS.has(t.name))
+
+/** The globs a simple command carries: its operands, and find's own (even quoted) name patterns. */
+const globsOf = (c: Simple, from: number) => [
+  ...c.pats.slice(from),
+  ...c.words.filter((_, i) => i > from && FIND_PATTERN_FLAGS.has(c.words[i - 1] ?? '')),
+]
+
+/** The command-line string a shell `-c` or `eval` runs, if this simple command is one. */
+export function nestedScript(c: Simple): string | undefined {
+  const r = runs(c.words)
+  if (!r) return undefined
+  if (r.name === 'eval') return c.words.slice(r.at + 1).join(' ')
+  if (!SHELLS.has(r.name)) return undefined
+  const flag = c.words.findIndex((w, i) => i > r.at && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))
+  return flag < 0 ? undefined : (c.words[flag + 1] ?? '')
+}
+
+/** Does this one simple command read a glob operand (or `<` redirect) that could reach a holdout? */
+function segmentGlobsHoldout(c: Simple): boolean {
+  // `< H*` feeds a holdout to whatever runs (`while read …; done < H*`), reader or not
+  if (c.redirs.some(r => r.op.includes('<') && globCouldReachHoldout(r.pat))) return true
+  const r = runs(c.words)
+  if (!r) return false
+  // A shell reads its operands too: a script file, or the `$1…` of a `-c` string (`sh -c 'cat $1' _ H*`).
+  if (READERS.has(r.name) || SHELLS.has(r.name)) return globsOf(c, r.at + 1).some(globCouldReachHoldout)
+  if (r.name === 'xargs') {
+    const t = xargsTarget(c.words, r.at)
+    return readsNames(t) && globsOf(c, t!.at + 1).some(globCouldReachHoldout)
+  }
+  if (r.name === 'find') {
+    const exec = c.words.findIndex((w, i) => i > r.at && FIND_EXEC.has(w))
+    return exec > 0 && readsNames(runs(c.words, exec + 1)) && globsOf(c, r.at + 1).some(globCouldReachHoldout)
+  }
+  return false
+}
+
+/**
+ * Why this line reads a holdout through a glob, per simple command: a reader whose OWN operand or
+ * `<` redirect could expand to one; a pipeline that hands such names to `xargs <reader>`; a
+ * `for … in <glob>` loop whose body runs a reader; a shell `-c` / `eval` string, re-checked whole
+ * (to depth 3). An unparseable line (substitution, heredoc) is tokenized roughly, quotes ignored,
+ * and denied when it runs a reader or a shell and carries such a glob.
+ */
+function globReadReason(cmd: string, depth: number): string | undefined {
+  const reason = 'the command reads a glob that could expand to a holdout file — name the files you mean'
+  const cmds = simpleCommands(cmd)
+  if (!cmds) {
+    const toks = cmd.split(/[\s;&|<>()`$"']+/).filter(Boolean)
+    const runsSomething = toks.some(t => READERS.has(basename(t)) || SHELLS.has(basename(t)) || t === 'eval')
+    return runsSomething && toks.some(globCouldReachHoldout) ? reason : undefined
+  }
+  let feed = false // an earlier command of this pipeline globs toward a holdout
+  let loop = false // a `for … in <glob>` toward a holdout precedes
+  for (const c of cmds) {
+    const script = nestedScript(c)
+    if (script !== undefined) {
+      const inner =
+        depth >= NESTED_DEPTH
+          ? namesHoldout(script) || script.split(/\s+/).some(globCouldReachHoldout)
+            ? 'it nests shells too deep to check and names or globs toward a holdout'
+            : undefined
+          : bashHoldoutReason(script, depth + 1)
+      if (inner) return `a nested shell string: ${inner}`
+    }
+    if (segmentGlobsHoldout(c)) return reason
+    const r = runs(c.words)
+    if (feed && r?.name === 'xargs' && readsNames(xargsTarget(c.words, r.at))) return reason
+    if (loop && r && READERS.has(r.name)) return reason
+    if (c.words[0] === 'for' && c.words[2] === 'in' && c.pats.slice(3).some(globCouldReachHoldout)) loop = true
+    const globs = globsOf(c, 0).some(globCouldReachHoldout)
+    feed = c.next === '|' || c.next === '|&' ? feed || globs : false
+  }
+  return undefined
+}
 
 /** Recursive search / glob-dump operands that sweep a holdout-bearing dir whole. */
 const SWEEP_TOOL = /(^|[;&|(\s])(rg|ag|ack|grep\s+-[a-zA-Z]*[rR]|cat|head|tail|less|more|bat)\b/
 const SWEEP_OPERAND = /(^|\s|=|['"])(\S*\/)?\.sparra(\/frozen)?\/?(\*\S*)?(['"]|\s|$)/
+/** Copiers / archivers, judged per simple command: `cp -r .sparra /tmp` carries the holdout out. */
+const COPY_TOOLS = new Set(['cp', 'mv', 'rsync', 'scp', 'tar', 'zip', '7z', 'ditto'])
+
+const copiesSparraWhole = (cmd: string) =>
+  !!simpleCommands(cmd)?.some(c => {
+    const r = runs(c.words)
+    return !!r && COPY_TOOLS.has(r.name) && SWEEP_OPERAND.test(` ${c.words.slice(r.at + 1).join(' ')} `)
+  })
 
 /** Evaluator traces are holdout-bearing (Sparra omits their traceDir from the envelope). */
 const EVAL_TRACE = /(^|\/)role-run-evaluator-[^/\s]*/
 
-export function bashHoldoutReason(cmd: string): string | undefined {
+/** @param depth how deep inside shell `-c` / `eval` strings this line sits (bounded). */
+export function bashHoldoutReason(cmd: string, depth = 0): string | undefined {
   const c = stripHoldoutArgs(cmd)
-  if (HOLDOUT_MENTION.test(c)) return 'the command names a holdout file'
-  if (SWEEP_TOOL.test(c) && SWEEP_OPERAND.test(c))
+  const neutral = stripHoldoutArgs(cmd, 'PATH') // tokenizable: no `<path>` placeholder
+  // Naming one is a read unless the whole line only writes the name into a git ignore file.
+  if (namesHoldout(neutral) && !writesHoldoutNameToIgnoreFileOnly(neutral)) return 'the command names a holdout file'
+  const glob = globReadReason(neutral, depth)
+  if (glob) return glob
+  if ((SWEEP_TOOL.test(c) && SWEEP_OPERAND.test(c)) || copiesSparraWhole(neutral))
     return 'the command sweeps `.sparra/` (or `.sparra/frozen/`) whole, which holds the holdout — target a subdir such as `.sparra/verdicts/`'
   // A path into the trace, not prose that names the pattern (docs, commit messages).
   if (/traces\/role-run-evaluator-/.test(c)) return 'the command touches an evaluator trace dir'

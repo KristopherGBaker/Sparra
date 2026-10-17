@@ -1,18 +1,23 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { idleUnits, judgeGit, lintBrief, lintKindOf, unitKey, unitOf } from '../hooks/register'
+import { idleUnits, judgeGit, lintBrief, lintKindOf, parseMaxConcurrentRoles, unitKey, unitOf, unitsOf } from '../hooks/register'
 
 const RUN_ROLE = 'mcp__sparra-run__run_role'
 const why = (r: { deny?: string; isError?: boolean; text?: string }) => r.deny ?? (r.isError ? r.text : undefined)
 
 type Agent = { id: string; description: string; type: string; status: 'running' | 'completed' }
 
-function base(on: On, opts: { agents?: Agent[] } = {}) {
+/** `config`: the text of the project's .sparra/config.yaml; undefined → the file cannot be read. */
+function base(on: On, opts: { agents?: Agent[]; config?: string } = {}) {
   on('session.root', () => ({ value: '/proj' }))
   on('session.cwd', () => ({ value: '/proj' }))
   on('clock.now', () => ({ value: Date.parse('2026-10-09T12:00:00Z') }))
   on('fs.exists', () => ({ value: false }))
+  on('fs.read', (_$, e) => {
+    if (opts.config === undefined || e.path !== '/proj/.sparra/config.yaml') throw new Error('ENOENT')
+    return { value: opts.config }
+  })
   on('agent.list', () => ({ value: opts.agents ?? [] }))
   on('ui.toast', () => ({ value: undefined }))
 }
@@ -101,6 +106,155 @@ describe('tripwire', () => {
     await $.tool.call({ tool: RUN_ROLE, roleKind: 'evaluator', unitWorktree: 'u2-deps' })
     const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1', subagent_type: 'sparra:sparra-role' })
     expect((r.context ?? []).join('\n')).toMatch(/U2/)
+  })
+})
+
+describe('declared concurrency bound', () => {
+  const bound = (n: string | number) => `build:\n  maxRoundsPerItem: 3\nconduct:\n  brain: hybrid\n  maxConcurrentRoles: ${n}  # strictly serial\nreflect:\n  x: 1\n`
+  const role = (id: string, unit: string): Agent => ({ id, description: `${unit} gen`, type: 'sparra:sparra-role', status: 'running' })
+
+  /** U2 is known and idle; one sparra-role worker is launched for U1. Returns the tripwire notes. */
+  async function launch(
+    call: (c: Record<string, unknown>) => Promise<{ context?: readonly string[] }>,
+    on: On,
+    opts: { agents?: Agent[]; config?: string },
+  ) {
+    base(on, opts)
+    on('tool.call', () => ({ result: { content: [] }, text: 'launched' }))
+    await call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u2-deps' })
+    const r = await call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    return (r.context ?? []).join('\n')
+  }
+
+  test('pure: parseMaxConcurrentRoles reads a positive integer under conduct only', () => {
+    expect(parseMaxConcurrentRoles(bound(1))).toBe(1)
+    expect(parseMaxConcurrentRoles(bound(3))).toBe(3)
+    expect(parseMaxConcurrentRoles('conduct: { brain: hybrid, maxConcurrentRoles: 2 }\n')).toBe(2)
+    expect(parseMaxConcurrentRoles('conduct:\r\n  maxConcurrentRoles: 4\r\n')).toBe(4)
+    expect(parseMaxConcurrentRoles('conduct:\n\n  # note\n  maxConcurrentRoles: 2\n')).toBe(2)
+    // not a direct child of the top-level conduct block
+    expect(parseMaxConcurrentRoles('maxConcurrentRoles: 1\n')).toBeUndefined()
+    expect(parseMaxConcurrentRoles('build:\n  maxConcurrentRoles: 1\n')).toBeUndefined()
+    expect(parseMaxConcurrentRoles('conduct:\n  decisions:\n    maxConcurrentRoles: 1\n')).toBeUndefined()
+    expect(parseMaxConcurrentRoles('conduct:\n  brain: hybrid\nbuild:\n  maxConcurrentRoles: 1\n')).toBeUndefined()
+    expect(parseMaxConcurrentRoles('conduct:\n  brain: hybrid\n')).toBeUndefined()
+  })
+
+  test('control: no bound declared → a single launch with U2 idle fires', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, {})).toMatch(/under-scheduling tripwire .*U2/)
+  })
+
+  test('bound 1: a single launch with other units idle stays silent (serial by choice)', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(1) })).toBe('')
+  })
+
+  test('boundary at N=2: the lone launch fires', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(2) })).toMatch(/under-scheduling tripwire .*U2/)
+  })
+
+  test('N=2: the just-launched worker also listed by agent.list is still one worker — fires', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(2), agents: [role('a1', 'U1')] })).toMatch(/under-scheduling tripwire .*U2/)
+  })
+
+  test('N=2: one other worker plus the launch is two — silent', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(2), agents: [role('a3', 'U3')] })).toBe('')
+  })
+
+  test('N=2: three workers — silent', async ($, on) => {
+    const agents = [role('a1', 'U1'), role('a3', 'U3'), role('a4', 'U4')]
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(2), agents })).toBe('')
+  })
+
+  test('N=3: two workers in flight is below the bound — fires', async ($, on) => {
+    expect(await launch(c => $.tool.call(c as never), on, { config: bound(3), agents: [role('a3', 'U3')] })).toMatch(/under-scheduling tripwire/)
+  })
+
+  // Every unusable declaration keeps today's tripwire — end to end, one engine per case.
+  const unusable: Array<[string, string | undefined]> = [
+    ['config absent / unreadable', undefined],
+    ['no conduct block', 'build:\n  maxRoundsPerItem: 3\n'],
+    ['empty file', ''],
+    ['conduct without the key', 'conduct:\n  brain: hybrid\n'],
+    ['malformed: unclosed flow value', 'conduct: [oops\n  maxConcurrentRoles: 1\n'],
+    ['malformed: stray line in block', 'conduct:\n  maxConcurrentRoles: 1\n  this is not yaml\n'],
+    ['malformed: tab indent', 'conduct:\n\tmaxConcurrentRoles: 1\n'],
+    ['malformed: duplicate key', 'conduct:\n  maxConcurrentRoles: 1\n  maxConcurrentRoles: 1\n'],
+    ['malformed: garbage', '\u0000\u0001{{{ : :'],
+    ['wrong type: double-quoted string', bound('"1"')],
+    ['wrong type: single-quoted string', bound("'1'")],
+    ['wrong type: bare word', bound('one')],
+    ['wrong type: boolean', bound('true')],
+    ['wrong type: list', bound('[1]')],
+    ['empty value', bound('')],
+    ['zero', bound(0)],
+    ['negative', bound(-1)],
+    ['fractional', bound(1.5)],
+    ['fractional below one', bound(0.5)],
+    ['non-finite: .inf', bound('.inf')],
+    ['non-finite: -.inf', bound('-.inf')],
+    ['non-finite: .nan', bound('.nan')],
+    ['non-finite: Infinity', bound('Infinity')],
+    ['exponent form', bound('1e0')],
+    ['beyond a safe integer', bound('99999999999999999999')],
+  ]
+
+  test('pure: every unusable declaration parses to undefined', () => {
+    const usable = unusable.filter(([, text]) => text !== undefined && parseMaxConcurrentRoles(text) !== undefined)
+    expect(usable.map(([name]) => name)).toEqual([])
+  })
+
+  for (const [name, config] of unusable)
+    test(`fail-open: ${name} → the tripwire still fires`, async ($, on) => {
+      expect(await launch(c => $.tool.call(c as never), on, { config })).toMatch(/under-scheduling tripwire .*U2/)
+    })
+})
+
+describe('unit aliasing', () => {
+  const both = 'run_role generator\nunitWorktree: v2-baseline\ncontractPath: .sparra/contracts/v2-eval-baseline.md'
+
+  test('pure: unitsOf lists every name a launch carries; unitOf is the first', () => {
+    expect(unitsOf('v2 baseline', both)).toEqual(['v2-baseline', 'v2-eval-baseline'])
+    expect(unitOf(`v2 baseline\n${both}`)).toBe('v2-baseline')
+    expect(unitsOf('U1 evaluator', 'unitWorktree: u1-build')).toEqual(['U1'])
+    expect(unitsOf('U2 gen', 'unitWorktree: v2-baseline')).toEqual(['v2-baseline', 'U2'])
+    // a prompt that merely mentions another unit does not alias it
+    expect(unitsOf('v2 baseline', 'unitWorktree: v2-baseline; U7 is blocked on this')).toEqual(['v2-baseline'])
+    expect(unitsOf('U4 evaluator round 2')).toEqual(['U4'])
+    expect(unitsOf('nothing here')).toEqual([])
+  })
+
+  test('just launched: a worker naming a unitWorktree and a contract keeps both busy', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'contract-evaluator', contractPath: '.sparra/contracts/v2-eval-baseline.md' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'v2 baseline generator', prompt: both, subagent_type: 'sparra:sparra-role' })
+    expect(r.context ?? []).toEqual([])
+  })
+
+  test('just launched (control): naming only the worktree leaves the contract unit idle', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'contract-evaluator', contractPath: '.sparra/contracts/v2-eval-baseline.md' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'v2 baseline generator', prompt: 'unitWorktree: v2-baseline', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/under-scheduling tripwire .*v2-eval-baseline/)
+  })
+
+  const listed = (description: string): Agent => ({ id: 'a7', description, type: 'sparra:sparra-role', status: 'running' })
+
+  test('in flight (agent.list): a running worker whose description carries both names is busy under both', async ($, on) => {
+    base(on, { agents: [listed('unitWorktree: v2-baseline contract .sparra/contracts/v2-eval-baseline.md')] })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'contract-evaluator', contractPath: '.sparra/contracts/v2-eval-baseline.md' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    expect(r.context ?? []).toEqual([])
+  })
+
+  test('in flight (control): a description naming only the worktree leaves the contract unit idle', async ($, on) => {
+    base(on, { agents: [listed('unitWorktree: v2-baseline')] })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'contract-evaluator', contractPath: '.sparra/contracts/v2-eval-baseline.md' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/under-scheduling tripwire .*v2-eval-baseline/)
   })
 })
 

@@ -12,7 +12,10 @@ parallelism. Foreground is reserved for a genuinely quick call that must block i
 
 **Under-scheduling tripwire:** **if two or more units are pending but you just launched only one
 subagent this turn, you under-scheduled**. Recompute the runnable set and launch the rest before
-ending the turn.
+ending the turn. The exception is a person-declared bound: with `conduct.maxConcurrentRoles: <n>` in
+the project's `.sparra/config.yaml` (`1` = strictly serial), launching up to `n` workers at once is
+the plan, not under-scheduling, and the `sparra-loop-discipline` mod's note stays silent at `n`.
+Read that key before treating a single launch as a mistake.
 
 Example: one message launches U-A's evaluator (`worktree: true`), U-B's generator
 (`unitWorktree: "ub"`), and U-C's contract evaluator (`contractPath`); local synthesis follows.

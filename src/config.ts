@@ -645,6 +645,15 @@ export interface SparraConfig {
     push: boolean;
     /** Opt-in SHADOW-MODE Jev judgment recorded next to each decision (never decides anything). */
     shadowJudge: ShadowJudgeConfig;
+    /**
+     * A declared bound (positive integer) on concurrent `sparra-role` workers for the INTERACTIVE
+     * `/sparra-loop` host. Read ONLY by the `sparra-loop-discipline` Claude Code mod (mods/): once
+     * the workers in flight reach it (`1` = strictly serial, e.g. to save model limits) its
+     * under-scheduling tripwire stays silent. Absent (the default) → the tripwire is unconditional.
+     * `sparra conduct` itself never reads it — the headless conductor's parallelism is its
+     * `--concurrency` flag.
+     */
+    maxConcurrentRoles?: number;
   };
   /**
    * Subfolder (relative to the project root) for the human-facing docs Sparra

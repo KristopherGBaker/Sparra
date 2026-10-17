@@ -20,15 +20,16 @@ const LINT_OK = 'sparra-lint: ok'
 
 // ------------------------------------------------------------------ units
 
+const UNIT_PATTERNS = [
+  /unitWorktree["'`]?\s*[:=]\s*["'`]?([\w.-]+)/,
+  /--unit-worktree[=\s]+["']?([\w.-]+)/,
+  /\.sparra\/contracts\/([\w-]+?)(?:[.-](?:contract|r\d+))*\.(?:md|json)/,
+  /\b(U\d+[a-z]?)\b/,
+]
+
 /** The unit a sparra-role launch is for, from its prompt. */
 export function unitOf(text: string): string | undefined {
-  const pats = [
-    /unitWorktree["'`]?\s*[:=]\s*["'`]?([\w.-]+)/,
-    /--unit-worktree[=\s]+["']?([\w.-]+)/,
-    /\.sparra\/contracts\/([\w-]+?)(?:[.-](?:contract|r\d+))*\.(?:md|json)/,
-    /\b(U\d+[a-z]?)\b/,
-  ]
-  for (const p of pats) {
+  for (const p of UNIT_PATTERNS) {
     const m = p.exec(text)
     if (m?.[1]) return m[1]
   }
@@ -43,29 +44,132 @@ export function unitKey(u: string): string {
   return m?.[1] ? m[1].toUpperCase() : normUnit(u)
 }
 
+/**
+ * EVERY unit key a launch carries — a worker told `unitWorktree: v2-baseline` for contract
+ * `v2-eval-baseline.md` is busy under both names. The first is what `unitOf` finds. A loose `U<n>`
+ * counts from the (short) description, and from the prompt only when nothing firmer named a unit,
+ * so a prompt that merely mentions another unit does not alias it.
+ */
+export function unitsOf(description: string, prompt = ''): string[] {
+  const text = `${description}\n${prompt}`
+  const names = new Set<string>()
+  for (const p of UNIT_PATTERNS.slice(0, 3)) {
+    const m = p.exec(text)
+    if (m?.[1]) names.add(unitKey(m[1]))
+  }
+  const loose = UNIT_PATTERNS[3]!
+  const m = loose.exec(description) ?? (names.size ? null : loose.exec(prompt))
+  if (m?.[1]) names.add(unitKey(m[1]))
+  return [...names]
+}
+
+// ------------------------------------------------------- declared concurrency bound
+
+/**
+ * `conduct.maxConcurrentRoles` from a `.sparra/config.yaml` text — a minimal, fail-open read: a
+ * positive safe integer as a direct child of the top-level `conduct:` block (block or `{ … }` flow
+ * style), else undefined (absent, malformed, quoted/string, 0, negative, fractional, non-finite).
+ */
+export function parseMaxConcurrentRoles(yaml: string): number | undefined {
+  const lines = yaml.replace(/\r/g, '').split('\n')
+  if (lines.some(l => /^[ ]*\t/.test(l))) return undefined // a tab for indentation is not YAML
+  const at = lines.findIndex(l => /^conduct\s*:/.test(l))
+  if (at < 0) return undefined
+  const strip = (v: string) => v.replace(/\s+#.*$/, '').trim()
+  const head = strip(lines[at]!.replace(/^conduct\s*:/, ''))
+  let raw: string | undefined
+  if (head) {
+    const flow = /^\{(.*)\}$/.exec(head)
+    if (!flow) return undefined
+    const hits = [...flow[1]!.matchAll(/(?:^|,)\s*maxConcurrentRoles\s*:\s*([^,]*)/g)]
+    if (hits.length !== 1) return undefined
+    raw = hits[0]![1]!.trim()
+  } else {
+    let indent: number | undefined
+    const hits: string[] = []
+    for (const line of lines.slice(at + 1)) {
+      if (!line.trim() || /^\s*#/.test(line)) continue
+      const lead = line.length - line.trimStart().length
+      if (lead === 0) break // the next top-level key ends the block
+      indent ??= lead
+      if (lead !== indent) continue // deeper (a nested map's) lines are not direct children
+      const kv = /^\s*([\w-]+)\s*:(?:\s+(.*)|\s*)$/.exec(line)
+      if (!kv) return undefined // a direct child that is not `key: value` — malformed
+      if (kv[1] === 'maxConcurrentRoles') hits.push(strip(kv[2] ?? ''))
+    }
+    if (hits.length !== 1) return undefined // absent, or a duplicate key (invalid YAML)
+    raw = hits[0]
+  }
+  if (!raw || !/^\+?(?:0|[1-9]\d*)$/.test(raw)) return undefined
+  const n = Number(raw)
+  return Number.isSafeInteger(n) && n >= 1 ? n : undefined
+}
+
+async function declaredBound($: EngineInterface): Promise<number | undefined> {
+  try {
+    const root = await $.session.root()
+    return parseMaxConcurrentRoles(String(await $.fs.read(`${root}/.sparra/config.yaml`)))
+  } catch {
+    return undefined // no readable config — the tripwire stays as it is
+  }
+}
+
 const known = new Set<string>()
 const accepted = new Set<string>()
-const agentUnit = new Map<string, string>()
+const agentUnit = new Map<string, string[]>()
 let step = 0
 let stepLaunches = 0
 let stepLaunchedUnits = new Set<string>()
 let turnLaunches = 0
+let turnLaunchedUnits = new Set<string>()
 
 const BUSY = new Set(['pending', 'running', 'waiting'])
 const isSparraRole = (t: string | undefined) => !!t && /sparra-role/.test(t)
+
+type ListedAgent = { id: string; type?: string; description: string; status: string }
+
+/** Every unit name a listed agent is known under: its run_role calls, and its launch description. */
+const agentNames = (a: ListedAgent) => [
+  ...(agentUnit.get(a.id) ?? []),
+  ...(isSparraRole(a.type) ? unitsOf(a.description, (a as { prompt?: string }).prompt ?? '') : []),
+]
 
 async function busyUnits($: EngineInterface): Promise<Set<string>> {
   const busy = new Set(stepLaunchedUnits)
   try {
     for (const a of await $.agent.list()) {
       if (!BUSY.has(a.status)) continue
-      const u = agentUnit.get(a.id) ?? (isSparraRole(a.type) ? unitOf(a.description) : undefined)
-      if (u) busy.add(unitKey(u))
+      for (const u of agentNames(a)) busy.add(u)
     }
   } catch {
     // no agent listing — fall back to this step's launches only
   }
   return busy
+}
+
+/**
+ * sparra-role workers in flight, counting the one just launched under `launched` (its unit names)
+ * once: a listed busy worker carrying one of those names is taken to BE that launch.
+ */
+async function workersInFlight($: EngineInterface, launched: Set<string>): Promise<number> {
+  let others = 0
+  let self = false
+  try {
+    for (const a of await $.agent.list()) {
+      if (!BUSY.has(a.status) || !(isSparraRole(a.type) || agentUnit.has(a.id))) continue
+      if (!self && agentNames(a).some(n => launched.has(n))) self = true
+      else others += 1
+    }
+  } catch {
+    // no agent listing — only the launch itself is known
+  }
+  return others + 1
+}
+
+/** True when the declared concurrency bound is already met by the workers in flight. */
+async function boundReached($: EngineInterface, launched: Set<string>): Promise<boolean> {
+  const bound = await declaredBound($)
+  return bound !== undefined && (await workersInFlight($, launched)) >= bound
 }
 
 export function idleUnits(all: Iterable<string>, busy: Set<string>, done: Set<string>): string[] {
@@ -198,6 +302,7 @@ export const register: Register = on => {
 
   on('turn.start', ($, e, next) => {
     turnLaunches = 0
+    turnLaunchedUnits = new Set()
     return next(e)
   })
 
@@ -213,19 +318,19 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
     const t = e as Extract<typeof e, { tool: 'Agent' }>
     if (t.agentId !== undefined || !isSparraRole(t.subagent_type)) return next(e)
-    const raw = unitOf(`${t.description}\n${t.prompt}`)
-    const unit = raw ? unitKey(raw) : undefined
+    const names = unitsOf(t.description, t.prompt)
     const myStep = step
     stepLaunches += 1
     turnLaunches += 1
-    if (unit) {
-      known.add(unit)
-      stepLaunchedUnits.add(unit)
+    if (names[0]) known.add(names[0])
+    for (const n of names) {
+      stepLaunchedUnits.add(n)
+      turnLaunchedUnits.add(n)
     }
     const r = await next(e)
     if (r.deny !== undefined || myStep !== step || stepLaunches !== 1) return r
     const idle = idleUnits(known, await busyUnits($), accepted)
-    if (!idle.length) return r
+    if (!idle.length || (await boundReached($, new Set(names)))) return r
     return { ...r, context: [...(r.context ?? []), underScheduledNote(idle)] }
   })
 
@@ -233,7 +338,7 @@ export const register: Register = on => {
     const r = await next(e)
     if ((e as { agentId?: string }).agentId === undefined && turnLaunches === 1) {
       const idle = idleUnits(known, await busyUnits($), accepted)
-      if (idle.length) $.ui.toast(`sparra: launched 1 worker; ${idle.join(', ')} idle`, { timeoutMs: 8000 })
+      if (idle.length && !(await boundReached($, turnLaunchedUnits))) $.ui.toast(`sparra: launched 1 worker; ${idle.join(', ')} idle`, { timeoutMs: 8000 })
     }
     return r
   })
@@ -241,12 +346,15 @@ export const register: Register = on => {
   // A worker's run_role tells us which unit its agent is on, and whether that unit was accepted.
   on('tool.call', { tool: RUN_ROLE }, async ($, e, next) => {
     const args = e as Record<string, unknown>
-    const label = [args.unitWorktree, args.contractPath, args.briefPath].find(v => typeof v === 'string') as string | undefined
-    const raw = label ? unitOf(`unitWorktree: ${label.split('/').pop()}`) : undefined
-    const unit = raw ? unitKey(raw.replace(/\.(md|json)$/, '')) : undefined
+    const labels = [args.unitWorktree, args.contractPath, args.briefPath].filter((v): v is string => typeof v === 'string')
+    const names = labels.flatMap(l => {
+      const raw = unitOf(`unitWorktree: ${l.split('/').pop()}`)
+      return raw ? [unitKey(raw.replace(/\.(md|json)$/, ''))] : []
+    })
+    const unit = names[0]
     if (unit) {
       known.add(unit)
-      if (e.agentId) agentUnit.set(e.agentId, unit)
+      if (e.agentId) agentUnit.set(e.agentId, [...new Set(names)])
     }
 
     const brief = typeof args.brief === 'string' ? args.brief : undefined
@@ -275,6 +383,7 @@ export const register: Register = on => {
     stepLaunches = 0
     stepLaunchedUnits = new Set()
     turnLaunches = 0
+    turnLaunchedUnits = new Set()
     await $.command.register({
       name: 'sparra-units',
       description: 'sparra-loop-discipline: list | done <U> | reopen <U> | forget <U> | reset',

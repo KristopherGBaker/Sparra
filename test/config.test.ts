@@ -86,6 +86,30 @@ describe("build.distillTechnique knob", () => {
   });
 });
 
+describe("conduct.maxConcurrentRoles knob (read by the sparra-loop-discipline mod)", () => {
+  it("is a typed optional number, absent by default", () => {
+    const bound: number | undefined = defaultConfig().conduct.maxConcurrentRoles;
+    expect(bound).toBeUndefined();
+    expect("maxConcurrentRoles" in defaultConfig().conduct).toBe(false);
+  });
+
+  it("a configured value survives loadConfig and keeps the sibling conduct.* knobs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
+    try {
+      const paths = new Paths(dir);
+      await paths.ensureScaffold();
+      fs.writeFileSync(paths.config, "conduct:\n  maxConcurrentRoles: 1\n");
+      const cfg = await loadConfig(paths);
+      const bound: number | undefined = cfg.conduct.maxConcurrentRoles;
+      expect(bound).toBe(1);
+      expect(cfg.conduct.brain).toBe(defaultConfig().conduct.brain);
+      expect(cfg.conduct.landToDefault).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("memory.retrieval / memory.tokenBudget knobs", () => {
   it("default to 'recent' and a positive token budget", () => {
     expect(defaultConfig().memory.retrieval).toBe("recent");
