@@ -12,6 +12,9 @@ import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
+import { resolveCallRoot, type CallRootDeps } from "./callRoot.ts";
+
+export { resolveCallRoot, type CallRoot, type CallRootDeps } from "./callRoot.ts";
 
 // The canonical runner↔conductor envelope now lives in `src/roleEnvelope.ts` (a neutral module both
 // the MCP server and conductor hosts can import without pulling in the MCP server itself). Re-exported
@@ -104,6 +107,132 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     crossModelBaseline: args.crossModelBaseline,
     baselineCommand: args.baselineCommand,
   };
+}
+
+/**
+ * Anchor every RELATIVE input/output path of a `run_role` call at `root` (the call root from
+ * `resolveCallRoot`); absolute paths pass through unchanged, absent fields stay absent. Applied only
+ * when the call supplies a `workspace` — `runRole` reads these paths as given, i.e. against the
+ * SERVER process cwd, which is arbitrary for an MCP server (a relative `.sparra/contracts/x.md`
+ * resolved against `/Applications/Pen.app` and came back "no contract found"). Pure + exported.
+ */
+export function anchorRunRolePaths(root: string, args: RunRoleToolArgs): RunRoleToolArgs {
+  const one = (p: string | undefined) => (p === undefined ? undefined : path.resolve(root, p));
+  const many = (ps: string[] | undefined) => ps?.map((p) => path.resolve(root, p));
+  return {
+    ...args,
+    contractPath: one(args.contractPath),
+    briefPath: one(args.briefPath),
+    holdoutPath: one(args.holdoutPath),
+    reportPath: one(args.reportPath),
+    out: one(args.out),
+    priorCritiquePaths: many(args.priorCritiquePaths),
+    priorBlockingPaths: many(args.priorBlockingPaths),
+  };
+}
+
+/** A tool-callback result (the MCP `CallToolResult` subset these handlers produce). */
+export type ToolText = {
+  [key: string]: unknown;
+  content: { type: "text"; text: string }[];
+  isError?: boolean;
+};
+
+/** Injectable seams of the `run_role` handler (defaults = the real ctx load / probe / runner). */
+export interface RunRoleHandlerDeps {
+  loadCtx?: (root: string) => Promise<Ctx>;
+  autoProbe?: (ctx: Ctx) => Promise<void>;
+  runRole?: (req: RoleRunRequest) => Promise<RoleRunResult>;
+  promptDriftNote?: (ctx: Ctx) => Promise<PromptDriftNote | null>;
+  callRootDeps?: CallRootDeps;
+  /** Heartbeat sink (the MCP `extra`); absent in tests → no heartbeat. */
+  extra?: { sendNotification?: unknown; _meta?: { progressToken?: string | number } };
+}
+
+const defaultPromptDriftNote = async (ctx: Ctx): Promise<PromptDriftNote | null> => {
+  // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so a fresh
+  // loop learns an adoptable default exists. Holdout-safe: role names + the note line ONLY (never a
+  // prompt body, never holdout), and only when actionable.
+  const summary = summarizePromptDrift(await promptDrift(ctx.paths));
+  return summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
+};
+
+/**
+ * The `run_role` tool callback, factored out of the server so a test can drive it with injected deps.
+ * `serverRoot` is the server's launch root; a supplied `workspace` re-anchors the call's ctx and its
+ * relative paths at the workspace's project root (`resolveCallRoot`), validated BEFORE ctx load, the
+ * auto-permission probe, and any session.
+ */
+export async function handleRunRole(serverRoot: string, args: RunRoleToolArgs, deps: RunRoleHandlerDeps = {}): Promise<ToolText> {
+  // Keep-alive: a verify-heavy role can spend half an hour inside one Bash call, and an MCP
+  // client aborts a tool call that sends nothing for its idle window (observed: 1800s). Beat for
+  // the life of the call so the guard kills a genuinely wedged run, not a working one.
+  let stopHeartbeat = () => {};
+  try {
+    const call = resolveCallRoot(serverRoot, args.workspace, deps.callRootDeps);
+    const callArgs = args.workspace ? anchorRunRolePaths(call.root, { ...args, workspace: call.workspace }) : args;
+    // Defer the auto-permission probe (a live SDK query) so a request that fails
+    // eval-provenance validation (bad expectedHead/evalBaseRef) aborts with ZERO model tokens;
+    // probe (idempotent) only after validation, preserving probe-then-run for valid requests.
+    const ctx = await (deps.loadCtx ?? ((r: string) => loadCtxForRole(r, { deferAutoProbe: true })))(call.root);
+    const req = toRunRoleRequest(ctx, callArgs);
+    validateEvalProvenance(req);
+    validateBaselineCommand(req);
+    validateReportPath(req);
+    // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
+    // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
+    // the only thing standing between "resume" and "re-run from scratch". Withheld for the
+    // evaluator, whose trace is holdout-bearing by design.
+    req.traceDir = req.traceDir ?? defaultRoleRunTraceDir(ctx, req.roleKind);
+    const extra = deps.extra;
+    if (extra?.sendNotification) {
+      stopHeartbeat = startHeartbeat({
+        progressToken: extra._meta?.progressToken,
+        sendNotification: extra.sendNotification as Parameters<typeof startHeartbeat>[0]["sendNotification"],
+        label: `run_role ${req.roleKind}`,
+        detail: req.roleKind === "evaluator" ? undefined : `resume id in ${sessionsPath(req.traceDir)}`,
+      });
+    }
+    await (deps.autoProbe ?? ((c: Ctx) => autoProbeCtx(c)))(ctx);
+    const r = await (deps.runRole ?? runRole)(req);
+    const drift = await (deps.promptDriftNote ?? defaultPromptDriftNote)(ctx);
+    // Never return holdout: evaluator → verdict summary only; others → result text. The
+    // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
+    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
+    return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
+  } catch (e) {
+    // Holdout-leak and other failures surface as a (sanitized) tool error.
+    return { content: [{ type: "text" as const, text: `run_role failed: ${(e as Error).message}` }], isError: true };
+  } finally {
+    stopHeartbeat();
+  }
+}
+
+/** Injectable seams of the `remove_unit_worktree` handler. */
+export interface RemoveUnitWorktreeHandlerDeps {
+  loadCtx?: (root: string) => Promise<Ctx>;
+  remove?: typeof removeUnitWorktree;
+  callRootDeps?: CallRootDeps;
+}
+
+/**
+ * The `remove_unit_worktree` tool callback (factored for tests). A supplied `workspace` selects the
+ * repo whose registry/unit worktrees are disposed — same `resolveCallRoot` rules and rejection as
+ * `run_role`, checked before ctx load (which runs the auto-permission probe) and before any removal.
+ */
+export async function handleRemoveUnitWorktree(
+  serverRoot: string,
+  args: { name: string; force?: boolean; workspace?: string },
+  deps: RemoveUnitWorktreeHandlerDeps = {}
+): Promise<ToolText> {
+  try {
+    const { root } = resolveCallRoot(serverRoot, args.workspace, deps.callRootDeps);
+    const ctx = await (deps.loadCtx ?? ((r: string) => loadCtxForRole(r)))(root);
+    const r = await (deps.remove ?? removeUnitWorktree)(ctx, args.name, { force: args.force });
+    return { content: [{ type: "text" as const, text: JSON.stringify(r, null, 2) }], isError: !r.ok };
+  } catch (e) {
+    return { content: [{ type: "text" as const, text: `remove_unit_worktree failed: ${(e as Error).message}` }], isError: true };
+  }
 }
 
 /**
@@ -245,6 +374,9 @@ export function buildRunRolePayload(
  * Wire it into Claude Code as an MCP server pointed at your project root, e.g.:
  *   { "mcpServers": { "sparra-run": { "command": "node",
  *       "args": ["<sparra>/bin/sparra-run-mcp.mjs", "--root", "<project>"] } } }
+ * `--root` (else the server's cwd) is only the DEFAULT project: a call that supplies `workspace` is
+ * anchored at that workspace's project root instead (`resolveCallRoot`), since the cwd an MCP host
+ * launches the server in is arbitrary.
  */
 
 const RUN_ROLE_DESC =
@@ -299,7 +431,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .describe(
           "evaluator ONLY: path to the generator's completion report for the artifact under grade. The runner reads it itself (so a .sparra/ path works despite the evaluator's readscope), applies the SAME holdout scrub used for verdict persistence, and inlines the scrubbed content into the evaluator task under a generator-report label — the durable channel a 'X ran, or a deviation note explains why' clause is satisfied through (the interactive evaluator otherwise never sees the report JSON). Contents are NEVER returned. Supplying it to a non-evaluator role is rejected before any backend call; a missing path fails the run before any backend call."
         ),
-      workspace: z.string().optional().describe("Working dir / artifact dir (default: project root)."),
+      workspace: z
+        .string()
+        .optional()
+        .describe(
+          "Working dir / artifact dir (default: the server's --root/cwd). When supplied it ANCHORS the call: config and every .sparra/ write (critiques, verdicts, traces, worktrees) use the workspace's project root — its git toplevel, the MAIN repo for a linked worktree, or the dir itself outside git — and relative contractPath/briefPath/holdoutPath/reportPath/out/priorCritiquePaths/priorBlockingPaths resolve against that root, never the server's cwd. A relative workspace resolves against the server root; a missing path or a non-directory fails before any model call."
+        ),
       holdoutPath: z.string().optional().describe("Holdout file PATH (evaluator-only). Contents are never returned."),
       backend: z.string().optional().describe("Backend override: claude | codex | … (default: the role's config)."),
       model: z.string().optional().describe("Model override."),
@@ -363,52 +500,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
           "Evaluator-only opt-in (requires evalBaseRef): a command from build.verifyCommands to run at the base ref SHA in a throwaway detached worktree. The runner (not the generator) produces a [VERIFIED BASELINE] block the evaluator trusts over any brief prose — a generator that broke tests cannot launder them by claiming pre-existence. Chained/piped/subshell forms and non-allowlisted commands are rejected pre-launch without spawning. An infra failure after the base resolves yields a [VERIFIED BASELINE: UNAVAILABLE] note; the eval proceeds. Off by default."
         ),
     },
-    async (args, extra) => {
-      // Keep-alive: a verify-heavy role can spend half an hour inside one Bash call, and an MCP
-      // client aborts a tool call that sends nothing for its idle window (observed: 1800s). Beat for
-      // the life of the call so the guard kills a genuinely wedged run, not a working one.
-      let stopHeartbeat = () => {};
-      try {
-        // Defer the auto-permission probe (a live SDK query) so a request that fails
-        // eval-provenance validation (bad expectedHead/evalBaseRef) aborts with ZERO model tokens;
-        // probe (idempotent) only after validation, preserving probe-then-run for valid requests.
-        const ctx = await loadCtxForRole(root, { deferAutoProbe: true });
-        const req = toRunRoleRequest(ctx, args);
-        validateEvalProvenance(req);
-        validateBaselineCommand(req);
-        validateReportPath(req);
-        // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
-        // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
-        // the only thing standing between "resume" and "re-run from scratch". Withheld for the
-        // evaluator, whose trace is holdout-bearing by design.
-        req.traceDir = req.traceDir ?? defaultRoleRunTraceDir(ctx, req.roleKind);
-        if (extra?.sendNotification) {
-          stopHeartbeat = startHeartbeat({
-            progressToken: extra._meta?.progressToken,
-            sendNotification: extra.sendNotification as Parameters<typeof startHeartbeat>[0]["sendNotification"],
-            label: `run_role ${req.roleKind}`,
-            detail: req.roleKind === "evaluator" ? undefined : `resume id in ${sessionsPath(req.traceDir)}`,
-          });
-        }
-        await autoProbeCtx(ctx);
-        const r = await runRole(req);
-        // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so
-        // a fresh loop learns an adoptable default exists. Holdout-safe: role names + the note line
-        // ONLY (never a prompt body, never holdout), and only when actionable.
-        const summary = summarizePromptDrift(await promptDrift(ctx.paths));
-        const drift: PromptDriftNote | null =
-          summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
-        // Never return holdout: evaluator → verdict summary only; others → result text. The
-        // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
-        const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
-      } catch (e) {
-        // Holdout-leak and other failures surface as a (sanitized) tool error.
-        return { content: [{ type: "text" as const, text: `run_role failed: ${(e as Error).message}` }], isError: true };
-      } finally {
-        stopHeartbeat();
-      }
-    }
+    (args, extra) => handleRunRole(root, args, { extra })
   );
 
   server.tool(
@@ -419,16 +511,14 @@ export async function startRunRoleServer(root: string): Promise<void> {
     {
       name: z.string().describe("The unitWorktree name to dispose of."),
       force: z.boolean().optional().describe("Override the dirty-tree and unmerged-branch refusals (force-remove + `branch -D`)."),
+      workspace: z
+        .string()
+        .optional()
+        .describe(
+          "The repo (or any dir inside it / a linked worktree of it) whose unit worktree to dispose — anchors the call at that project root exactly as run_role's `workspace` does (default: the server's --root/cwd). A missing path or a non-directory fails before anything is loaded or removed."
+        ),
     },
-    async (args) => {
-      try {
-        const ctx = await loadCtxForRole(root);
-        const r = await removeUnitWorktree(ctx, args.name, { force: args.force });
-        return { content: [{ type: "text" as const, text: JSON.stringify(r, null, 2) }], isError: !r.ok };
-      } catch (e) {
-        return { content: [{ type: "text" as const, text: `remove_unit_worktree failed: ${(e as Error).message}` }], isError: true };
-      }
-    }
+    (args) => handleRemoveUnitWorktree(root, args)
   );
 
   await server.connect(new StdioServerTransport(process.stdin, protocolOut));

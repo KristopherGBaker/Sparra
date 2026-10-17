@@ -23,8 +23,10 @@ npm install
 npm link                       # puts `sparra` + `sparra-run-mcp` on PATH
 npm i @openai/codex-sdk        # only if you want a Codex backend (also: `codex` CLI authed at ~/.codex)
 ```
-Register the MCP tool (user scope → available in every project; the server uses its
-working directory as the project root, so launch `claude` from the project):
+Register the MCP tool (user scope → available in every project; the server's working directory —
+or `--root` — is the DEFAULT project root, used when a call omits `workspace`; a call that supplies
+`workspace` is anchored at that workspace's project root instead, see
+[workspace-anchored resolution](#workspace-anchored-resolution)):
 ```bash
 claude mcp add sparra-run --scope user -- sparra-run-mcp
 # or pin a root per project:  claude mcp add sparra-run --scope project -- sparra-run-mcp --root "$PWD"
@@ -149,10 +151,40 @@ eval/review/critique in a **temporary, throwaway linked git worktree** snapshott
 WIP — the same machinery as `sparra eval --worktree` (`keepWorktree` retains it), torn down after the
 run.
 
+#### Workspace-anchored resolution
+The server's root (`--root`, else its process cwd) is only the **default** project. An MCP host can
+launch the server anywhere — Claude Code started from `/Applications/Pen.app` gave it that cwd, and a
+call naming a real repo as `workspace` used to resolve its relative contract against Pen.app ("no
+contract found") and then fail on `EPERM: mkdir '/Applications/Pen.app/.sparra'`. So when a call
+supplies `workspace`, the call is **anchored** at the workspace's project root (`resolveCallRoot` in
+`src/mcp/callRoot.ts`):
+
+- the **call root** — where config (`.sparra/config.yaml`) is loaded from and where every `.sparra/`
+  write lands (critiques, verdicts, traces + `sessions.jsonl`, the unit-worktree registry) — is the
+  workspace's `git rev-parse --show-toplevel`; for a **linked git worktree** (or a subdir of one) it is
+  the **main** repo's toplevel (the parent of `--git-common-dir`), since that repo owns the config and
+  the unit worktrees (a bare-repo common dir has no main checkout → the worktree's own toplevel); a
+  workspace in **no git repo** is its own root;
+- the **workspace** itself (made absolute; a relative `workspace` resolves against the server root)
+  stays the role's cwd/artifact dir — a repo subdirectory stays the subdirectory;
+- every **relative** `contractPath`, `briefPath`, `holdoutPath`, `reportPath`, `out`,
+  `priorCritiquePaths[]` and `priorBlockingPaths[]` resolves against the call root (absolute paths
+  are unchanged) — never the server's cwd;
+- a `workspace` that **does not exist** or is **not a directory** fails before ctx load, the
+  auto-permission probe, or any session, naming the resolved absolute path.
+
+This matches the CLI's `cd <main repo> && sparra role run --workspace <linked worktree>` (process cwd
+= root, `--workspace` = artifact dir); the CLI keeps resolving against its cwd because there the cwd
+is chosen. The holdout wall is anchored at the call root too (`.sparra` read-scope exclusion, the
+holdout read-decider, `assertNoHoldoutLeak`). A call **without** `workspace` behaves exactly as
+before (server root; paths passed through as given). `remove_unit_worktree` takes the same optional
+`workspace` so a server launched elsewhere can dispose the right repo's unit worktree.
+
 **Relative `workspace` paths are resolved to an absolute path** for the snapshot. Both worktree'd
 wrappers (`--worktree` and `--unit-worktree`) funnel the selected source (`workspace`, else the
 project root) through **one normalization seam** that `path.resolve`s it against the process cwd
-before anything else, so the snapshot dir, the `git -C <src>` worktree add, dep provisioning, the
+before anything else (an MCP call's `workspace` already arrives absolute — resolved against the
+server root, see [workspace-anchored resolution](#workspace-anchored-resolution)), so the snapshot dir, the `git -C <src>` worktree add, dep provisioning, the
 delegate's cwd, and teardown all see the **same absolute path** — a relative `workspace` (e.g.
 `./unit-u1`) no longer resolves differently per consumer (which previously nested the snapshot inside
 the source tree, launched the backend at a nonexistent cwd, and leaked the snapshot on teardown). An
