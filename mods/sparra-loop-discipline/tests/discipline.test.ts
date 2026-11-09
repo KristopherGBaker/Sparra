@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { idleUnits, judgeGit, lintBrief, lintKindOf, unitKey, unitOf } from '../hooks/register'
+import { finishedUnitsOf, idleUnits, judgeGit, lintBrief, lintKindOf, unitKey, unitOf } from '../hooks/register'
 
 const RUN_ROLE = 'mcp__sparra-run__run_role'
 const why = (r: { deny?: string; isError?: boolean; text?: string }) => r.deny ?? (r.isError ? r.text : undefined)
@@ -26,6 +26,15 @@ describe('pure', () => {
     expect(unitKey('U3')).toBe('U3')
     expect(unitKey('ad-hoc')).toBe('ad-hoc')
     expect(idleUnits(['U1', 'U2', 'U3'], new Set(['U1']), new Set(['U3']))).toEqual(['U2'])
+  })
+
+  test('unitOf skips a boolean unitWorktree; finishedUnitsOf reads worktree removal and branch deletion', () => {
+    expect(unitOf('unitWorktree: true (base main), contract .sparra/contracts/design-review-3.md')).toBe('design-review-3')
+    expect(unitOf('unitWorktree: false')).toBeUndefined()
+    expect(finishedUnitsOf('git worktree remove ../App-unit-design-review-3 && git branch -d sparra/design-review-3'))
+      .toEqual(['design-review-3', 'design-review-3'])
+    expect(finishedUnitsOf('git -C /p worktree remove --force /p-unit-u4-x/')).toEqual(['u4-x'])
+    expect(finishedUnitsOf('git branch -d feature/x && git worktree list')).toEqual([])
   })
 
   test('judgeGit: always-deny cases', () => {
@@ -89,6 +98,28 @@ describe('tripwire', () => {
       prompt: 'unitWorktree: u1-build',
       subagent_type: 'sparra:sparra-role',
     })
+    expect(r.context ?? []).toEqual([])
+  })
+
+  test('a lowercase pass verdict counts as accepted', async ($, on) => {
+    base(on)
+    on('tool.call', (_$, e) => ({
+      result: { content: [] },
+      text: (e as { roleKind?: string }).roleKind === 'evaluator' ? '{"roleKind":"evaluator","verdict":"pass"}' : 'launched',
+    }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'evaluator', unitWorktree: 'u2-deps' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1', subagent_type: 'sparra:sparra-role' })
+    expect(r.context ?? []).toEqual([])
+  })
+
+  test('removing a unit worktree or deleting its branch marks the unit done', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'design-review-3' })
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'composer-commands' })
+    await $.tool.call({ tool: 'Bash', command: 'git worktree remove ../App-unit-design-review-3' })
+    await $.tool.call({ tool: 'mcp__sparra-run__remove_unit_worktree', name: 'composer-commands' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'craft-lint gen', prompt: 'unitWorktree: craft-lint', subagent_type: 'sparra:sparra-role' })
     expect(r.context ?? []).toEqual([])
   })
 

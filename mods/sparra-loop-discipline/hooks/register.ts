@@ -23,7 +23,8 @@ const LINT_OK = 'sparra-lint: ok'
 /** The unit a sparra-role launch is for, from its prompt. */
 export function unitOf(text: string): string | undefined {
   const pats = [
-    /unitWorktree["'`]?\s*[:=]\s*["'`]?([\w.-]+)/,
+    // `unitWorktree: true` (a prose launch) names no unit
+    /unitWorktree["'`]?\s*[:=]\s*["'`]?(?!(?:true|false)\b)([\w.-]+)/,
     /--unit-worktree[=\s]+["']?([\w.-]+)/,
     /\.sparra\/contracts\/([\w-]+?)(?:[.-](?:contract|r\d+))*\.(?:md|json)/,
     /\b(U\d+[a-z]?)\b/,
@@ -33,6 +34,27 @@ export function unitOf(text: string): string | undefined {
     if (m?.[1]) return m[1]
   }
   return undefined
+}
+
+/** A unit the conductor finished with: its unit worktree removed or its `sparra/<unit>` branch deleted. */
+export function finishedUnitsOf(cmd: string): string[] {
+  const out: string[] = []
+  for (const seg of segments(cmd)) {
+    const args = gitArgs(seg)
+    if (!args) continue
+    if (args[0] === 'worktree' && args[1] === 'remove') {
+      for (const a of args.slice(2)) {
+        const m = /-unit-([\w.-]+?)\/?$/.exec(a)
+        if (m?.[1]) out.push(m[1])
+      }
+    } else if (args[0] === 'branch' && (args.includes('-d') || args.includes('-D'))) {
+      for (const a of args.slice(1)) {
+        const m = /^sparra\/([\w.-]+)$/.exec(a)
+        if (m?.[1]) out.push(m[1])
+      }
+    }
+  }
+  return out
 }
 
 const normUnit = (u: string) => (/^u\d+[a-z]?$/i.test(u) ? u.toUpperCase() : u)
@@ -259,12 +281,21 @@ export const register: Register = on => {
     if (unit && args.roleKind === 'evaluator' && typeof r.text === 'string') {
       try {
         const env = JSON.parse(r.text.slice(r.text.indexOf('{'), r.text.lastIndexOf('}') + 1)) as { verdict?: string; sameModelGrade?: boolean }
-        if (env.verdict === 'PASS' && !env.sameModelGrade) accepted.add(unit)
+        if (env.verdict?.toUpperCase() === 'PASS' && !env.sameModelGrade) accepted.add(unit)
         else accepted.delete(unit)
       } catch {
         // not an envelope
       }
     }
+    return r
+  })
+
+  // Tearing a unit's worktree down is the conductor finishing with it (accepted or abandoned).
+  on('tool.call', { tool: 'mcp__sparra-run__remove_unit_worktree' }, async ($, e, next) => {
+    const r = await next(e)
+    const args = e as Record<string, unknown>
+    const name = [args.name, args.unit, args.unitWorktree].find(v => typeof v === 'string') as string | undefined
+    if (name && r.deny === undefined && !r.isError) accepted.add(unitKey(name))
     return r
   })
 
@@ -299,6 +330,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const t = e as Extract<typeof e, { tool: 'Bash' }>
     if (!/\bgit\b/.test(t.command)) return next(e)
+    for (const u of finishedUnitsOf(t.command)) known.has(unitKey(u)) && accepted.add(unitKey(u))
     const live = await liveReason($)
     const v = judgeGit(t.command, live !== undefined, await inLinkedWorktree($))
     if (v.kind === 'deny') return { deny: `${PLUGIN}: ${v.why}.${live ? ` (live: ${live})` : ''}` }
