@@ -63,9 +63,11 @@ mods-check: ## Validate + test every Claude Code mod (needs the claude CLI; not 
 
 ## A Codex plugin install is a cached snapshot keyed on .codex-plugin/plugin.json's
 ## semver-plus-cachebuster version — bump that version FIRST when .codex-plugin content
-## changed, then reinstall. `remove` tolerates a not-installed plugin so the target is
-## idempotent from a clean slate.
+## changed, then reinstall. `marketplace add` re-registers this checkout first (a Codex upgrade
+## can drop the registration, and `add` then fails after `remove` succeeded); both it and `remove`
+## tolerate a no-op, so the target is idempotent from a clean slate.
 update-codex-plugin: ## Reinstall the sparra Codex plugin from this checkout (bump plugin.json's cachebuster first)
+	-codex plugin marketplace add "$(CURDIR)"
 	-codex plugin remove $(PLUGIN)
 	codex plugin add $(PLUGIN)
 	@echo "↻ Reinstalled. Start a FRESH Codex thread to load the changes."
