@@ -283,8 +283,9 @@ This opt-in remains generator-only. Separately, `role run --kind contract-evalua
 automatically gives a Claude contract-evaluator the same strict allow-hook for configured bare
 commands; an in-place contract-evaluator receives no grant. Codex uses its OS sandbox and does not
 claim hook enforcement.
-- **Plain command:** a single `build.verifyCommands`-prefix match with no chaining / redirect /
-  network / mutation / install / commit.
+- **Plain command:** a single `build.verifyCommands`-prefix match with no chaining (including a
+  bare backgrounding `&`) / redirect / `$(…)`, `${…}` or backtick expansion / network / mutation /
+  install / commit.
 - **Leading literal env-var assignment:** one or more `KEY=VALUE` tokens before the core command —
   e.g. `TMPDIR=/tmp/x npm test`, `LANG=C LC_ALL=C npm run typecheck`. KEY must be a valid
   identifier; VALUE (after stripping one optional matched quote pair) must be metacharacter-free
@@ -629,7 +630,8 @@ as before); you now get **both**.
 The on-disk read surface is **shrunk**, not eliminated. Stated honestly:
 - **Claude forbid roles** are blocked from on-disk holdout reads by the PreToolUse
   deny-hook (`makeHoldoutReadDecider` — denies `Read`/`Glob`/`Grep`/`Bash` targeting the
-  holdout files or the `.sparra` dir) **and** now have every holdout-bearing dir excluded
+  holdout files or the `.sparra` dir, judged both lexically and after symlink resolution, so an
+  in-workspace link onto either is denied like the direct path) **and** now have every holdout-bearing dir excluded
   from their granted read scope (`buildReadDirs(..., { excludeHoldoutScope: true })` drops
   `ctx.root`/any extra dir that contains the `.sparra` machinery, the live `HOLDOUT.md`
   — including the `docsBase` case where it sits *outside* `.sparra` — or the frozen holdout).

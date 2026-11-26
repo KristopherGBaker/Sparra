@@ -564,3 +564,72 @@ describe("makeHoldoutReadDecider — no holdout on disk means no wall to enforce
     fs.rmSync(root, { recursive: true, force: true });
   });
 });
+
+describe("makeHoldoutReadDecider — symlink-resolved targets (sec-a, real symlinks)", () => {
+  /** A forbid role's workspace OUTSIDE the holdout-bearing root (the isolated-worktree shape), holding
+   *  real symlinks onto the protected artifacts plus an innocent one. */
+  async function fixture() {
+    const { ctx, root } = await makeDeciderCtx();
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-decider-ws-"));
+    fs.mkdirSync(path.join(ws, "src"));
+    fs.writeFileSync(path.join(ws, "src", "a.ts"), "a\n");
+    fs.symlinkSync(ctx.paths.holdout, path.join(ws, "h.md"));
+    fs.symlinkSync(ctx.paths.frozenHoldout, path.join(ws, "frozen.md"));
+    fs.symlinkSync(ctx.paths.dir, path.join(ws, "state"));
+    fs.symlinkSync(root, path.join(ws, "up"));
+    fs.symlinkSync(path.join(ws, "src"), path.join(ws, "srclink"));
+    const done = () => {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(ws, { recursive: true, force: true });
+    };
+    return { ctx, root, ws, deny: makeHoldoutReadDecider(ctx, ws), done };
+  }
+
+  it("denies a Read whose path is a symlink to a protected holdout file, like the direct path", async () => {
+    const { ctx, ws, deny, done } = await fixture();
+    expect(deny("Read", { file_path: ctx.paths.holdout })).toBeTruthy(); // direct (already denied)
+    expect(deny("Read", { file_path: path.join(ws, "h.md") })).toBeTruthy();
+    expect(deny("Read", { file_path: path.join(ws, "frozen.md") })).toBeTruthy();
+    expect(deny("Read", { file_path: "h.md" })).toBeTruthy(); // relative to the workspace
+    done();
+  });
+
+  it("denies a Read / search / Bash operand through a symlink to the Sparra state dir", async () => {
+    const { ctx, ws, deny, done } = await fixture();
+    fs.mkdirSync(path.join(ctx.paths.dir, "verdicts"), { recursive: true });
+    fs.writeFileSync(path.join(ctx.paths.dir, "verdicts", "v.md"), "# Verdict\n");
+    expect(deny("Read", { file_path: path.join(ctx.paths.dir, "verdicts", "v.md") })).toBeTruthy(); // direct
+    expect(deny("Read", { file_path: path.join(ws, "state", "verdicts", "v.md") })).toBeTruthy();
+    expect(deny("Read", { file_path: path.join(ws, "state", "state.json") })).toBeTruthy();
+    expect(deny("Read", { file_path: path.join(ws, "up", ".sparra", "state.json") })).toBeTruthy();
+    expect(deny("Grep", { pattern: "x", path: path.join(ws, "state") })).toBeTruthy();
+    expect(deny("Grep", { pattern: "x", path: path.join(ws, "up") })).toBeTruthy(); // search root CONTAINS .sparra
+    expect(deny("Glob", { pattern: "*", path: path.join(ws, "state", "verdicts") })).toBeTruthy();
+    expect(deny("Glob", { pattern: "state/verdicts/*.md" })).toBeTruthy();
+    expect(deny("Bash", { command: "cat state/verdicts/v.md" })).toBeTruthy();
+    done();
+  });
+
+  it("a role-input dir cannot be used as a symlink tunnel to a protected artifact", async () => {
+    const { ctx, deny, done } = await fixture();
+    fs.mkdirSync(path.join(ctx.paths.dir, "verdicts"), { recursive: true });
+    fs.writeFileSync(path.join(ctx.paths.dir, "verdicts", "v.md"), "# Verdict\n");
+    fs.writeFileSync(path.join(ctx.paths.briefs, "unit.md"), "# Brief\n");
+    fs.symlinkSync(path.join(ctx.paths.dir, "verdicts", "v.md"), path.join(ctx.paths.briefs, "v-link.md"));
+    expect(deny("Read", { file_path: path.join(ctx.paths.briefs, "unit.md") })).toBeNull(); // real input: readable
+    expect(deny("Read", { file_path: path.join(ctx.paths.briefs, "v-link.md") })).toBeTruthy();
+    done();
+  });
+
+  it("innocent symlinks and plain workspace paths stay allowed (no /var vs /private/var false denial)", async () => {
+    const { ws, deny, done } = await fixture();
+    expect(deny("Read", { file_path: path.join(ws, "src", "a.ts") })).toBeNull();
+    expect(deny("Read", { file_path: path.join(fs.realpathSync(ws), "src", "a.ts") })).toBeNull();
+    expect(deny("Read", { file_path: path.join(ws, "srclink", "a.ts") })).toBeNull();
+    expect(deny("Read", { file_path: path.join(ws, "src", "new-not-yet.ts") })).toBeNull();
+    expect(deny("Grep", { pattern: "x", path: path.join(ws, "src") })).toBeNull();
+    expect(deny("Glob", { pattern: "src/**/*.ts" })).toBeNull();
+    expect(deny("Bash", { command: "cat srclink/a.ts" })).toBeNull();
+    done();
+  });
+});

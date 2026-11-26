@@ -294,6 +294,40 @@ describe("allowScratchRm — roles may delete inside their own scratch TMPDIR", 
     expect(allow("rm -rf $TMPDIR/x", "/tmp/other")).toBeNull();
     expect(allowScratchRm("Write", { command: "rm -rf $TMPDIR/x" }, tmp, tmp)).toBeNull();
   });
+
+  it("sec-a: refuses `.`/`..` segments and any dot-prefixed glob segment (bash 3.2 `.*` matches `..`)", () => {
+    for (const c of [
+      "rm -rf $TMPDIR/.*/.*/*-*",
+      'rm -rf "$TMPDIR"/.*',
+      "rm -rf $TMPDIR/.*",
+      "rm -rf ${TMPDIR}/x/.*",
+      'rm -rf "$TMPDIR/.*/x"',
+      "rm -rf $TMPDIR/.?/x",
+      "rm -rf $TMPDIR/.[a-z]*/x",
+      "rm -rf $TMPDIR/.[ab]/x",
+      "rm -rf $TMPDIR/a/../b",
+      "rm -rf $TMPDIR/./x",
+      "rm -rf $TMPDIR/a/.",
+      "rm -rf $TMPDIR/ok $TMPDIR/.*/x", // one bad operand rejects the whole command
+      `rm -rf ${tmp}/.*/x`,
+      `rm -rf ${tmp}/a/../b`, // path.relative would normalize this away — the RAW segments are checked
+      `rm -rf ${tmp}/./x`,
+    ])
+      expect(allow(c), c).toBeNull();
+  });
+
+  it("sec-a: ordinary forms (incl. a non-glob dotfile and a mid-name `.`) stay approved", () => {
+    for (const c of [
+      'rm -rf "$TMPDIR"/m10-verify.*',
+      "rm -rf $TMPDIR/copy",
+      "rm -r -f ${TMPDIR}/a/b",
+      `rm -rf ${tmp}/copy`,
+      "rm -rf $TMPDIR/.cache",
+      "rm -rf $TMPDIR/a/b.*",
+      "rm -rf $TMPDIR/copy/",
+    ])
+      expect(allow(c), c).not.toBeNull();
+  });
 });
 
 describe("disk-space preflight", () => {

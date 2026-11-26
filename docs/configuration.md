@@ -409,6 +409,12 @@ isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lan
   whose owner is running is never touched.
 - **Roles may clean up** — a Claude role's `rm -rf "$TMPDIR"/<name>` (operands strictly inside its
   scratch `TMPDIR`, no chaining) is auto-approved instead of going to the permission classifier.
+  Grammar: `rm` with only `-r`/`-R`/`-f` flags, each operand `$TMPDIR/<rel>` (also `"$TMPDIR"/…`,
+  `"$TMPDIR/…"`, `${TMPDIR}/…`) or an absolute path under the scratch dir. `<rel>` uses only
+  `[A-Za-z0-9._+*@-/]` (a trailing glob such as `m10-verify.*` is fine) and has **no** `.`/`..`
+  segment and **no** segment that starts with `.` and carries a glob character (`.*`, `.?`, `.[a-z]*`
+  — under bash 3.2 / `sh` a `.*` segment matches `..` and would climb out of the scratch). The bare
+  scratch root (`$TMPDIR/*`) is never approved. Anything else falls back to the permission mode.
 - **`sparra gc [--yes] [--older-than <hours>] [--json]`** lists every scratch with its state and size;
   dry-run by default.
 - **Disk preflight** — before a session launches, free space on the temp and workspace volumes is

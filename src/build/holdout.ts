@@ -6,6 +6,7 @@ import type { RetiredHoldout } from "./types.ts";
 import { readText } from "../util/io.ts";
 import { holdoutPresent } from "./readscope.ts";
 import { warn } from "../util/log.ts";
+import { realpathDeep } from "../sdk/scoping.ts";
 
 /**
  * The isolation wall (from Kallistra): optional acceptance checks the human authors
@@ -139,7 +140,10 @@ export function assertNoHoldoutLeak(role: string, prompt: string, holdoutText: s
  *      `glob` filters share this same resolved-match-language decision; pattern-less searches still
  *      use the stricter root rule because they can enumerate every artifact below the root regardless
  *      of filename.
- *    - Bash: best-effort and path-based (see below). */
+ *    - Bash: best-effort and path-based (see below).
+ *  Every target/root decision is made on the lexical path AND on its symlink-resolved path
+ *  (`realpathDeep`, against realpath'd protected paths) — a link like `<ws>/h -> HOLDOUT.md` or
+ *  `<ws>/s -> .sparra` is denied like the direct path; either view hitting denies. */
 export function makeHoldoutReadDecider(
   ctx: Ctx,
   workspace: string,
@@ -279,20 +283,46 @@ export function makeHoldoutReadDecider(
     return tail !== undefined && segs.slice(0, -1).every((s) => s === "**") && SAFE_RECURSIVE_TAILS.has(tail);
   };
 
-  // A single-file READ is blocked when it IS / sits under a holdout artifact.
+  // SYMLINK-RESOLVED view of the same protected set. The checks below are lexical, so a link inside
+  // the workspace (`<ws>/s -> <root>/.sparra`, `<ws>/h -> HOLDOUT.md`) would read a protected artifact
+  // under an innocent name. Every target/root is ALSO judged after `realpathDeep` against realpath'd
+  // protected paths (both sides resolved, so macOS `/var` vs `/private/var` agrees); it is denied if
+  // EITHER view hits. An unresolvable target (EACCES, loop) gets the lexical verdict only — the real
+  // view can add a deny, never remove one.
+  const real = (p: string) => realpathDeep(p) ?? p;
+  const realSparraDir = real(sparraDir);
+  const realProtected = new Set([...protectedFiles].map((p) => fold(real(p))));
+  const realInputDirs = inputDirs.map(real);
+  const realArtifacts = artifacts.map(real);
+  const isRealRoleInput = (r: string) =>
+    !realProtected.has(fold(r)) && !basenamesFolded.has(fold(path.basename(r))) && realInputDirs.some((d) => within(r, d));
+
+  // A single-file READ is blocked when it IS / sits under a holdout artifact (either view).
   const blockedReadTarget = (t: string) => {
     const abs = resolve(t);
-    if (isProtectedFile(abs)) return true;
-    return within(abs, sparraDir) && !isRoleInput(abs);
+    if (isProtectedFile(abs) || (within(abs, sparraDir) && !isRoleInput(abs))) return true;
+    const r = realpathDeep(abs);
+    return r !== null && (realProtected.has(fold(r)) || (within(r, realSparraDir) && !isRealRoleInput(r)));
   };
   // A recursive SEARCH ROOT (the Grep `path`, else the cwd) reaches the holdout when it IS the
   // holdout scope, sits UNDER it, or CONTAINS it (is an ancestor) — the search descends into it.
   // A pathless Grep searches the cwd, so the cwd is the root then (this is the pathless-search leak:
   // contract/decomposer run with cwd = the holdout-bearing repo root).
-  const blockedSearchRoot = (abs: string) =>
-    isProtectedFile(abs) ||
-    (within(abs, sparraDir) && !isRoleInput(abs)) ||
-    (!isRoleInput(abs) && artifacts.some((a) => within(a, abs)));
+  const blockedSearchRoot = (abs: string) => {
+    if (
+      isProtectedFile(abs) ||
+      (within(abs, sparraDir) && !isRoleInput(abs)) ||
+      (!isRoleInput(abs) && artifacts.some((a) => within(a, abs)))
+    )
+      return true;
+    const r = realpathDeep(abs);
+    return (
+      r !== null &&
+      (realProtected.has(fold(r)) ||
+        (within(r, realSparraDir) && !isRealRoleInput(r)) ||
+        (!isRealRoleInput(r) && realArtifacts.some((a) => within(a, r))))
+    );
+  };
 
   // Expand shell brace alternatives (`{a,b}` → ["a","b"]); handles nesting and multiple groups.
   const expandBraces = (pat: string): string[] => {

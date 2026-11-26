@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 /** Tools that write to the filesystem. */
@@ -11,6 +12,59 @@ export function within(child: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+/**
+ * The path a tool call would REALLY touch: `p` with every symlink resolved. When `p` (or a tail of
+ * it) does not exist yet — a new write target — the deepest existing ancestor is resolved and the
+ * missing tail re-joined, so `<ws>/new/dir/file.ts` maps to `<real ws>/new/dir/file.ts`. A DANGLING
+ * symlink on the way is followed through its link text (a write would create its target), bounded
+ * so a loop terminates. Returns null on any other error (EACCES, ELOOP, a loop) — callers must treat
+ * null as "cannot prove where this lands", never as inside.
+ */
+export function realpathDeep(p: string): string | null {
+  let cur = path.resolve(p);
+  let tail: string[] = [];
+  for (let hops = 0; hops < 64; hops++) {
+    try {
+      return path.join(fs.realpathSync(cur), ...tail);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+    }
+    let link: string | null = null;
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) link = fs.readlinkSync(cur);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+    }
+    if (link !== null) {
+      cur = path.resolve(path.dirname(cur), link); // dangling link: continue from where it points
+      continue;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    tail = [path.basename(cur), ...tail];
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Symlink-aware containment: `child` is within one of `parents` BOTH lexically AND after resolving
+ * symlinks on both sides (`realpathDeep`). The lexical view alone let `<ws>/link -> /elsewhere` pass
+ * for `<ws>/link/x`; the real view alone would mis-handle macOS `/var` vs `/private/var` if only one
+ * side were resolved. Fail-safe: an unresolvable child (null) is never inside.
+ */
+export function withinBoth(child: string, parents: string[]): boolean {
+  if (!parents.some((r) => within(child, r))) return false;
+  const real = realpathDeep(child);
+  if (real === null) return false;
+  return parents.some((r) => {
+    const rr = realpathDeep(r);
+    return rr !== null && within(real, rr);
+  });
+}
+
 function filePathOf(input: any): string | undefined {
   return (input?.file_path ?? input?.path ?? input?.notebook_path) as string | undefined;
 }
@@ -20,13 +74,14 @@ function filePathOf(input: any): string | undefined {
  * canUseTool callbacks. Each returns a deny-reason string, or null to allow.
  */
 
-/** Deny a write whose target is outside any of writeRoots. */
+/** Deny a write whose target is outside any of writeRoots — lexically OR after symlink resolution
+ *  (a `<ws>/link -> /elsewhere` must not carry a write out of scope; see {@link withinBoth}). */
 export function denyWriteOutsideRoots(toolName: string, input: any, writeRoots: string[]): string | null {
   if (!WRITE_TOOLS.has(toolName) || writeRoots.length === 0) return null;
   const fp = filePathOf(input);
   if (!fp) return null;
   const abs = path.isAbsolute(fp) ? fp : path.resolve(writeRoots[0]!, fp);
-  const ok = writeRoots.some((r) => within(abs, r));
+  const ok = withinBoth(abs, writeRoots);
   return ok ? null : `Write blocked: ${abs} is outside the allowed work scope (${writeRoots.join(", ")}). If this change is genuinely needed, log it as a proposal instead.`;
 }
 
@@ -347,8 +402,9 @@ function allowFilterPipe(cmd: string, allowPrefixes: string[], denyExtra: string
 /**
  * THE self-verify safety rule, shared by the generator's `allowVerifyBash` allow-hook and the
  * harness-side command executor (`src/build/exec.ts`): only a single, self-contained verification
- * command qualifies. Returns a human-readable reason when `cmd` is DISQUALIFIED (chaining,
- * redirect `|`/`>`/`<`, network install, mutation, commit, control chars), or null when it is safe.
+ * command qualifies. Returns a human-readable reason when `cmd` is DISQUALIFIED (chaining incl. a
+ * bare `&`, redirect `|`/`>`/`<`, `$(`/`${`/backtick expansion, network install, mutation, commit,
+ * control chars), or null when it is safe.
  *
  * DELIBERATELY strict — `|` and `>` always disqualify HERE. The output-shaping filter-pipe carve-out
  * ({@link allowVerifyBash} → `allowFilterPipe`) lives ONLY in the allow-hook, which grants the Claude
@@ -374,7 +430,9 @@ export function unsafeVerifyCommandReason(cmd: string, denyExtra: string[] = [])
   // Anything that could chain, redirect, reach the network, mutate the tree, install, or commit
   // disqualifies — only a single, self-contained verification command is granted.
   const disqualify = [
-    "&&", "||", ";", "|", "`", "$(", ">", "<", "rm ", "mv ", "cp ", "tee ", "sed -i", "chmod ", "chown ",
+    // A bare `&` backgrounds and SEPARATES commands (`npm test & touch x`); `${…}` is runtime
+    // expansion. The filter-pipe carve-out strips its permitted fd-dups (`2>&1`) BEFORE calling this.
+    "&&", "||", ";", "|", "&", "`", "$(", "${", ">", "<", "rm ", "mv ", "cp ", "tee ", "sed -i", "chmod ", "chown ",
     "git commit", "git push", "git reset", "git checkout", "git clean", "git rm",
     "curl", "wget", "nc ", "ssh ", "scp ", "npm install", "npm i ", "npm ci", "npm publish",
     "yarn add", "pnpm add", "pip install", "sudo ",
@@ -392,14 +450,29 @@ export function unsafeVerifyCommandReason(cmd: string, denyExtra: string[] = [])
  * `.sparra` read is still denied before this can grant it — keep the holdout decider in the deny
  * list. A read with NO explicit path (a Glob/Grep over the cwd) is NOT auto-granted here (it could
  * surface a cwd-resident holdout); it defers to the permission mode, so this never broadens scope
- * beyond an explicit in-scope target.
+ * beyond an explicit in-scope target. The target must be in scope both lexically AND after symlink
+ * resolution ({@link withinBoth}) — `<ws>/link -> /elsewhere` is not auto-approved. A Glob whose
+ * `pattern` is absolute or has a `..` segment can enumerate outside its `path`, so it is not
+ * auto-approved either (Grep's `glob` is an rg filter WITHIN the search path and needs no check).
  */
 export function allowReadInScope(toolName: string, input: any, readScopes: string[]): string | null {
   if (!READ_TOOLS.has(toolName) || readScopes.length === 0) return null;
   const target = (input?.file_path ?? input?.path) as string | undefined;
   if (!target) return null; // pathless search → defer to the permission mode (don't broaden)
+  if (toolName === "Glob" && globPatternEscapes(input?.pattern)) return null;
   const abs = path.isAbsolute(target) ? target : path.resolve(readScopes[0]!, target);
-  return readScopes.some((r) => within(abs, r)) ? `Auto-approved in-scope ${toolName}: ${abs}` : null;
+  return withinBoth(abs, readScopes) ? `Auto-approved in-scope ${toolName}: ${abs}` : null;
+}
+
+/** Can a Glob `pattern` reach outside the dir it is rooted at — absolute (`/etc/*`, `~/x`) or carrying
+ *  a `..` segment (`../../**`, `src/../../x`, also inside a brace alternative `{a,..}/x`)? A
+ *  non-string pattern is treated as escaping (default-deny: never auto-approved). */
+function globPatternEscapes(pattern: unknown): boolean {
+  if (pattern === undefined) return false;
+  if (typeof pattern !== "string") return true;
+  // An absolute/home-rooted pattern, or a brace alternative that is one (`{/etc,src}/*`).
+  if (path.isAbsolute(pattern) || /(?:^|[{,])\s*[/\\~]/.test(pattern)) return true;
+  return pattern.split(/[/\\{},]/).some((seg) => seg.trim() === "..");
 }
 
 /** Deny Bash that mutates the filesystem (for read-only / read-mostly roles). */
@@ -449,7 +522,10 @@ export function firstDeny(toolName: string, input: any, deciders: Array<(t: stri
  * Grammar (default-deny): `rm` + only `-r`/`-R`/`-f` flag clusters + one or more operands, each one
  * of `$TMPDIR/<rel>`, `"$TMPDIR"/<rel>`, `"$TMPDIR/<rel>"`, `${TMPDIR}/<rel>` (only when the session's
  * `TMPDIR` really is the scratch dir), or an absolute path under `tmpDir`. `<rel>` is non-empty, has no
- * `..` segment, and uses only `[A-Za-z0-9._+*@-/]` (a trailing glob like `m10-verify.*` is fine). Any
+ * `.`/`..` segment and no segment that starts with `.` AND carries a glob char (`.*`, `.?`, `.[a-z]*` —
+ * under bash 3.2 / `sh` `.*` matches `..`, so a `.*` segment repeated twice under `$TMPDIR` escapes the scratch), and uses only
+ * `[A-Za-z0-9._+*@-/]` (a trailing glob like `m10-verify.*` is fine). An absolute operand's RAW
+ * segments are checked the same way (before `path.relative` normalizes `..` away). Any
  * shell metacharacter, chaining, substitution or control char → not approved (falls back to the
  * permission mode). Deny-deciders run first, so e.g. `denyBashContains`' `rm -rf /` still wins for an
  * absolute operand — use the `$TMPDIR` form.
@@ -484,8 +560,14 @@ export function allowScratchRm(toolName: string, input: any, tmpDir: string, env
       if (!r || r.startsWith("..") || path.isAbsolute(r)) return null;
       rel = r;
     } else return null;
-    if (!REL.test(rel) || rel.split("/").includes("..")) return null;
+    if (!REL.test(rel) || unsafeRmSegment(rel) || (op.startsWith("/") && unsafeRmSegment(op))) return null;
     if (/^[*./]+$/.test(rel)) return null; // `$TMPDIR/*`, `$TMPDIR/.` — the whole scratch goes at session end anyway
   }
   return `Auto-approved scratch cleanup inside the session TMPDIR: ${cmd.slice(0, 80)}`;
+}
+
+/** An rm operand segment that can climb out of the scratch dir: `.`/`..` themselves, or a dot-prefixed
+ *  glob (`.*`, `.?`, `.[ab]`) which a shell may expand to `..` (bash 3.2 / `sh` without `globskipdots`). */
+function unsafeRmSegment(p: string): boolean {
+  return p.split("/").some((seg) => seg === "." || seg === ".." || (seg.startsWith(".") && /[*?[]/.test(seg)));
 }

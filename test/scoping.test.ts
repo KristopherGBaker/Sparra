@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { scopedWriterHooks } from "../src/sdk/hooks.ts";
 import {
   within,
+  withinBoth,
+  realpathDeep,
   firstDeny,
   denyWriteOutsideRoots,
   denyWriteNotFile,
@@ -599,5 +605,133 @@ describe("allowVerifyBash — env-var prefix (U-EP, allow-hook only)", () => {
   it("EP-regression: filter-pipe shape still grants (no env prefix)", () => {
     expect(allowVerifyBash("Bash", { command: "npm test | tail -5" }, VERIFY)).toMatch(/output-shaping/);
     expect(allowVerifyBash("Bash", { command: "npm test 2>&1 | grep fail" }, VERIFY)).toMatch(/output-shaping/);
+  });
+});
+
+describe("sec-a — lone `&` / `${` are disqualified (verify allow-hook + shared rule)", () => {
+  const P = ["npm test"];
+  it("a bare `&` never auto-approves: plain, env-prefixed, and filter-pipe left stage", () => {
+    for (const command of [
+      "npm test & touch x",
+      "FOO=bar npm test & touch x",
+      "npm test & touch x | tail -5",
+      "FOO=bar npm test & touch x | tail -5",
+      "npm test &",
+      "npm test & 2>&1 | tail -5", // fd-dup stripped first, the surviving `&` still disqualifies
+      "npm test 2>&1& | tail -5",
+      "npm test &>/dev/null | tail -5",
+      "npm test ${X}",
+      "FOO=bar npm test ${X}",
+      "npm test ${X} | tail -5",
+    ])
+      expect(allowVerifyBash("Bash", { command }, P), command).toBeNull();
+  });
+  it("unsafeVerifyCommandReason names a reason for `${…}` and a lone `&`", () => {
+    expect(unsafeVerifyCommandReason("npm test ${X}")).toMatch(/\$\{/);
+    expect(unsafeVerifyCommandReason("npm test & x")).toMatch(/"&"/);
+    expect(unsafeVerifyCommandReason("npm test && x")).toMatch(/"&&"/); // `&&` still reported as itself
+    expect(unsafeExecReason("npm test & x")).not.toBeNull(); // the executor shares the rule
+  });
+  it("existing allowed shapes still auto-approve (fd-dup redirects stripped before the shared check)", () => {
+    for (const command of [
+      "npm test",
+      "npm test -- --run",
+      "npm test 2>&1 | tail -20",
+      "npm test 1>&2 | tail -20",
+      "npm test >&2 | tail -20",
+      "FOO=bar npm test",
+      "FOO=bar npm test 2>&1 | tail -20",
+      "npm test | grep x",
+    ])
+      expect(allowVerifyBash("Bash", { command }, P), command).not.toBeNull();
+  });
+});
+
+describe("sec-a — symlink-aware scope checks (real temp dirs + real symlinks)", () => {
+  const mk = () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-seca-"));
+    const ws = path.join(base, "ws");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(path.join(ws, "real"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret"), "s\n");
+    fs.writeFileSync(path.join(ws, "real", "a.ts"), "a\n");
+    fs.symlinkSync(outside, path.join(ws, "link"));
+    fs.symlinkSync(path.join(outside, "secret"), path.join(ws, "filelink"));
+    fs.symlinkSync(path.join(outside, "not-yet"), path.join(ws, "dangling"));
+    return { base, ws, outside, done: () => fs.rmSync(base, { recursive: true, force: true }) };
+  };
+  async function hookDecision(cfg: ReturnType<typeof scopedWriterHooks>, tool_name: string, tool_input: unknown) {
+    const cb = cfg.PreToolUse![0]!.hooks[0]!;
+    const out: any = await cb({ hook_event_name: "PreToolUse", tool_name, tool_input } as any, "id", {} as any);
+    return out?.hookSpecificOutput?.permissionDecision ?? "defer";
+  }
+
+  it("a Write/Edit through an in-workspace symlink to outside is denied by the writer guard", async () => {
+    const f = mk();
+    const cfg = scopedWriterHooks([f.ws], []);
+    expect(await hookDecision(cfg, "Write", { file_path: path.join(f.ws, "link", "x"), content: "" })).toBe("deny");
+    expect(await hookDecision(cfg, "Edit", { file_path: path.join(f.ws, "link", "secret") })).toBe("deny");
+    expect(await hookDecision(cfg, "Write", { file_path: path.join(f.ws, "filelink"), content: "" })).toBe("deny");
+    expect(await hookDecision(cfg, "Write", { file_path: path.join(f.ws, "dangling"), content: "" })).toBe("deny");
+    expect(await hookDecision(cfg, "Write", { file_path: "link/x", content: "" })).toBe("deny"); // relative form
+    expect(await hookDecision(cfg, "Write", { file_path: path.join(f.ws, "real", "x"), content: "" })).not.toBe("deny");
+    expect(denyWriteOutsideRoots("Write", { file_path: path.join(f.ws, "link", "x") }, [f.ws])).toMatch(/outside/);
+    f.done();
+  });
+
+  it("allowReadInScope does not auto-approve a read through a symlink out of scope; real in-scope still allowed", () => {
+    const f = mk();
+    expect(allowReadInScope("Read", { file_path: path.join(f.ws, "link", "secret") }, [f.ws])).toBeNull();
+    expect(allowReadInScope("Read", { file_path: path.join(f.ws, "filelink") }, [f.ws])).toBeNull();
+    expect(allowReadInScope("Grep", { pattern: "x", path: path.join(f.ws, "link") }, [f.ws])).toBeNull();
+    expect(allowReadInScope("Read", { file_path: path.join(f.ws, "real", "a.ts") }, [f.ws])).toMatch(/Auto-approved/);
+    f.done();
+  });
+
+  it("a symlink that stays INSIDE the scope is still fine", () => {
+    const f = mk();
+    fs.symlinkSync(path.join(f.ws, "real"), path.join(f.ws, "inner"));
+    expect(denyWriteOutsideRoots("Write", { file_path: path.join(f.ws, "inner", "x") }, [f.ws])).toBeNull();
+    expect(allowReadInScope("Read", { file_path: path.join(f.ws, "inner", "a.ts") }, [f.ws])).toMatch(/Auto-approved/);
+    f.done();
+  });
+
+  it("a not-yet-existing in-scope target is allowed; /var vs /private/var spellings do not false-deny", () => {
+    const f = mk();
+    const realWs = fs.realpathSync(f.ws);
+    const target = path.join(f.ws, "new", "dir", "file.ts");
+    expect(denyWriteOutsideRoots("Write", { file_path: target }, [f.ws])).toBeNull();
+    // Root and target spelled the SAME way (either spelling) are fine — both sides are realpath'd.
+    expect(denyWriteOutsideRoots("Write", { file_path: path.join(realWs, "new", "x.ts") }, [realWs])).toBeNull();
+    expect(allowReadInScope("Read", { file_path: path.join(realWs, "real", "a.ts") }, [realWs])).toMatch(/Auto-approved/);
+    expect(realpathDeep(target)).toBe(path.join(realWs, "new", "dir", "file.ts"));
+    f.done();
+  });
+
+  it("realpathDeep follows dangling links and fails safe (null) on a symlink loop", () => {
+    const f = mk();
+    expect(realpathDeep(path.join(f.ws, "dangling"))).toBe(path.join(fs.realpathSync(f.outside), "not-yet"));
+    fs.symlinkSync(path.join(f.ws, "loopB"), path.join(f.ws, "loopA"));
+    fs.symlinkSync(path.join(f.ws, "loopA"), path.join(f.ws, "loopB"));
+    expect(realpathDeep(path.join(f.ws, "loopA", "x"))).toBeNull();
+    expect(withinBoth(path.join(f.ws, "loopA", "x"), [f.ws])).toBe(false);
+    expect(denyWriteOutsideRoots("Write", { file_path: path.join(f.ws, "loopA", "x") }, [f.ws])).not.toBeNull(); // deny stays deny
+    expect(allowReadInScope("Read", { file_path: path.join(f.ws, "loopA") }, [f.ws])).toBeNull();
+    f.done();
+  });
+});
+
+describe("sec-a — allowReadInScope does not auto-approve a Glob pattern that escapes its path", () => {
+  const ws = "/work";
+  it("absolute or `..`-segment Glob patterns are not auto-approved", () => {
+    for (const pattern of ["../../**", "/etc/*", "src/../../x/*", "{src,..}/**", "{/etc,src}/*", "~/x/*", " ../x"])
+      expect(allowReadInScope("Glob", { path: ws, pattern }, [ws]), pattern).toBeNull();
+  });
+  it("ordinary in-path Glob patterns (incl. dotted names) are still auto-approved", () => {
+    for (const pattern of ["src/**/*.ts", "**/*.md", "..foo/*", "a..b", ".github/*"])
+      expect(allowReadInScope("Glob", { path: ws, pattern }, [ws]), pattern).toMatch(/Auto-approved/);
+    // Grep's `glob` is a filter within the search path — unchanged.
+    expect(allowReadInScope("Grep", { path: ws, pattern: "x", glob: "*.ts" }, [ws])).toMatch(/Auto-approved/);
   });
 });
