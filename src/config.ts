@@ -665,6 +665,25 @@ export interface SparraConfig {
   /** Cross-run memory retrieval (`src/memory.ts`). */
   memory: MemoryConfig;
 
+  /** Per-session `sprj-*` scratch lifecycle (`src/util/scratch.ts`). */
+  scratch: {
+    /** Keep each session's scratch folder after it ends (debugging). Default false; the
+     *  `SPARRA_KEEP_SCRATCH=1` env var does the same. */
+    keep: boolean;
+    /** Age fallback (hours idle) after which a scratch with no owner file counts as an orphan. */
+    orphanAgeHours: number;
+    /** Delete orphaned scratch folders when the CLI (role-launching commands) or sparra-run-mcp starts. */
+    sweepOnStart: boolean;
+  };
+
+  /** Disk-space preflight before a sandboxed role session launches. 0 disables a check. */
+  disk: {
+    /** Warn when free space (GB) on the temp or workspace volume is below this. Default 50. */
+    warnFreeGb: number;
+    /** Refuse to launch below this many free GB. Default 10. */
+    minFreeGb: number;
+  };
+
   /** `reflect` phase knobs. */
   reflect: {
     /** Opt-in semantic recurrence matching for the upstream (harness-level) inbox. */
@@ -975,6 +994,8 @@ export function defaultConfig(): SparraConfig {
     scriptHooks: {},
     // "recent" = today's most-recent memory.md injection, byte-identical; "relevant" opts into retrieval.
     memory: { retrieval: "recent", tokenBudget: 1000 },
+    scratch: { keep: false, orphanAgeHours: 6, sweepOnStart: true },
+    disk: { warnFreeGb: 50, minFreeGb: 10 },
     reflect: {
       dedupe: {
         enabled: false,

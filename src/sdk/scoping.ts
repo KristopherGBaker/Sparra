@@ -438,3 +438,54 @@ export function firstDeny(toolName: string, input: any, deciders: Array<(t: stri
   }
   return null;
 }
+
+/**
+ * ALLOW-decider: auto-approve a role deleting its OWN temp files — `rm` whose every operand is
+ * strictly inside the session's scratch `TMPDIR`. Roles make large isolated copies under `$TMPDIR`
+ * (a `make verify` copy is ~14 GB) and the permission classifier declined their `rm -rf`, so the copy
+ * stayed until a human cleared it. Scratch is per-session and never holds the artifact, so deleting
+ * inside it is always safe.
+ *
+ * Grammar (default-deny): `rm` + only `-r`/`-R`/`-f` flag clusters + one or more operands, each one
+ * of `$TMPDIR/<rel>`, `"$TMPDIR"/<rel>`, `"$TMPDIR/<rel>"`, `${TMPDIR}/<rel>` (only when the session's
+ * `TMPDIR` really is the scratch dir), or an absolute path under `tmpDir`. `<rel>` is non-empty, has no
+ * `..` segment, and uses only `[A-Za-z0-9._+*@-/]` (a trailing glob like `m10-verify.*` is fine). Any
+ * shell metacharacter, chaining, substitution or control char → not approved (falls back to the
+ * permission mode). Deny-deciders run first, so e.g. `denyBashContains`' `rm -rf /` still wins for an
+ * absolute operand — use the `$TMPDIR` form.
+ */
+export function allowScratchRm(toolName: string, input: any, tmpDir: string, envTmpDir: string | undefined): string | null {
+  if (toolName !== "Bash" || !tmpDir) return null;
+  const cmd = String(input?.command ?? "").trim();
+  if (/[\x00-\x1f;&|<>`()\\]/.test(cmd) || cmd.includes("$(")) return null;
+  const tokens = cmd.split(/\s+/);
+  if (tokens[0] !== "rm") return null;
+  let i = 1;
+  while (i < tokens.length && tokens[i]!.startsWith("-")) {
+    if (tokens[i] === "--") {
+      i++;
+      break;
+    }
+    if (!/^-[rRf]+$/.test(tokens[i]!)) return null;
+    i++;
+  }
+  const operands = tokens.slice(i);
+  if (!operands.length) return null;
+  const tmpIsScratch = !!envTmpDir && path.resolve(envTmpDir) === path.resolve(tmpDir);
+  const REL = /^[A-Za-z0-9._+*@\-/]+$/;
+  for (const op of operands) {
+    const m = /^(?:"\$TMPDIR"\/|"\$\{TMPDIR\}"\/|\$TMPDIR\/|\$\{TMPDIR\}\/)(.+)$/.exec(op) ?? /^"(?:\$TMPDIR|\$\{TMPDIR\})\/([^"]+)"$/.exec(op);
+    let rel: string;
+    if (m) {
+      if (!tmpIsScratch) return null;
+      rel = m[1]!;
+    } else if (op.startsWith("/")) {
+      const r = path.relative(tmpDir, op);
+      if (!r || r.startsWith("..") || path.isAbsolute(r)) return null;
+      rel = r;
+    } else return null;
+    if (!REL.test(rel) || rel.split("/").includes("..")) return null;
+    if (/^[*./]+$/.test(rel)) return null; // `$TMPDIR/*`, `$TMPDIR/.` — the whole scratch goes at session end anyway
+  }
+  return `Auto-approved scratch cleanup inside the session TMPDIR: ${cmd.slice(0, 80)}`;
+}

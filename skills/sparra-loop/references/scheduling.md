@@ -34,4 +34,6 @@ Persistent generator worktrees are distinct from evaluator throwaway snapshots; 
 and teardown behavior is covered by `test/unitWorktree.test.ts` and `test/evalWorktree.test.ts`.
 Reuse the same unit name across generator rounds. On both accept and abandon, call
 `remove_unit_worktree(name=…)` or `sparra role rm-worktree --name <name>` (see its own description
-for the default dirty-tree/unmerged-branch refusal and the `force` override).
+for the default dirty-tree/unmerged-branch refusal and the `force` override). A unit merged into an
+integration branch counts as merged when that branch is checked out in the unit's source checkout,
+or name it with `into`. `sparra worktree prune --merged --yes` sweeps every merged unit at once.

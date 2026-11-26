@@ -11,6 +11,7 @@ import { autoEnvBlockedIds } from "../build/envBlockJudge.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
+import { startupScratchSweep } from "../util/scratch.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 
 // The canonical runner↔conductor envelope now lives in `src/roleEnvelope.ts` (a neutral module both
@@ -158,6 +159,7 @@ export function buildRunRolePayload(
         limitHit: r.limitHit, // present → provider limit/unavailability: retry/fall back, NOT a real fail
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
+        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls
         // Fallback provenance: present when the run fell back from the requested backend/model.
         // backend/model above already carry the ACTUAL post-fallback identity — do not rename.
         fallbackFrom: r.fallbackFrom, // {backend, model?} of the requested role that hit a limit
@@ -212,6 +214,7 @@ export function buildRunRolePayload(
         emptyCompletion: r.emptyCompletion, // writer's report failed to emit but files changed → work LANDED: resume/accept, NOT a fail
         filesChanged: r.filesChanged, // writer telemetry: newly-changed path count (>0 → work landed)
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
+        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls
         unitWorktree: r.unitWorktree, // persistent per-unit writer tree {name,dir,branch,created} — reuse next round / tear down on accept
         // Verify-gate advisory: present when the contract gates on configured verify commands but
         // self-verify is off → these commands were approval-blocked, claims may be "unverified".
@@ -265,6 +268,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
   });
   process.stdout.write = ((chunk: unknown, enc?: unknown, cb?: unknown) =>
     (process.stderr.write as (...a: unknown[]) => boolean)(chunk, enc, cb)) as typeof process.stdout.write;
+
+  // Delete role scratch folders (sprj-*) orphaned by a crashed or killed earlier run. Fire-and-forget:
+  // it never blocks the handshake, and it never touches a folder whose owner pid is still running.
+  loadCtxForRole(root, { deferAutoProbe: true })
+    .then((ctx) => startupScratchSweep(ctx.config.scratch, { log: (m) => process.stderr.write(`sparra-run: ${m}\n`) }))
+    .catch(() => {});
 
   const server = new McpServer({ name: "sparra-run", version: "0.1.0" });
 
@@ -414,16 +423,21 @@ export async function startRunRoleServer(root: string): Promise<void> {
   server.tool(
     "remove_unit_worktree",
     "Tear down a PERSISTENT per-unit generator worktree created via run_role's `unitWorktree` (on accept/abandon). " +
-      "By DEFAULT refuses a dirty tree (uncommitted WIP) and an unmerged branch — pass `force: true` to override each. " +
+      "Call it right after a unit is accepted and merged — each unit worktree holds a full build (10+ GB). " +
+      "By DEFAULT refuses a dirty tree (uncommitted WIP) and a branch not merged into the default branch, the source checkout's HEAD, or `into` — pass `force: true` to override each. " +
       "An unknown name lists the known ones. Removes the worktree, deletes its `sparra/<name>` branch, and drops the registry entry.",
     {
       name: z.string().describe("The unitWorktree name to dispose of."),
       force: z.boolean().optional().describe("Override the dirty-tree and unmerged-branch refusals (force-remove + `branch -D`)."),
+      into: z
+        .string()
+        .optional()
+        .describe("The branch the unit was merged into (e.g. an integration branch). Default: the default branch or the HEAD of the checkout the unit was cut from."),
     },
     async (args) => {
       try {
         const ctx = await loadCtxForRole(root);
-        const r = await removeUnitWorktree(ctx, args.name, { force: args.force });
+        const r = await removeUnitWorktree(ctx, args.name, { force: args.force, into: args.into });
         return { content: [{ type: "text" as const, text: JSON.stringify(r, null, 2) }], isError: !r.ok };
       } catch (e) {
         return { content: [{ type: "text" as const, text: `remove_unit_worktree failed: ${(e as Error).message}` }], isError: true };

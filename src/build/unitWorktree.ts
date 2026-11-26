@@ -260,6 +260,13 @@ export async function ensureUnitWorktree(
   return { dir: wtDir, branch, src, created: true };
 }
 
+/** Where a unit branch counts as merged: `into` when given, else the default branch + the source
+ *  checkout's HEAD (deduped, empty entries dropped). */
+function mergeTargets(src: string, into: string | undefined, defaultBranchFn: typeof defaultBranch): string[] {
+  if (into) return [into];
+  return [...new Set([defaultBranchFn(src), "HEAD"].filter(Boolean))];
+}
+
 /** Injectable git seams for disposal — tests inject fakes so no real repo is required. */
 export interface RemoveUnitWorktreeDeps {
   isDirtyFn?: typeof isDirty;
@@ -287,7 +294,7 @@ export interface RemoveUnitWorktreeResult {
 export async function removeUnitWorktree(
   ctx: Ctx,
   name: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; into?: string } = {},
   deps: RemoveUnitWorktreeDeps = {}
 ): Promise<RemoveUnitWorktreeResult> {
   const registry = ctx.store.data.build.unitWorktrees ?? {};
@@ -315,13 +322,16 @@ export async function removeUnitWorktree(
     };
   }
   // Refuse an unmerged branch unless forced (the `git branch -d` safety) — never lose unmerged commits.
-  const base = defaultBranchFn(rec.src);
-  if (!force && !(base && isBranchMergedFn(rec.src, rec.branch, base))) {
+  // "Merged" = the branch tip is an ancestor of one of the targets: the default branch, or the HEAD of
+  // the checkout the unit was cut from (an integration branch the conductor merges units into — the
+  // default branch alone refused every such unit). Either way no commit of the unit is lost.
+  const targets = mergeTargets(rec.src, opts.into, defaultBranchFn);
+  if (!force && !targets.some((t) => isBranchMergedFn(rec.src, rec.branch, t))) {
     return {
       ok: false,
       message:
-        `unit worktree ${JSON.stringify(name)} branch ${rec.branch} is not merged into ${base || "the default branch"}; ` +
-        `refusing to remove. Merge it first, or pass force.`,
+        `unit worktree ${JSON.stringify(name)} branch ${rec.branch} is not merged into ${targets.join(" or ") || "the default branch"}; ` +
+        `refusing to remove. Merge it first, pass into=<branch> naming where it was merged, or pass force.`,
     };
   }
 
@@ -345,4 +355,50 @@ export async function removeUnitWorktree(
     removedDir: rec.dir,
     removedBranch: rec.branch,
   };
+}
+
+export interface PruneUnitWorktreesResult {
+  dryRun: boolean;
+  /** Registered unit worktrees that are clean and merged — removed with `yes`. */
+  candidates: string[];
+  /** Kept, with why (dirty / unmerged). */
+  kept: Array<{ name: string; reason: string }>;
+  removed: string[];
+  failed: Array<{ name: string; message: string }>;
+}
+
+/**
+ * `sparra worktree prune --merged [--into <ref>] [--yes]` — remove every registered unit worktree
+ * whose tree is clean and whose branch is merged (see `removeUnitWorktree`). Dry-run by default.
+ * Never forces: a dirty tree or unmerged branch is always kept.
+ */
+export async function pruneMergedUnitWorktrees(
+  ctx: Ctx,
+  opts: { yes?: boolean; into?: string } = {},
+  deps: RemoveUnitWorktreeDeps = {}
+): Promise<PruneUnitWorktreesResult> {
+  const registry = ctx.store.data.build.unitWorktrees ?? {};
+  const isDirtyFn = deps.isDirtyFn ?? isDirty;
+  const defaultBranchFn = deps.defaultBranchFn ?? defaultBranch;
+  const isBranchMergedFn = deps.isBranchMergedFn ?? isBranchMerged;
+  const res: PruneUnitWorktreesResult = { dryRun: !opts.yes, candidates: [], kept: [], removed: [], failed: [] };
+  for (const [name, rec] of Object.entries(registry)) {
+    if (isDirtyFn(rec.dir)) {
+      res.kept.push({ name, reason: `uncommitted changes in ${rec.dir}` });
+      continue;
+    }
+    const targets = mergeTargets(rec.src, opts.into, defaultBranchFn);
+    if (!targets.some((t) => isBranchMergedFn(rec.src, rec.branch, t))) {
+      res.kept.push({ name, reason: `${rec.branch} not merged into ${targets.join(" or ")}` });
+      continue;
+    }
+    res.candidates.push(name);
+  }
+  if (!opts.yes) return res;
+  for (const name of res.candidates) {
+    const r = await removeUnitWorktree(ctx, name, { into: opts.into }, deps);
+    if (r.ok) res.removed.push(name);
+    else res.failed.push({ name, message: r.message });
+  }
+  return res;
 }

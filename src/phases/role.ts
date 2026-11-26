@@ -95,6 +95,10 @@ async function runRoleCommand(
   if (res.remapCount) detail(`remapCount: ${res.remapCount} (.sparra brief reference(s) neutralized; code spans preserved)`);
   if (res.emptyCompletion)
     warn(`emptyCompletion: true — work LANDED (${res.filesChanged ?? 0} file(s) changed) but the report failed to emit; resume sessionId=${res.sessionId} or accept the landed work — NOT a behavioral fail`);
+  if (res.endReason) {
+    const e = res.endReason;
+    detail(`session ended: ${[e.terminalReason && `terminal_reason=${e.terminalReason}`, e.stopReason && `stop_reason=${e.stopReason}`, e.refused && "refused", e.permissionDenials && `${e.permissionDenials} tool call(s) refused by the permission layer (a report saying "the user stopped/rejected" means these — nobody stopped the session)`].filter(Boolean).join(", ")}`);
+  }
   if (res.hitBudget) warn(`hitBudget: true — stopped on the per-call budget cap; resume sessionId=${res.sessionId} (backend=${res.backend})`);
   (res.ok ? ok : warn)(`role-run ${res.ok ? "ok" : "not ok"} — ${res.tokens} tokens` + (res.costUsd ? `, $${res.costUsd.toFixed(3)}` : ""));
   return res;

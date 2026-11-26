@@ -46,6 +46,7 @@ export const PARENT_SAFE_FIELDS = [
   "fallbackFrom",
   "limitHit",
   "hitBudget",
+  "endReason",
   "hitMaxTurns",
   "emptyCompletion",
   "noProgress",

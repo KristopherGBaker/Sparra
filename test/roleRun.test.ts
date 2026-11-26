@@ -1657,6 +1657,71 @@ describe("runRole — writer no-progress fast-fail (Item B)", () => {
   });
 });
 
+describe("runRole — runner fixes from the Mneme field build", () => {
+  it("a generator that COMMITTED its work (clean tree, HEAD moved) is not noProgress", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const heads = ["aaa", "bbb"];
+    let i = 0;
+    const r = await runRole({
+      ctx,
+      roleKind: "generator",
+      brief: "Build the artifact.",
+      runSessionFn: recorder().fn,
+      changedFilesFn: () => [], // clean before AND after — the work is in commits
+      headFn: () => heads[Math.min(i++, 1)]!,
+      committedFilesFn: (_w, base) => (base === "aaa" ? [path.join(dir, "src/a.ts"), path.join(dir, "src/b.ts")] : null),
+    });
+    expect(r.noProgress).toBeUndefined();
+    expect(r.filesChanged).toBe(2);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an unchanged HEAD and clean tree is still noProgress", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({
+      ctx,
+      roleKind: "generator",
+      brief: "Build the artifact.",
+      runSessionFn: recorder("nothing").fn,
+      changedFilesFn: () => [],
+      headFn: () => "aaa",
+      committedFilesFn: () => [path.join(dir, "x")],
+    });
+    expect(r.noProgress).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const [label, over] of [
+    ["usage limit", { ok: false, subtype: "error_during_execution", resultText: "You've hit your limit · resets 3pm", limitHit: { kind: "usage", raw: "limit" } }],
+    ["refusal", { ok: true, resultText: "# Sorry\n\nI can't help with that assertion.", refused: true }],
+    ["non-contract text", { ok: true, resultText: "I'm sorry, I can't help with this." }],
+  ] as const) {
+    it(`a contract-generator ${label} never overwrites the existing contract`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      const contractPath = path.join(dir, "contract.md");
+      fs.writeFileSync(contractPath, "# Contract\n\n## Assertions\n1. PRIOR-DRAFT\n");
+      const fn = async (p: RunSessionParams): Promise<RunResult> => ({ ...(await recorder().fn(p)), ...over }) as RunResult;
+      const res = await runRole({ ctx, roleKind: "contract-generator", brief: "revise", contractPath, runSessionFn: fn });
+      expect(fs.readFileSync(contractPath, "utf8")).toContain("PRIOR-DRAFT");
+      expect(res.outPath).toBe(contractPath);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("surfaces the backend's end-of-session facts (terminal/stop reason, permission denials)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const fn = async (p: RunSessionParams): Promise<RunResult> => ({
+      ...(await recorder().fn(p)),
+      terminalReason: "completed",
+      stopReason: "end_turn",
+      permissionDenials: 3,
+    });
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: fn, changedFilesFn: () => [] });
+    expect(r.endReason).toEqual({ terminalReason: "completed", stopReason: "end_turn", permissionDenials: 3 });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe("runRole — content-based writer progress detection (U-C)", () => {
   // A file dirty at run START. On a continuation/fix round the workspace is already dirty, so
   // path-set membership can't tell an edit-to-this-file from no work — content comparison can.

@@ -135,6 +135,24 @@ sparra clean [--yes] [--force]
 - **Hard invariants:** never removes the main checkout, never deletes the default branch or the
   current branch, never deletes an unmerged branch without `--force`.
 
+## Reclaiming disk — `sparra gc` and `sparra worktree prune --merged`
+Two zero-spend housekeeping commands that work without `sparra init`; both are dry runs until `--yes`.
+
+```
+sparra gc [--yes] [--older-than <hours>] [--json]
+sparra worktree prune --merged [--into <ref>] [--yes]
+```
+
+- **`gc`** lists every role scratch folder (`sprj-*` in the temp dir) with its state — `live`
+  (owner pid running), `orphan` (owner gone, or owner-less and idle ≥ `scratch.orphanAgeHours` /
+  `--older-than`), `recent` — and size, and with `--yes` deletes the orphans. A live run's folder is
+  never touched. Scratch is normally deleted when its session ends; `gc` catches what a `kill -9` left.
+- **`worktree prune --merged`** removes every registered unit worktree whose tree is clean and whose
+  branch is merged into `--into`, else the default branch or the HEAD of the checkout it was cut from.
+  It never forces; a dirty or unmerged unit is listed as kept.
+
+See [configuration](configuration.md#role-scratch--disk-space-scratch-disk).
+
 ## Script hooks fire points
 
 If [`scriptHooks`](configuration.md#script-hooks-scripthooks) is configured, every **hookable**

@@ -167,6 +167,8 @@ export async function consumeQuery(
         if (info.status === "rejected" || info.overageStatus === "rejected") {
           pendingLimit = limitFromRateInfo(info);
         }
+      } else if (msg.type === "system" && (msg as any).subtype === "model_refusal_no_fallback") {
+        result.refused = true;
       } else if (msg.type === "system" && (msg as any).subtype === "init") {
         result.sessionId = (msg as any).session_id;
         req.onEvent?.({ kind: "init", sessionId: result.sessionId, model: (msg as any).model });
@@ -189,6 +191,10 @@ export async function consumeQuery(
         result.costUsd = Number(m.total_cost_usd ?? 0);
         result.tokens = totalTokens(m.modelUsage);
         result.numTurns = Number(m.num_turns ?? 0);
+        if (typeof m.terminal_reason === "string") result.terminalReason = m.terminal_reason;
+        if (typeof m.stop_reason === "string") result.stopReason = m.stop_reason;
+        if (m.stop_reason === "refusal") result.refused = true;
+        if (Array.isArray(m.permission_denials)) result.permissionDenials = m.permission_denials.length;
         req.onEvent?.({ kind: "result", ok: m.subtype === "success", costUsd: result.costUsd, subtype: m.subtype });
         if (m.subtype === "success") {
           result.ok = true;

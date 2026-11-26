@@ -13,7 +13,12 @@ Classify from the canonical summary before changing the artifact:
 - `hitBudget: true`: resume the same session with a raised `maxBudgetUsd`, first checking landed
   work when `filesChanged > 0`.
 - `noProgress: true`: check that the brief is actionable and workspace readable, then rerun; this
-  is not behavioral FAIL feedback.
+  is not behavioral FAIL feedback. Commits the writer made count as progress, so a writer that
+  committed its work and left a clean tree is no longer flagged.
+- A report claiming "the user stopped the session": check `endReason.permissionDenials` — the
+  permission layer refused that many tool calls and the CLI words each refusal as the user's.
+- A refusal at launch (`disk.minFreeGb`): free space with `sparra gc --yes` (orphaned role scratch)
+  and `sparra worktree prune --merged --yes`, then rerun.
 - `hitMaxTurns: true`: resume the same role/session with a short “continue where you left off”
   brief. Do not pivot. A recovered report does not clear `hitMaxTurns`. To avoid the cap up front on
   a known verify-heavy role, pre-size its turn budget with MCP `run_role`'s `maxTurns` (see its

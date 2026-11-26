@@ -31,6 +31,9 @@ import { cmdMeasure } from "./phases/measure.ts";
 import { cmdTrace, parseTraceArgs } from "./phases/trace.ts";
 import { promptDrift, summarizePromptDrift } from "./prompts.ts";
 import { parse } from "./util/args.ts";
+import { startupScratchSweep } from "./util/scratch.ts";
+import { cmdGc } from "./phases/gc.ts";
+import { cmdWorktreePrune } from "./phases/worktree.ts";
 import { withPhaseHooks, type PhaseHooksDeps } from "./phaseHooks.ts";
 
 const HELP = `${color.bold("sparra")} — autonomous build harness on the Claude Agent SDK
@@ -62,6 +65,9 @@ ${color.bold("Commands")}
   finish [--pr|--merge --yes] [--teardown] [--force] [--branch <name>] [--new "<title>"]
                                                 close out a cycle: land the Sparra branch (PR/ff-only), tear down, archive
   clean [--yes] [--force]                       prune stale sparra worktrees/branches + refs/sparra/snapshots refs (dry-run by default)
+  gc [--yes] [--older-than <hours>] [--json]    list role scratch folders (sprj-* in the temp dir) with state + size; --yes deletes the orphans (owner pid gone, or no owner file and idle ≥ scratch.orphanAgeHours); never a live run's folder (dry-run by default)
+  worktree prune --merged [--into <ref>] [--yes]
+                                                remove registered unit worktrees (--unit-worktree / run_role unitWorktree) that are clean and merged into --into, else the default branch or the HEAD of the checkout they were cut from; never forces (dry-run by default)
   role run --kind <r> [--backend b] [--model m] [--effort low|medium|high|xhigh|max] [--brief f|--brief-text s] [--contract f] [--prior-critique f]… [--prior-blocking f]… [--report f] [--holdout f] [--out f] [--workspace d] [--budget <usd>] [--max-turns <n>] [--verify] [--json] [--resume-session <id>] [--resume-backend <b>] [--worktree [--keep-worktree]] [--unit-worktree <name>] [--expected-head <sha>] [--eval-base <ref>] [--baseline-command <cmd>]
                                                 run ONE role once on a chosen backend (holdout wall enforced) — the cross-model seam (--budget overrides build.maxBudgetUsdPerItem, 0 = unlimited; --max-turns overrides build.maxTurnsPerSession for this call, positive integers only — 0/invalid falls back to the config default; --verify lets an in-place generator auto-run build.verifyCommands; --worktree runs an evaluator/reviewer/contract-evaluator in a temp WIP-snapshot worktree, torn down after — --keep-worktree retains it; --unit-worktree <name> runs the GENERATOR in a PERSISTENT named per-unit worktree reused across rounds — tear down with 'role rm-worktree'; repeatable --prior-critique inlines prior-round critique files into a contract-evaluator re-critique or a contract-generator revision, .sparra/ paths OK; a contract-generator persists its produced contract to --contract (replacing an older draft there), reported on outPath; repeatable --prior-blocking inlines prior-round accepted blocking files into an evaluator re-grade so the evaluator doesn't whipsaw-bounce an accepted fix, .sparra/ paths OK; evaluator only: --report <f> inlines the generator's report (runner reads, holdout-scrubs, labels it; contents never returned, .sparra/ paths OK) — rejected for other roles; judge roles: --expected-head <sha> verifies the graded HEAD before launch, --eval-base <ref> scopes the changed-files judgment to <ref>..HEAD + WIP; evaluator only: --baseline-command <cmd> runs the allowlisted command at --eval-base's SHA in a throwaway worktree, injecting a runner-owned [VERIFIED BASELINE] the evaluator trusts over prose carveouts)
                                                 Claude contract-evaluators on --worktree may auto-run configured bare verify commands through the strict allow-hook; in-place contract evaluation gets no grant
@@ -278,6 +284,7 @@ async function main(): Promise<void> {
     // tokens, so the probe runs only AFTER validation (inside `cmdRoleRun`). Other subcommands
     // (`measure`, `role rm-worktree`) have no such gate, so they probe right here — unchanged.
     const roleCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    if (cmd !== "measure") startupScratchSweep(roleCtx.config.scratch);
     // Surface a newer-default (`stale`) / conflicting prompt once on the standalone role-runner
     // path, so a fresh `sparra eval` / `role run` / `measure` learns an adoptable default exists
     // (the build phase already does this via the same summarizer). Quiet when non-actionable.
@@ -324,6 +331,7 @@ async function main(): Promise<void> {
   // invocation spends zero tokens and creates no run dir).
   if (cmd === "conduct") {
     const conductCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    startupScratchSweep(conductCtx.config.scratch);
     // `--status <runId>` / `--list` are ZERO-SPEND, read-only reporting surfaces. Classify FIRST (a
     // pure check) so an illegal combo — a prompt alongside them, or `--status` with `--list`/
     // `--resume`/`--decide` — is rejected with exit 1 and no side effects BEFORE any other routing.
@@ -364,6 +372,29 @@ async function main(): Promise<void> {
   // `trace` is a STANDALONE, zero-spend, read-only lineage surface — like `conduct --status` it works
   // WITHOUT `sparra init` (config-less context; the auto-probe is deferred and never run: no model,
   // no writes). The closed argument rule is enforced inside `cmdTrace` (usage error → exit 1).
+  // `gc` / `worktree prune` are zero-spend housekeeping surfaces that work without `sparra init`.
+  if (cmd === "gc") {
+    const gcCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    const older = typeof flags["older-than"] === "string" ? Number(flags["older-than"]) : undefined;
+    if (older !== undefined && !(Number.isFinite(older) && older >= 0)) {
+      err("--older-than takes a number of hours (>= 0)");
+      process.exitCode = 1;
+      return;
+    }
+    cmdGc(gcCtx.config, { yes: flags.yes === true, olderThanHours: older, json: flags.json === true });
+    return;
+  }
+  if (cmd === "worktree") {
+    const wtCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    if (positionals[1] !== "prune" || flags.merged !== true) {
+      err("usage: sparra worktree prune --merged [--into <ref>] [--yes]");
+      process.exitCode = 1;
+      return;
+    }
+    await cmdWorktreePrune(wtCtx, { yes: flags.yes === true, into: typeof flags.into === "string" ? flags.into : undefined });
+    return;
+  }
+
   if (cmd === "trace") {
     const traceCtx = await loadCtxForRole(root, { deferAutoProbe: true });
     await cmdTrace(traceCtx, parseTraceArgs(positionals, flags));
@@ -372,6 +403,7 @@ async function main(): Promise<void> {
 
   // All other commands need an initialized project.
   const ctx = await loadCtx(root);
+  if (cmd === "build" || cmd === "batch" || cmd === "resume") startupScratchSweep(ctx.config.scratch);
 
   await dispatchPhase(cmd, ctx, positionals, flags);
 }

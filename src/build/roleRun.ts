@@ -505,6 +505,11 @@ export interface RoleRunRequest {
    *  of the before/after changed-file sets (bounded cost; clean untouched files are never read).
    *  Defaults to `fileContentHash` (sha-256 of the bytes, or `ABSENT_CONTENT` if unreadable). */
   hashFileFn?: (file: string) => string;
+  /** Injectable for tests; the workspace HEAD sha (null outside git). A writer that COMMITS its work
+   *  leaves a clean tree, so progress also counts files in `<HEAD before>..HEAD`. Default `revParse`. */
+  headFn?: (workspace: string) => string | null;
+  /** Injectable for tests; abs paths changed between `base` and HEAD (null on failure). Default `diffNames`. */
+  committedFilesFn?: (workspace: string, base: string) => string[] | null;
   /** Evaluator-path only: the identity of whoever produced the artifact under grade (the generator).
    *  When supplied, the runner compares the evaluator's ACTUAL post-fallback `{ backend, model }`
    *  against this baseline using the same equality rule as the U-6 independence guard
@@ -637,6 +642,10 @@ export interface RoleRunResult {
    *  `sessionId`/`backend` (raising the cap if warranted) rather than re-running or treating it
    *  as a FAIL. */
   hitBudget?: boolean;
+  /** Why the session ended, as the backend reported it (see `AgentResult.terminalReason`). When
+   *  `permissionDenials > 0`, a report saying "the user stopped/rejected" means the permission layer
+   *  refused those calls — nobody stopped the session. Absent when the backend reports nothing. */
+  endReason?: SessionEndReason;
   /** Set for a `unitWorktree` writer run (U-W): the PERSISTENT per-unit worktree the generator ran
    *  in — its name, dir, branch, and whether THIS call created it. Surfaced over MCP + CLI so the
    *  conductor knows WHERE the WIP lives (to reuse next round, or tear down on accept/abandon). */
@@ -681,6 +690,31 @@ export interface RoleRunResult {
  *  `isReport`). Used to decide whether a turn-capped writer forfeited its report: empty text,
  *  prose with no JSON, and incidental/wrong-shape JSON all return false (→ recover via re-ask),
  *  while a properly-shaped report returns true (→ nothing to recover). */
+/** The ground-truth end-of-session facts a backend reported (holdout-safe: strings + a count). */
+export interface SessionEndReason {
+  terminalReason?: string;
+  stopReason?: string;
+  refused?: boolean;
+  permissionDenials?: number;
+}
+
+/** Collect `SessionEndReason` from a backend result; undefined when it reported none of it. */
+export function sessionEndReason(res: Pick<RunResult, "terminalReason" | "stopReason" | "refused" | "permissionDenials">): SessionEndReason | undefined {
+  const r: SessionEndReason = {
+    ...(res.terminalReason ? { terminalReason: res.terminalReason } : {}),
+    ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+    ...(res.refused ? { refused: true } : {}),
+    ...(res.permissionDenials ? { permissionDenials: res.permissionDenials } : {}),
+  };
+  return Object.keys(r).length ? r : undefined;
+}
+
+/** A contract-generator output is a contract only when it has a markdown heading AND names its
+ *  assertions — a limit notice, a refusal or a "required input missing, stopping" note has neither. */
+export function looksLikeContract(text: string): boolean {
+  return /^#{1,6}\s+\S/m.test(text) && /assertion/i.test(text);
+}
+
 function hasCompletionReport(text: string): boolean {
   const isReport = (v: any) => v && typeof v === "object" && ("report" in v || "deviations" in v);
   return !!extractJsonWhere(text, isReport);
@@ -1830,6 +1864,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const listChanges = req.changedFilesFn ?? changedFiles;
   const hashFile = req.hashFileFn ?? fileContentHash;
   const writerBefore = isWriter ? new Map(listChanges(workspace).map((p) => [p, hashFile(p)])) : undefined;
+  const headOf = req.headFn ?? ((w: string) => revParse(w, "HEAD"));
+  const committedFiles = req.committedFilesFn ?? diffNames;
+  const headBefore = isWriter ? headOf(workspace) : null;
 
   // Backend-agnostic request shared across attempts. Backend-specific fields (backend/model/effort/
   // baseUrl/apiKey/resume/traceSeq) are filled per attempt in the fallback loop below.
@@ -1886,16 +1923,22 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // files (in neither set) are never hashed. Recomputed after the final attempt below.
   const countNewChanges = (): number => {
     if (!writerBefore) return 0;
-    let n = 0;
+    const changed = new Set<string>();
     // Paths that entered git's dirty set DURING the run (in `after`, absent from the pre-run
     // snapshot) definitely changed — a file can't become dirty/untracked without diverging from
     // its committed state — so they count without a content read.
-    for (const p of listChanges(workspace)) if (!writerBefore.has(p)) n++;
+    for (const p of listChanges(workspace)) if (!writerBefore.has(p)) changed.add(p);
     // Paths dirty at run START need a CONTENT comparison against their snapshot: still-dirty-but-
     // edited counts, dirty-but-untouched does NOT, and a rewrite back to the snapshot bytes does
     // NOT. Only this pre-run set is hashed here — clean untouched files are never read.
-    for (const [p, before] of writerBefore) if (before !== hashFile(p)) n++;
-    return n;
+    for (const [p, before] of writerBefore) if (before !== hashFile(p)) changed.add(p);
+    // A writer that COMMITTED its work leaves a clean tree: count the files its new commits touched
+    // too, or a generator that made commits is misreported as "changed no files" (noProgress).
+    const headAfter = headBefore ? headOf(workspace) : null;
+    if (headBefore && headAfter && headAfter !== headBefore) {
+      for (const p of committedFiles(workspace, headBefore) ?? []) changed.add(p);
+    }
+    return changed.size;
   };
   let res!: RunResult;
   let ranRole: RoleConfig = role;
@@ -2044,6 +2087,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // our-own-budget-cap stop (the conductor resumes via `sessionId` on a budget death).
     filesChanged,
     hitBudget: res.hitBudget ? true : undefined,
+    endReason: sessionEndReason(res),
     // Fallback provenance: present when the run fell back to a different backend/model than requested.
     fallbackFrom,
     // Same-model-grade signal: present (true/false) when crossModelBaseline was supplied.
@@ -2342,17 +2386,29 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // path), never a silent success. The persisted path is reported via the existing `outPath` field.
     if (roleKind === "contract-generator" && req.contractPath) {
       const produced = normalizeOutCapture(result.resultText).text.trim();
-      if (produced) {
+      // Persist ONLY a real contract from a clean run. A usage limit, a cap death or a refusal ends
+      // with its own message as the result text; writing that over the file destroyed the prior
+      // round's draft. `looksLikeContract` is the shape check.
+      const cleanRun = result.ok && !result.limitHit && !result.hitMaxTurns && !res.hitBudget && !res.refused;
+      const usable = cleanRun && looksLikeContract(produced);
+      if (usable) {
         await writeText(req.contractPath, `${produced}\n`);
         result.outPath = req.contractPath;
       } else if (exists(req.contractPath)) {
-        // The role produced nothing extractable, but a contract already exists on disk (e.g. the
-        // prior round's draft the runner declined to clobber) — keep it and report the path.
+        // The role produced nothing usable, but a contract already exists on disk (e.g. the prior
+        // round's draft) — keep it untouched and report the path.
         result.outPath = req.contractPath;
+        if (produced && !usable) {
+          const msg =
+            `contract-generator output was not a usable contract (${cleanRun ? "no heading or assertions" : "the run did not end cleanly"}); ` +
+            `${req.contractPath} was left unchanged.`;
+          if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+          warn(msg);
+        }
       } else {
         result.ok = false;
         const msg =
-          `contract-generator produced no extractable contract and no file exists at ${req.contractPath} — ` +
+          `contract-generator produced no usable contract and no file exists at ${req.contractPath} — ` +
           `refusing to report a silent success (nothing was persisted).`;
         if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
         warn(msg);

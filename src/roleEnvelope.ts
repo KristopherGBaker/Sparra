@@ -104,6 +104,8 @@ export interface RunRolePayload {
   fallbackFrom?: RoleRunResult["fallbackFrom"];
   limitHit?: RoleRunResult["limitHit"];
   hitBudget?: boolean;
+  /** How the session ended per the backend (terminal/stop reason, refusal, permission-denial count). */
+  endReason?: RoleRunResult["endReason"];
   hitMaxTurns?: boolean;
   emptyCompletion?: boolean;
   noProgress?: boolean;

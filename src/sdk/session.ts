@@ -4,6 +4,9 @@ import { getBackend } from "./backend.ts";
 import "./backends/claude.ts"; // side-effect: registers the "claude" backend
 import "./backends/codex.ts"; // side-effect: registers the "codex" backend (SDK loaded lazily)
 import type { AgentRequest, AgentResult, SessionEvent } from "./backend.ts";
+import { ensureScratch, isOwnedScratch, releaseScratch, SCRATCH_DIR_ENV, SCRATCH_SUBDIRS } from "../util/scratch.ts";
+import { makeGuardHook, mergeHooks } from "./hooks.ts";
+import { allowScratchRm } from "./scoping.ts";
 
 // Back-compat names: the rest of the harness still talks in terms of "sessions".
 export type { SessionEvent, AgentBackend, AgentRequest, AgentResult, BackendCapabilities } from "./backend.ts";
@@ -121,6 +124,35 @@ export function withSessionRecording(p: AgentRequest): AgentRequest {
  * shared state between sessions; nothing is held in memory across calls.
  */
 export async function runSession(p: AgentRequest): Promise<AgentResult> {
-  const req = withSessionRecording(p);
-  return getBackend(req.backend).runTask(req);
+  const scratch = p.env?.[SCRATCH_DIR_ENV];
+  // Only a scratch THIS process created is managed — never one inherited through process.env from
+  // a parent Sparra (a role running Sparra's own tests), which belongs to that parent's session.
+  if (!isOwnedScratch(scratch)) {
+    const req = withSessionRecording(p);
+    return getBackend(req.backend).runTask(req);
+  }
+  ensureScratch(scratch); // a retry reusing the same env gets its folder back
+  try {
+    const req = withSessionRecording(withScratchCleanupAllow(p, scratch));
+    return await getBackend(req.backend).runTask(req);
+  } finally {
+    // Success, failure, limit, cancel or throw: the scratch (its TMPDIR, clang cache, and any
+    // isolated verify copies a role made under $TMPDIR) goes with the session.
+    releaseScratch(scratch);
+  }
+}
+
+/**
+ * Let the role delete inside its own scratch TMPDIR (`allowScratchRm`) by merging one more PreToolUse
+ * matcher onto the request. Deny-hooks on the request still win (the SDK resolves deny over allow).
+ * Claude-only by construction (Codex ignores hooks; its sandbox already lets it write $TMPDIR).
+ */
+export function withScratchCleanupAllow(p: AgentRequest, scratch: string): AgentRequest {
+  // No explicit hooks → the backend derives its default deny-hooks from readOnly/writeScope; adding
+  // a matcher here would replace that default, so leave such a request alone.
+  if (!p.hooks) return p;
+  const tmpDir = path.join(scratch, SCRATCH_SUBDIRS[0]);
+  const envTmp = p.env?.TMPDIR;
+  const allow = makeGuardHook([], [(t, i) => allowScratchRm(t, i, tmpDir, envTmp)]);
+  return { ...p, hooks: mergeHooks(p.hooks ?? {}, allow) };
 }

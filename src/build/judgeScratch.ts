@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import type { SparraConfig } from "../config.ts";
 import { stringProcessEnv } from "./env.ts";
 import { ensureSwiftpmCacheDir } from "../util/provision.ts";
+import { checkDiskSpace, createScratch, SCRATCH_DIR_ENV } from "../util/scratch.ts";
+import { warn } from "../util/log.ts";
 
 /**
  * Default WRITABLE-SCRATCH env layer for the SANDBOXED build sessions — the two judge role-runs
@@ -96,9 +97,21 @@ export function judgeSandboxEnv(
  * (ephemeral TMPDIR + clang cache) and points SWIFTPM_CACHE_DIR at the DURABLE worktree-local cache
  * keyed on `workspaceDir` (so an offline `swift build` reuses the state the provisioning prewarm
  * produced). Precedence is preserved: process.env < scratch defaults < user `build.env`.
+ *
+ * Also runs the disk-space preflight (`disk.warnFreeGb` / `disk.minFreeGb`): below the floor it
+ * THROWS before any scratch is made, so the role is refused up front instead of hitting ENOSPC mid-run.
+ * The env carries `SPARRA_SCRATCH_DIR`, which `runSession` uses to delete the scratch when the session
+ * ends (unless `scratch.keep` / `SPARRA_KEEP_SCRATCH=1`).
  */
 export function createSandboxSessionEnv(config: SparraConfig, workspaceDir: string): Record<string, string> {
-  return sandboxEnv(config, createJudgeScratch(), { swiftpmDir: ensureSwiftpmCacheDir(workspaceDir) });
+  const disk = checkDiskSpace([os.tmpdir(), workspaceDir], config.disk ?? { warnFreeGb: 0, minFreeGb: 0 });
+  if (disk.level === "refuse") throw new Error(disk.message);
+  if (disk.level === "warn") warn(disk.message!);
+  const scratch = createScratch(os.tmpdir(), { keep: !!config.scratch?.keep });
+  return {
+    ...sandboxEnv(config, scratch, { swiftpmDir: ensureSwiftpmCacheDir(workspaceDir) }),
+    [SCRATCH_DIR_ENV]: scratch,
+  };
 }
 
 /** The env flag an EVALUATOR/JUDGE session sets so its socket-dependent test suites vitest-SKIP
@@ -120,13 +133,11 @@ export function withJudgeSandboxFlag(env: Record<string, string>): Record<string
 
 /**
  * Create a fresh per-run scratch root (and each redirected sub-dir) on disk, returning its path.
- * Kept SHORT (`sprj-<8hex>`): tsx builds its Unix-domain IPC socket UNDER `TMPDIR`, and socket paths
- * cap at ~104 chars — a long name here would re-break the very thing the redirect fixes.
+ * Kept SHORT (`sprj-<8hex>`) — see `createScratch`, which also records this process as its owner so
+ * the orphan sweep / `sparra gc` never deletes it while this process lives.
  */
 export function createJudgeScratch(baseDir: string = os.tmpdir()): string {
-  const dir = path.join(baseDir, `sprj-${randomUUID().slice(0, 8)}`);
-  for (const key of JUDGE_SCRATCH_ENV_KEYS) fs.mkdirSync(path.join(dir, SUBDIRS[key]), { recursive: true });
-  return dir;
+  return createScratch(baseDir);
 }
 
 // ── KNOWN sandbox-capability matrix (surfaced to sandboxed judges up front) ──────────────────────
@@ -416,7 +427,9 @@ export function judgeWriteScratchText(): string {
     `your verdict is reported untrustworthy — so a probe written INTO the artifact costs you the whole ` +
     `evaluation, however good the probe was.\n` +
     `- To exercise a probe that must compile inside the project (a test in a package, a fixture a build ` +
-    `reads), COPY the tree into \`$(mktemp -d)\` and work in the copy; cite it as evidence normally.\n`
+    `reads), COPY the tree into \`$(mktemp -d)\` and work in the copy; cite it as evidence normally.\n` +
+    `- The whole scratch is DELETED when this session ends, so a path under it is not durable evidence; ` +
+    `\`rm -rf "$TMPDIR"/<name>\` is auto-approved if you need the space back sooner.\n`
   );
 }
 

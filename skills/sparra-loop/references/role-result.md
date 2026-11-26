@@ -25,6 +25,7 @@ fallbackFrom: object?
 limitHit: object?
 hitBudget: boolean?
 hitMaxTurns: boolean?
+endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials? }
 emptyCompletion: boolean?
 noProgress: boolean?
 verifyGateWarning: string?
@@ -52,7 +53,10 @@ full verdict dump, evaluator trace, or holdout text.
 
 Use `backend`/`model` as the actual identity, `sessionId` for resume, totals and blocking fields
 for decisions, paths for runner-owned artifacts only, `filesChanged` to detect landed writer work,
-recovery flags according to [recovery.md](recovery.md), `promptDrift` as an informational prompt
+recovery flags according to [recovery.md](recovery.md), `endReason` as the backend's own account of
+how the session ended — `permissionDenials > 0` means a report saying "the user stopped/rejected" is
+the permission layer refusing tool calls, not a person, so fix the brief/permissions rather than
+re-asking — `promptDrift` as an informational prompt
 sync notice, and `tokens`/`costUsd` for budget decisions. `remapCount` is informational telemetry:
 how many `.sparra` references in the conductor-authored brief the runner neutralized to the
 inlined-contract marker on a worktree remap — fenced/inline code spans are exempt, so a QUOTED

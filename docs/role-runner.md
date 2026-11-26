@@ -173,7 +173,12 @@ not inherit stray WIP), while the judge snapshot above IS WIP-faithful. That gap
 than silent — see `wipGapWarning` below. The result surfaces `unitWorktree: { name, dir, branch, created }`
 so the conductor knows where the WIP lives; tear it down explicitly on accept/abandon with the
 `remove_unit_worktree` MCP tool or `sparra role rm-worktree --name <name> [--force]` (WIP-safe —
-refuses a dirty tree / unmerged branch unless forced). This makes **parallel generators run iff they
+refuses a dirty tree / unmerged branch unless forced; "merged" means into the default branch, the
+source checkout's HEAD, or the `into` / `--into` branch). Do it right after the merge — each unit tree
+holds a full build — or sweep all of them with `sparra worktree prune --merged [--into <ref>] --yes`.
+Each role session's `sprj-*` scratch (its `TMPDIR`) is deleted when the session ends; see
+[configuration](configuration.md#role-scratch--disk-space-scratch-disk). The envelope's `endReason`
+carries the backend's `terminalReason` / `stopReason` / `refused` / `permissionDenials`. This makes **parallel generators run iff they
 use distinct `unitWorktree` names / workspaces**, so conductors no longer hand-roll `git worktree
 add` + dep provisioning or serialize. The registry (`state.json`'s `build.unitWorktrees`) is
 **self-healing**: if a registry entry for a name is missing but its worktree already exists on disk

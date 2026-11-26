@@ -184,6 +184,17 @@ export interface AgentResult {
    * distinguishable from a silent empty completion (whose work may have landed on disk).
    */
   emptyCompletion?: boolean;
+  /** The model refused (Claude: `stop_reason: "refusal"` with no fallback retry). */
+  refused?: boolean;
+  /** Why the session ended, as the backend reported it — Claude's result `terminal_reason`
+   *  (`completed`, `max_turns`, `aborted_tools`, `hook_stopped`, …) and final `stop_reason`
+   *  (`end_turn`, `refusal`, …). Absent when the backend does not report one. */
+  terminalReason?: string;
+  stopReason?: string;
+  /** Tool calls the permission layer refused during the session. The Claude CLI words each one to
+   *  the model as the USER rejecting/interrupting the call, so a role's report may claim "the user
+   *  stopped the session" when nobody did — this count is the ground truth. */
+  permissionDenials?: number;
   errors: string[];
   tracePath: string;
 }

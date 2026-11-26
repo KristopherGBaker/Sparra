@@ -392,6 +392,33 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
     expect(r.sessionId).toBe("sess-J");
   });
 
+  it("records terminal_reason, stop_reason and permission denials from the result", async () => {
+    const ctx = makeCtx();
+    const r = await consumeQuery(
+      fakeStream([
+        initMsg,
+        { type: "result", subtype: "success", result: "done", num_turns: 3, total_cost_usd: 0, session_id: "sess-J", stop_reason: "end_turn", terminal_reason: "completed", permission_denials: [{ tool_name: "Bash" }, { tool_name: "Bash" }] },
+      ]),
+      ctx,
+    );
+    expect(r).toMatchObject({ ok: true, terminalReason: "completed", stopReason: "end_turn", permissionDenials: 2 });
+    expect(r.refused).toBeUndefined();
+  });
+
+  it("a refusal (model_refusal_no_fallback / stop_reason refusal) sets refused", async () => {
+    const ctx = makeCtx();
+    const r = await consumeQuery(
+      fakeStream([
+        initMsg,
+        { type: "system", subtype: "model_refusal_no_fallback", original_model: "m", content: "x", session_id: "sess-J" },
+        { type: "result", subtype: "success", result: "I can't help", num_turns: 1, total_cost_usd: 0, session_id: "sess-J", stop_reason: "refusal" },
+      ]),
+      ctx,
+    );
+    expect(r.refused).toBe(true);
+    expect(r.stopReason).toBe("refusal");
+  });
+
   it("budget-cap: error_max_budget_usd then THROWS ⇒ hitBudget, no throw", async () => {
     const ctx = makeCtx();
     const r = await consumeQuery(

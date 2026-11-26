@@ -9,7 +9,9 @@ configured rounds end. Use `contract-generator` when a model should draft the co
 Both negotiation roles are read-only, so the RUNNER owns the disk. A `contract-generator` run
 PERSISTS its produced contract to `contractPath` itself — a fresh round creates the file, a revision
 round replaces the older draft there, and the persisted path comes back on `outPath`; a run with no
-extractable contract and no file at the path fails loudly. Never hand-copy `resultText` to the path.
+extractable contract and no file at the path fails loudly. A run that hit a limit, refused, or
+returned text with no heading/assertions leaves the existing file untouched (an `errors` entry says
+so). Never hand-copy `resultText` to the path.
 
 A `contract-evaluator` run PERSISTS its critique the same way: the runner writes it under
 `.sparra/critiques/` and returns `critiquePath`, with or without `out`. Hand that path straight back
@@ -57,6 +59,10 @@ backend call, and its contents are never returned.
 ## Decide
 
 - PASS with an independent grade: accept; optionally review with `roleKind: "reviewer"`.
+- After an accepted unit is MERGED, remove its unit worktree straight away — each one holds a full
+  build (10–14 GB with `.build`): `remove_unit_worktree(name=…, into=<branch it merged into>)`, or
+  for all of them `sparra worktree prune --merged [--into <branch>] --yes`. Both refuse a dirty
+  tree or an unmerged branch.
 - FAIL: give the generator only concise blocking issues and each failed assertion's
   `#<id>: <evidence>` line. Pivot after repeated failure on the same point.
 - `sameModelGrade: true`: change evaluator backend/model or wait, then obtain an independent grade.

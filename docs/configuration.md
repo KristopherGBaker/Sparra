@@ -334,6 +334,15 @@ memory:                                    # cross-run memory retrieval (`memory
                                            #   (exact > directory prefix > same item > recency), dropping superseded ones
   tokenBudget: 1000                        # token budget (chars/4) for the `relevant` selection; positive number
 
+scratch:                                   # per-session role scratch (sprj-<8hex> in the temp dir; see "Role scratch & disk space")
+  keep: false                              # true = keep each session's scratch after it ends (debugging); same as SPARRA_KEEP_SCRATCH=1
+  orphanAgeHours: 6                        # an owner-less (older-Sparra) scratch idle this long counts as an orphan
+  sweepOnStart: true                       # delete orphans when sparra-run-mcp or a role-launching CLI command starts
+
+disk:                                      # free-space preflight before a sandboxed role session launches (0 disables a check)
+  warnFreeGb: 50                           # warn below this many free GB on the temp or workspace volume
+  minFreeGb: 10                            # refuse to launch below this
+
 scriptHooks: {}                            # user scripts at lifecycle points; {} = no hooks (default). See "Script hooks" below.
 ```
 
@@ -382,6 +391,35 @@ scriptHooks: {}                            # user scripts at lifecycle points; {
 - **`build.env`** — a string map of environment variables injected into the build's real execution surfaces: agent SDK sessions, evaluator `mcp__exercise__run_command` spawns, and the harness verify/measure command executor. Values must be strings; `FOO: 1`, booleans, objects, and null are rejected at config load with the key named. Sparra merges this map over `process.env` before injection because both shipped SDKs replace inherited env when an env object is supplied; `PATH`, auth variables, and other process env entries are preserved unless a `build.env` key intentionally overrides them. Empty/missing `env` preserves prior behavior.
 - **default writable-scratch env layer (all sandboxed build sessions)** — the **evaluator**, the **contract-evaluator**, the **generator/writer**, and the **contract-negotiation** sessions run under a native sandbox / an unwritable `$HOME`, which EPERMs otherwise-innocent tooling *before any Sparra code runs*: Vitest's `node_modules/.vite-temp` + `/var/folders` temp writes, the tsx launcher's IPC socket **path** under `os.tmpdir()`, and clang's `~/.cache/clang/ModuleCache`. (The redirect fixes the socket *path*'s writability only — the sandbox still denies unix-socket `listen(2)` as **policy**; so the judge/evaluator sessions ALSO set **`SPARRA_JUDGE_SANDBOX=1`**, under which every real-CLI/tsx-subprocess suite vitest-SKIPS visibly (shared `test/helpers/judgeEnv.ts`), leaving the full suite EXPECTED green and a nonzero exit a REAL signal — no longer UN-RUN / mixed (EXCEPT the runner's own worker/reporter-RPC-timeout signature: whole files aborting on `Timeout calling "onTaskUpdate"`/`onCollected` with zero failing assertions is runner CPU saturation → UN-RUN, confirmed by an isolation re-run, never an artifact FAIL — see [backends → KNOWN RUNNER LIMITS](backends.md#known-runner-limits-cpu-saturation-flake)); see [backends → known-capability matrix](backends.md#known-sandbox-capability-matrix-surfaced-to-the-judge).) So for those sessions Sparra injects a **default env layer** (`src/build/judgeScratch.ts`, `createSandboxSessionEnv`) that redirects `TMPDIR`, `CLANG_MODULE_CACHE_PATH`, and `SWIFTPM_CACHE_DIR`. `TMPDIR` + `CLANG_MODULE_CACHE_PATH` point at a fresh **per-run writable scratch dir** (`<tmp>/sprj-<hex>/…`, regenerable), while **`SWIFTPM_CACHE_DIR`** points at a **durable, worktree-local** cache (`<tmp>/sparra-swiftpm/<hash>`, keyed on the workspace) so an **offline** `swift build` reuses what the provisioning-time **SwiftPM prewarm** (`git.provisionDeps.swiftPackages`) resolved. **Precedence** (lowest→highest): `process.env` → the scratch defaults → your `build.env` — so a `build.env` override of any of those keys still wins, unrelated process env is preserved, and (unlike `build.env`, which can be empty) the scratch keys always reach the SDK. Reviewer/contract-generator roles are untouched (they get the plain merged `build.env`, no scratch keys added). This is independent of `exercise.sandbox`: it only redirects temp/cache roots, it never widens write scope over the tracked source. See [backends](backends.md#per-role-sandbox-codex--the-worktree-safety-gate).
 - **`build.extraReadDirs`** — extra directories the build (generator **and** evaluator) may **read**, beyond the work dir and repo root — added to each backend's `additionalDirectories`. For large assets you don't want in git: pre-stage them once (e.g. a face-recognition model under `~/.cache/…`) and list the dir here, so the sandboxed build reads it **without committing it or opening network**. Paths may be absolute, `~`-prefixed, or relative to the repo root. (Codex grants read+write to these within its sandbox; Claude grants read with writes still gated — treat as read-only intent.)
+
+## Role scratch & disk space (`scratch`, `disk`)
+
+Every sandboxed role session (generator, contract negotiation, evaluator, contract-evaluator) gets
+its own scratch root `$TMPDIR/sprj-<8hex>/` with `tmp/` (the session's `TMPDIR`),
+`clang-module-cache/` and `swiftpm/`. A Swift build inside a role writes 10–40 GB there, and an
+isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lands there too.
+
+- **Deleted when the session ends** — success, failure, limit, cancel or throw (`runSession`'s
+  `finally`), and on process exit / SIGINT / SIGTERM / SIGHUP. Nothing Sparra keeps reads from it:
+  traces, verdicts and reports live under `.sparra/`. Keep it with `scratch.keep: true` or
+  `SPARRA_KEEP_SCRATCH=1`.
+- **Owned** — `.sparra-owner.json` at the root records the creating pid + host. A `kill -9` leaves an
+  orphan; the startup sweep (`scratch.sweepOnStart`) and `sparra gc` delete folders whose owner pid
+  is gone, and owner-less folders (from an older Sparra) once idle `scratch.orphanAgeHours`. A folder
+  whose owner is running is never touched.
+- **Roles may clean up** — a Claude role's `rm -rf "$TMPDIR"/<name>` (operands strictly inside its
+  scratch `TMPDIR`, no chaining) is auto-approved instead of going to the permission classifier.
+- **`sparra gc [--yes] [--older-than <hours>] [--json]`** lists every scratch with its state and size;
+  dry-run by default.
+- **Disk preflight** — before a session launches, free space on the temp and workspace volumes is
+  checked: below `disk.warnFreeGb` it warns, below `disk.minFreeGb` the role is refused with a message
+  naming `sparra gc --yes` and `sparra worktree prune --merged --yes`.
+
+Unit worktrees (`--unit-worktree` / `run_role` `unitWorktree`) are the other large consumer (10–14 GB
+each with `.build`). Remove one after its unit merges with `remove_unit_worktree` /
+`sparra role rm-worktree`, or all merged ones with `sparra worktree prune --merged [--into <ref>] [--yes]`.
+A unit counts as merged into the default branch, the HEAD of the checkout it was cut from (an
+integration branch), or `--into`.
 
 ## Script hooks (`scriptHooks`)
 User-configurable **external scripts** run at harness lifecycle points. `{}` (default) — a config

@@ -1,0 +1,410 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+
+/**
+ * Lifecycle of the per-session `sprj-<8hex>` scratch roots (see `src/build/judgeScratch.ts` for what
+ * the env layer points into them).
+ *
+ * Every sandboxed role session gets one, and its `TMPDIR` / clang module cache land there. A Swift
+ * build inside a role writes 10–40 GB into it, and isolated `make verify` copies made under `$TMPDIR`
+ * land there too. Nothing used to delete them: one long build left 1,850 of them in `$TMPDIR` and
+ * filled the disk. The rules this module enforces:
+ *
+ *   - A scratch is OWNED by the process that created it: an owner file inside records its pid, host
+ *     and creation time, so another process can tell a live run's folder from an orphan.
+ *   - `runSession` (the one session choke point) re-creates the scratch before a session and deletes
+ *     it in a `finally` after it, on success, failure, limit, cancel or throw. A retry that reuses the
+ *     same request env gets the folder re-created.
+ *   - On process exit and on SIGINT/SIGTERM/SIGHUP every scratch this process still holds is deleted
+ *     synchronously. A `kill -9` leaves an orphan; the startup sweep and `sparra gc` remove it.
+ *   - The sweep never touches a folder whose owner pid is alive, and never touches a folder without
+ *     an owner file (one made by an older Sparra) until it has been idle for the age fallback.
+ *   - `SPARRA_KEEP_SCRATCH=1` or `scratch.keep: true` keeps scratches for debugging (and disables the
+ *     sweep's deletes for this process).
+ *
+ * Nothing in Sparra reads from a scratch after its session: traces, verdicts, reports and session
+ * records are all written under `.sparra/`, never under `$TMPDIR`. So there is nothing to copy out.
+ */
+
+export const SCRATCH_PREFIX = "sprj-";
+/** Exact shape of a scratch root's basename. Nothing that does not match is ever deleted. */
+export const SCRATCH_NAME_RE = /^sprj-[0-9a-f]{8}$/;
+/** The owner file written at the scratch root (outside the role's `TMPDIR` subdir). */
+export const SCRATCH_OWNER_FILE = ".sparra-owner.json";
+/** Env key naming the scratch root on a session request, so `runSession` can manage its lifetime. */
+export const SCRATCH_DIR_ENV = "SPARRA_SCRATCH_DIR";
+/** Env opt-out: keep every scratch this process creates, and delete nothing in the sweep. */
+export const KEEP_SCRATCH_ENV = "SPARRA_KEEP_SCRATCH";
+/** The sub-directories every scratch root carries (TMPDIR, clang cache, SwiftPM fallback). */
+export const SCRATCH_SUBDIRS = ["tmp", "clang-module-cache", "swiftpm"] as const;
+/** Default age after which an owner-less (pre-owner-file) scratch counts as an orphan. */
+export const DEFAULT_ORPHAN_AGE_HOURS = 6;
+
+export interface ScratchOwner {
+  pid: number;
+  host: string;
+  createdAt: string;
+}
+
+/** True when the env asks to keep scratch folders. */
+export function keepScratchFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env[KEEP_SCRATCH_ENV];
+  return v === "1" || v === "true";
+}
+
+interface OwnedScratch {
+  keep: boolean;
+  /** False after a release deleted it; `ensureScratch` flips it back. */
+  present: boolean;
+}
+
+/** Every scratch THIS process created. Only these are ever released or removed at exit. */
+const owned = new Map<string, OwnedScratch>();
+
+function writeOwner(dir: string): void {
+  const owner: ScratchOwner = { pid: process.pid, host: os.hostname(), createdAt: new Date().toISOString() };
+  fs.writeFileSync(path.join(dir, SCRATCH_OWNER_FILE), JSON.stringify(owner) + "\n");
+}
+
+function materialize(dir: string): void {
+  for (const sub of SCRATCH_SUBDIRS) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  writeOwner(dir);
+}
+
+/**
+ * Create a fresh scratch root under `baseDir`, owned and registered by this process.
+ * Kept SHORT (`sprj-<8hex>`): tsx builds its Unix-domain IPC socket UNDER `TMPDIR`, and socket paths
+ * cap at ~104 chars.
+ */
+export function createScratch(baseDir: string = os.tmpdir(), opts: { keep?: boolean } = {}): string {
+  const dir = path.join(baseDir, `${SCRATCH_PREFIX}${randomUUID().slice(0, 8)}`);
+  materialize(dir);
+  owned.set(dir, { keep: !!opts.keep || keepScratchFromEnv(), present: true });
+  installScratchExitCleanup();
+  return dir;
+}
+
+/** True when this process created `dir`. */
+export function isOwnedScratch(dir: string | undefined): dir is string {
+  return !!dir && owned.has(dir);
+}
+
+/** Re-create an owned scratch that a previous release deleted (a retry reusing the same env). */
+export function ensureScratch(dir: string): void {
+  const rec = owned.get(dir);
+  if (!rec) return;
+  if (!rec.present || !fs.existsSync(path.join(dir, SCRATCH_OWNER_FILE))) materialize(dir);
+  rec.present = true;
+}
+
+function removeDirSync(dir: string): boolean {
+  // Belt and braces: never rm anything that is not a scratch-shaped name.
+  if (!SCRATCH_NAME_RE.test(path.basename(dir))) return false;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Delete an owned scratch now (after its session ended). Returns true when it was deleted. A kept
+ * scratch (`scratch.keep` / `SPARRA_KEEP_SCRATCH=1`) or one this process did not create is left alone.
+ */
+export function releaseScratch(dir: string): boolean {
+  const rec = owned.get(dir);
+  if (!rec || rec.keep || !rec.present) return false;
+  rec.present = false;
+  return removeDirSync(dir);
+}
+
+/** Synchronously delete every owned, present, non-kept scratch. Safe in an `exit` handler. */
+export function cleanupOwnedScratchSync(): string[] {
+  const removed: string[] = [];
+  for (const [dir, rec] of owned) {
+    if (rec.keep || !rec.present) continue;
+    rec.present = false;
+    if (removeDirSync(dir)) removed.push(dir);
+  }
+  return removed;
+}
+
+/** Test seam: forget every registration (does not touch disk). */
+export function resetOwnedScratchForTests(): void {
+  owned.clear();
+}
+
+/** The process-like surface the exit cleanup hooks into (injectable for tests). */
+export interface ProcessLike {
+  pid: number;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
+  listenerCount(event: string): number;
+  kill(pid: number, signal?: string): unknown;
+}
+
+const EXIT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const installedOn = new WeakSet<object>();
+
+/**
+ * Hook the exit cleanup into `proc` once: on `exit` (normal exit, `process.exit`, uncaught crash),
+ * and on SIGINT/SIGTERM/SIGHUP. A signal handler that is the ONLY listener for that signal removes
+ * itself and re-raises the signal, so the process still dies with the signal's default behavior;
+ * when another component handles the signal too, that component decides.
+ */
+export function installScratchExitCleanup(
+  proc: ProcessLike = process as unknown as ProcessLike,
+  cleanup: () => unknown = cleanupOwnedScratchSync
+): void {
+  if (installedOn.has(proc)) return;
+  installedOn.add(proc);
+  proc.on("exit", () => {
+    cleanup();
+  });
+  for (const sig of EXIT_SIGNALS) {
+    const handler = () => {
+      cleanup();
+      if (proc.listenerCount(sig) === 1) {
+        proc.removeListener(sig, handler);
+        proc.kill(proc.pid, sig);
+      }
+    };
+    proc.on(sig, handler);
+  }
+}
+
+// ── Orphan detection, the startup sweep, and `sparra gc` ────────────────────────────────────────
+
+export type ScratchState = "live" | "orphan" | "recent";
+
+export interface ScratchEntry {
+  dir: string;
+  state: ScratchState;
+  /** One line explaining the classification. */
+  reason: string;
+  owner?: ScratchOwner;
+  /** Milliseconds since the folder was last touched (newest mtime of the root + its subdirs). */
+  idleMs: number;
+}
+
+export interface ScratchScanOpts {
+  baseDir?: string;
+  /** Age fallback for owner-less folders. */
+  orphanAgeHours?: number;
+  now?: number;
+  /** Liveness probe for an owner pid (default: `process.kill(pid, 0)`, EPERM counts as alive). */
+  isAlive?: (pid: number) => boolean;
+  host?: string;
+}
+
+export function pidIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function readOwner(dir: string): ScratchOwner | undefined {
+  try {
+    const o = JSON.parse(fs.readFileSync(path.join(dir, SCRATCH_OWNER_FILE), "utf8")) as Partial<ScratchOwner>;
+    if (typeof o.pid === "number" && typeof o.host === "string") {
+      return { pid: o.pid, host: o.host, createdAt: String(o.createdAt ?? "") };
+    }
+  } catch {
+    // absent or unreadable → treated as owner-less
+  }
+  return undefined;
+}
+
+function newestMtimeMs(dir: string): number {
+  let newest = 0;
+  for (const p of [dir, ...SCRATCH_SUBDIRS.map((s) => path.join(dir, s))]) {
+    try {
+      newest = Math.max(newest, fs.statSync(p).mtimeMs);
+    } catch {
+      // a missing subdir is fine
+    }
+  }
+  return newest;
+}
+
+/** Classify one scratch folder. Pure apart from the reads it names. */
+export function classifyScratch(dir: string, opts: ScratchScanOpts = {}): ScratchEntry {
+  const now = opts.now ?? Date.now();
+  const isAlive = opts.isAlive ?? pidIsAlive;
+  const host = opts.host ?? os.hostname();
+  const maxIdleMs = (opts.orphanAgeHours ?? DEFAULT_ORPHAN_AGE_HOURS) * 3_600_000;
+  const idleMs = Math.max(0, now - newestMtimeMs(dir));
+  if (owned.has(dir)) return { dir, state: "live", reason: "owned by this process", idleMs };
+  const owner = readOwner(dir);
+  if (owner) {
+    if (owner.host !== host) return { dir, state: "live", reason: `owned by pid ${owner.pid} on another host (${owner.host})`, owner, idleMs };
+    if (isAlive(owner.pid)) return { dir, state: "live", reason: `owner pid ${owner.pid} is running`, owner, idleMs };
+    return { dir, state: "orphan", reason: `owner pid ${owner.pid} is gone`, owner, idleMs };
+  }
+  const hours = (idleMs / 3_600_000).toFixed(1);
+  return idleMs >= maxIdleMs
+    ? { dir, state: "orphan", reason: `no owner file, idle ${hours}h (≥ ${opts.orphanAgeHours ?? DEFAULT_ORPHAN_AGE_HOURS}h)`, idleMs }
+    : { dir, state: "recent", reason: `no owner file, idle only ${hours}h — kept`, idleMs };
+}
+
+/** Every `sprj-<8hex>` directory directly under `baseDir` (never follows a symlink), classified. */
+export function scanScratch(opts: ScratchScanOpts = {}): ScratchEntry[] {
+  const baseDir = opts.baseDir ?? os.tmpdir();
+  let names: string[];
+  try {
+    names = fs.readdirSync(baseDir);
+  } catch {
+    return [];
+  }
+  const out: ScratchEntry[] = [];
+  for (const name of names.sort()) {
+    if (!SCRATCH_NAME_RE.test(name)) continue;
+    const dir = path.join(baseDir, name);
+    try {
+      if (!fs.lstatSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    out.push(classifyScratch(dir, opts));
+  }
+  return out;
+}
+
+/** Disk usage of a directory in bytes (`du -sk`, falling back to a walk). */
+export function dirSizeBytes(dir: string): number {
+  const r = spawnSync("du", ["-sk", dir], { encoding: "utf8" });
+  const kb = r.status === 0 ? Number.parseInt(String(r.stdout).split(/\s/)[0] ?? "", 10) : Number.NaN;
+  if (Number.isFinite(kb)) return kb * 1024;
+  let total = 0;
+  const walk = (p: string) => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(p);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      let kids: string[] = [];
+      try {
+        kids = fs.readdirSync(p);
+      } catch {
+        return;
+      }
+      for (const k of kids) walk(path.join(p, k));
+    } else total += st.size;
+  };
+  walk(dir);
+  return total;
+}
+
+export interface SweepResult {
+  removed: string[];
+  failed: string[];
+}
+
+/**
+ * Delete every ORPHAN scratch under `baseDir`. Live and recent folders are never touched. Async so a
+ * long-lived server does not block on a 40 GB delete; errors are collected, never thrown.
+ */
+export async function sweepOrphanScratch(opts: ScratchScanOpts = {}): Promise<SweepResult> {
+  const result: SweepResult = { removed: [], failed: [] };
+  if (keepScratchFromEnv()) return result;
+  for (const e of scanScratch(opts)) {
+    if (e.state !== "orphan") continue;
+    try {
+      await fs.promises.rm(e.dir, { recursive: true, force: true, maxRetries: 2 });
+      result.removed.push(e.dir);
+    } catch {
+      result.failed.push(e.dir);
+    }
+  }
+  return result;
+}
+
+/** Human-readable byte count (GB/MB/KB). */
+export function formatBytes(n: number): string {
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.round(n / 1024)} KB`;
+}
+
+// ── Disk-space preflight ───────────────────────────────────────────────────────────────────────
+
+export interface DiskCheck {
+  /** Lowest free space across the checked paths, in bytes. */
+  freeBytes: number;
+  /** The path whose volume had the least free space. */
+  path: string;
+  level: "ok" | "warn" | "refuse";
+  message?: string;
+}
+
+export function freeBytesAt(p: string): number | undefined {
+  try {
+    const s = fs.statfsSync(p);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Check free space on the volumes of `paths` against a warn threshold and a hard floor (both GB;
+ * 0 disables that check). An unreadable volume is skipped, never a refusal.
+ */
+export function checkDiskSpace(
+  paths: string[],
+  limits: { warnFreeGb: number; minFreeGb: number },
+  freeFn: (p: string) => number | undefined = freeBytesAt
+): DiskCheck {
+  let worst: { freeBytes: number; path: string } | undefined;
+  for (const p of paths) {
+    const free = freeFn(p);
+    if (free === undefined) continue;
+    if (!worst || free < worst.freeBytes) worst = { freeBytes: free, path: p };
+  }
+  if (!worst) return { freeBytes: Number.POSITIVE_INFINITY, path: "", level: "ok" };
+  const gb = worst.freeBytes / 1024 ** 3;
+  const free = `${gb.toFixed(1)} GB free on the volume holding ${worst.path}`;
+  const hint = "Free space with `sparra gc --yes` (orphaned role scratch) and `sparra worktree prune --merged --yes` (merged unit worktrees).";
+  if (limits.minFreeGb > 0 && gb < limits.minFreeGb) {
+    return {
+      ...worst,
+      level: "refuse",
+      message: `Refusing to launch the role: only ${free}, below disk.minFreeGb (${limits.minFreeGb} GB). A Swift build inside a role can write 10–40 GB. ${hint}`,
+    };
+  }
+  if (limits.warnFreeGb > 0 && gb < limits.warnFreeGb) {
+    return { ...worst, level: "warn", message: `Low disk space: ${free}, below disk.warnFreeGb (${limits.warnFreeGb} GB). ${hint}` };
+  }
+  return { ...worst, level: "ok" };
+}
+
+/**
+ * Fire-and-forget orphan sweep at process start (CLI role-launching commands, sparra-run-mcp).
+ * Off under vitest (a test run must never delete the developer's real temp folders) unless
+ * `SPARRA_SCRATCH_SWEEP_IN_TESTS=1`, off when `scratch.sweepOnStart` is false or keep is on.
+ * Returns the in-flight promise (tests await it; production callers do not).
+ */
+export function startupScratchSweep(
+  cfg: { sweepOnStart?: boolean; orphanAgeHours?: number; keep?: boolean } | undefined,
+  opts: ScratchScanOpts & { log?: (msg: string) => void; env?: NodeJS.ProcessEnv } = {}
+): Promise<SweepResult> | undefined {
+  const env = opts.env ?? process.env;
+  if (env.VITEST && env.SPARRA_SCRATCH_SWEEP_IN_TESTS !== "1") return undefined;
+  if (cfg?.sweepOnStart === false || cfg?.keep || keepScratchFromEnv(env)) return undefined;
+  const p = sweepOrphanScratch({ ...opts, orphanAgeHours: cfg?.orphanAgeHours ?? opts.orphanAgeHours }).then((r) => {
+    if (r.removed.length) opts.log?.(`removed ${r.removed.length} orphaned role scratch folder(s) under ${opts.baseDir ?? os.tmpdir()}`);
+    return r;
+  });
+  p.catch(() => {});
+  return p;
+}
