@@ -519,7 +519,9 @@ timestamp per resume.
 
 ## Script hooks fire points
 
-If [`scriptHooks`](configuration.md#script-hooks-scripthooks) is configured, `conduct` fires five of
+If [`scriptHooks`](configuration.md#script-hooks-scripthooks) is configured (in a
+[trusted](configuration.md#repo-content-trust-sparra-trust) config — an untrusted one refuses the
+whole `conduct` run before any hook or role runs), `conduct` fires five of
 the seven events at these boundaries:
 
 | Event | Boundary | Semantics |

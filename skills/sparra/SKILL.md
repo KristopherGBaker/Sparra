@@ -143,7 +143,14 @@ an out-of-repo work dir.
 
 ## Configuring (`.sparra/config.yaml`)
 
-Seeded on `init`; edit and re-run (picked up live). Full per-knob reference + the `sparra conduct`
+Seeded on `init`; edit and re-run (picked up live). **Trust gate:** a config that sets a
+command-bearing field (`scriptHooks`, `build.verifyCommands`, `build.env`, `format.command`,
+`measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`) runs nothing —
+every phase/`role run`/`eval`/`conduct`/MCP `run_role` refuses with `config not trusted` — until
+its hash is approved: `sparra trust` (dry run: fields, values, hash) then `sparra trust --yes`
+(`--revoke` removes it). `init` trusts only a config it writes; a cloned one needs review, and any
+edit to those values needs re-trust. `build.env` rejects security-relevant keys (`PATH`,
+`NODE_OPTIONS`, `LD_*`, `*_API_KEY`, proxies, …). Full per-knob reference + the `sparra conduct`
 flag walkthrough now live in **[subskills/configure.md](subskills/configure.md)**; the complete
 knob list is also in `docs/configuration.md`. The few that matter most:
 
@@ -183,7 +190,9 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   candidates already tested and rejected (contract overreach, rubber-stamp passes).
 - **`git.autoCommit` / `pullBeforeWork`**, **`build.skills` / `extraReadDirs`**, **`scriptHooks`** —
   per-item conventional commits, pre-build ff-only sync, agent skills per role, extra read-only
-  dirs, and external lifecycle hooks.
+  dirs, and external lifecycle hooks. Harness commits run no repo git hook and never include a
+  `.sparra/` control file (left uncommitted with a warning); a skill/gold-case symlink resolving
+  outside its dir is rejected.
 - **Eval integrity & reliability** — provenance guards (`expectedHead`/`evalBaseRef`), a verified
   baseline (`baselineCommand`), fallback/`sameModelGrade` signaling, `build.autoRestart` (provider
   limits) and `build.escalateAfterRounds`/`assertionEscalateAfter` (quality escalation),
@@ -242,7 +251,8 @@ land in `.sparra/reviews/`. Run it on a backend ≠ the generator's for fresh ey
 Hand a role agent skills via `build.skills` (builders inherit) or `roles.<role>.skills`
 (others opt in). **Claude** loads them natively as a scoped throwaway local plugin, so
 `settingSources` stays `[]` (no ambient leak); **Codex** has no skill channel, so the
-`SKILL.md` is inlined into the input. Declared in config → reproducible. E.g.
+`SKILL.md` is inlined into the input. A skill with a symlink resolving outside its dir is rejected
+(warned) before anything is read. Declared in config → reproducible. E.g.
 `roles.evaluator.skills: [xcodebuildmcp-cli]` to give the iOS grader your build/run skill.
 
 ## Diagnosing a run
@@ -334,5 +344,6 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   prints a ready-to-run `--done … --reason "shipped (Jev check): <shas>"` — it never triages. Nothing is applied automatically.
   Opt-in **`reflect.ratchet.enabled`** gates `reflect --apply`: an `evaluator` candidate is replayed vs the live prompt
   over the gold set `.sparra/calibration/gold/<id>/` (capture: `reflect --gold-add <id> --contract <p> --ref <rev>
-  --expect pass|fail [--failed <ids>]`, zero-spend) and promoted only if it regresses no case; fails closed on zero
+  --expect pass|fail [--failed <ids>]`, zero-spend; a case whose `case.json`/`contract.md` is a symlink or
+  realpaths outside its dir is rejected unread) and promoted only if it regresses no case; fails closed on zero
   cases / cost cap / session error; `--apply --skip-gate` bypasses with a warning. Report: `reflect/<stamp>/ratchet/<role>.json`.

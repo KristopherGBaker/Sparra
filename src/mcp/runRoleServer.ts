@@ -257,6 +257,75 @@ const RUN_ROLE_DESC =
   "Pass the holdout by PATH only — its contents are never returned, and only the evaluator ever sees them. " +
   "For the evaluator the result is the normalized verdict; the conductor reads verdicts, not holdout.";
 
+/** The MCP progress-notification plumbing `handleRunRole` uses for its keep-alive. */
+export interface RunRoleExtra {
+  sendNotification?: unknown;
+  _meta?: { progressToken?: string | number };
+}
+
+/** Injectable seams for `handleRunRole` (tests stay offline: no live probe, no backend call). */
+export interface RunRoleHandlerDeps {
+  loadCtxFn?: typeof loadCtxForRole;
+  autoProbeFn?: typeof autoProbeCtx;
+  runRoleFn?: typeof runRole;
+}
+
+/**
+ * The `run_role` tool handler. The config trust gate runs FIRST (`loadCtxForRole`), so an untrusted
+ * command-bearing config fails the call before any validation, probe, or role session.
+ */
+export async function handleRunRole(
+  root: string,
+  args: RunRoleToolArgs,
+  extra?: RunRoleExtra,
+  deps: RunRoleHandlerDeps = {}
+): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  // Keep-alive: a verify-heavy role can spend half an hour inside one Bash call, and an MCP
+  // client aborts a tool call that sends nothing for its idle window (observed: 1800s). Beat for
+  // the life of the call so the guard kills a genuinely wedged run, not a working one.
+  let stopHeartbeat = () => {};
+  try {
+    // Defer the auto-permission probe (a live SDK query) so a request that fails
+    // eval-provenance validation (bad expectedHead/evalBaseRef) aborts with ZERO model tokens;
+    // probe (idempotent) only after validation, preserving probe-then-run for valid requests.
+    const ctx = await (deps.loadCtxFn ?? loadCtxForRole)(root, { deferAutoProbe: true });
+    const req = toRunRoleRequest(ctx, args);
+    validateEvalProvenance(req);
+    validateBaselineCommand(req);
+    validateReportPath(req);
+    // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
+    // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
+    // the only thing standing between "resume" and "re-run from scratch". Withheld for the
+    // evaluator, whose trace is holdout-bearing by design.
+    req.traceDir = req.traceDir ?? defaultRoleRunTraceDir(ctx, req.roleKind);
+    if (extra?.sendNotification) {
+      stopHeartbeat = startHeartbeat({
+        progressToken: extra._meta?.progressToken,
+        sendNotification: extra.sendNotification as Parameters<typeof startHeartbeat>[0]["sendNotification"],
+        label: `run_role ${req.roleKind}`,
+        detail: req.roleKind === "evaluator" ? undefined : `resume id in ${sessionsPath(req.traceDir)}`,
+      });
+    }
+    await (deps.autoProbeFn ?? autoProbeCtx)(ctx);
+    const r = await (deps.runRoleFn ?? runRole)(req);
+    // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so
+    // a fresh loop learns an adoptable default exists. Holdout-safe: role names + the note line
+    // ONLY (never a prompt body, never holdout), and only when actionable.
+    const summary = summarizePromptDrift(await promptDrift(ctx.paths));
+    const drift: PromptDriftNote | null =
+      summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
+    // Never return holdout: evaluator → verdict summary only; others → result text. The
+    // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
+    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
+    return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
+  } catch (e) {
+    // Holdout-leak, untrusted-config and other failures surface as a (sanitized) tool error.
+    return { content: [{ type: "text" as const, text: `run_role failed: ${(e as Error).message}` }], isError: true };
+  } finally {
+    stopHeartbeat();
+  }
+}
+
 export async function startRunRoleServer(root: string): Promise<void> {
   // Keep stdout pristine for the JSON-RPC protocol: give the transport the REAL
   // stdout and redirect everything else (Sparra's console logs) to stderr.
@@ -272,7 +341,8 @@ export async function startRunRoleServer(root: string): Promise<void> {
   // Delete role scratch folders (sprj-*) orphaned by a crashed or killed earlier run. Fire-and-forget:
   // it never blocks the handshake, and it never touches a folder whose owner pid is still running or
   // a `foreign` one this uid can't prove it owns (a symlink, another uid's dir or owner file).
-  loadCtxForRole(root, { deferAutoProbe: true })
+  // The sweep reads only the `scratch` knobs and runs no config command, so it is not trust-gated.
+  loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: true })
     .then((ctx) => startupScratchSweep(ctx.config.scratch, { log: (m) => process.stderr.write(`sparra-run: ${m}\n`) }))
     .catch(() => {});
 
@@ -373,52 +443,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
           "Evaluator-only opt-in (requires evalBaseRef): a command from build.verifyCommands to run at the base ref SHA in a throwaway detached worktree. The runner (not the generator) produces a [VERIFIED BASELINE] block the evaluator trusts over any brief prose — a generator that broke tests cannot launder them by claiming pre-existence. Chained/piped/subshell forms and non-allowlisted commands are rejected pre-launch without spawning. An infra failure after the base resolves yields a [VERIFIED BASELINE: UNAVAILABLE] note; the eval proceeds. Off by default."
         ),
     },
-    async (args, extra) => {
-      // Keep-alive: a verify-heavy role can spend half an hour inside one Bash call, and an MCP
-      // client aborts a tool call that sends nothing for its idle window (observed: 1800s). Beat for
-      // the life of the call so the guard kills a genuinely wedged run, not a working one.
-      let stopHeartbeat = () => {};
-      try {
-        // Defer the auto-permission probe (a live SDK query) so a request that fails
-        // eval-provenance validation (bad expectedHead/evalBaseRef) aborts with ZERO model tokens;
-        // probe (idempotent) only after validation, preserving probe-then-run for valid requests.
-        const ctx = await loadCtxForRole(root, { deferAutoProbe: true });
-        const req = toRunRoleRequest(ctx, args);
-        validateEvalProvenance(req);
-        validateBaselineCommand(req);
-        validateReportPath(req);
-        // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
-        // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
-        // the only thing standing between "resume" and "re-run from scratch". Withheld for the
-        // evaluator, whose trace is holdout-bearing by design.
-        req.traceDir = req.traceDir ?? defaultRoleRunTraceDir(ctx, req.roleKind);
-        if (extra?.sendNotification) {
-          stopHeartbeat = startHeartbeat({
-            progressToken: extra._meta?.progressToken,
-            sendNotification: extra.sendNotification as Parameters<typeof startHeartbeat>[0]["sendNotification"],
-            label: `run_role ${req.roleKind}`,
-            detail: req.roleKind === "evaluator" ? undefined : `resume id in ${sessionsPath(req.traceDir)}`,
-          });
-        }
-        await autoProbeCtx(ctx);
-        const r = await runRole(req);
-        // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so
-        // a fresh loop learns an adoptable default exists. Holdout-safe: role names + the note line
-        // ONLY (never a prompt body, never holdout), and only when actionable.
-        const summary = summarizePromptDrift(await promptDrift(ctx.paths));
-        const drift: PromptDriftNote | null =
-          summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
-        // Never return holdout: evaluator → verdict summary only; others → result text. The
-        // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
-        const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
-      } catch (e) {
-        // Holdout-leak and other failures surface as a (sanitized) tool error.
-        return { content: [{ type: "text" as const, text: `run_role failed: ${(e as Error).message}` }], isError: true };
-      } finally {
-        stopHeartbeat();
-      }
-    }
+    async (args, extra) => handleRunRole(root, args as RunRoleToolArgs, extra)
   );
 
   server.tool(

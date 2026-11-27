@@ -185,8 +185,13 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   `sparra conduct` unit learnings) still write `memory.md`.
 - **`build.env`** — string env vars merged over `process.env` and injected into build SDK
   sessions, evaluator `run_command` spawns, and verify/measure command spawns. Use this for
-  per-project tool cache/user dirs (for example `HOME: /private/tmp` under a sandbox). Optional
-  `.sparra/environment.md` carries concise environment notes for writer prompts.
+  ordinary per-project tool settings (for example `DEVELOPER_DIR`, `CI`, a tool's own cache-dir
+  var). Security-relevant keys are rejected at config load: `PATH`, `HOME`, `SHELL`, `BASH_ENV`,
+  `ENV`, `NODE_OPTIONS`/`NODE_PATH`, `PYTHONPATH`/`PYTHONSTARTUP`/`RUBYOPT`/`PERL5OPT`, proxies, the
+  `LD_`/`DYLD_`/`GIT_`/`ANTHROPIC_`/`OPENAI_`/`CODEX_`/`CLAUDE_`/`npm_config_`/`SPARRA_` prefixes and
+  the `_BASE_URL`/`_API_KEY`/`_TOKEN` suffixes (case-insensitive). A config that sets `build.env` (or
+  any command-bearing field) needs `sparra trust --yes`. Optional `.sparra/environment.md` carries
+  concise environment notes for writer prompts.
 - **`exercise.sandbox`** — `workspace-write` (default) | `read-only` | `danger-full-access`. The
   sandbox a **Codex** evaluator's exercise runs under on a worktree boundary: `workspace-write` lets
   `npm test`/`tsc` write the scratch they need (network off; a source-integrity guard reverts+fails
@@ -269,7 +274,10 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   ⇒ the round is inconclusive like a blocked exercise) and reach a conductor as
   `envBlockedAssertionIds`. `suspect` ids (noul ≥ 0.5) are informational. Fail-open.
 - **`git.autoCommit`** — when true, each accepted item is one **conventional commit** onto
-  the Sparra worktree/branch (never your main branch; never in-place). Default false.
+  the Sparra worktree/branch (never your main branch; never in-place). Default false. Harness
+  commits run no repo git hook (`-c core.hooksPath=/dev/null` + `--no-verify`) and never include
+  the holdout or a `.sparra/` control file (`config.yaml`, `prompts/**`, `calibration/**` — left
+  uncommitted, with a warning naming each).
 - **`git.pullBeforeWork`** — opt-in (default false). When true, **before** `build`/`conduct`/
   `prototype` cut a **fresh** workspace from local HEAD, Sparra fast-forward-only syncs the
   current branch with its upstream (`git pull --ff-only`) — so a stale local clone doesn't
@@ -279,6 +287,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`build.skills` / `roles.<role>.skills`** — **agent skills** (SKILL.md) for roles.
   Builder roles (generator, prototyper) inherit `build.skills`; others (e.g. evaluator) opt
   in via their own list. Resolved from repo `skills/`, `~/.claude/skills`, `~/.agents/skills`.
+  A skill whose `SKILL.md` or any file in its dir is a symlink resolving outside the skill dir is
+  rejected with a warning (nothing outside is ever inlined or copied).
 - **`build.extraReadDirs`** — extra dirs the build (generator + evaluator) may READ (added to
   `additionalDirectories`). For big assets you don't want in git (e.g. a model): pre-stage once,
   list the dir, no commit/network. Absolute, `~`, or repo-relative.
@@ -302,7 +312,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   listing only; bad value → default with one warn.
 - **`scriptHooks`** — user-configurable **external scripts** at harness lifecycle points
   (`onRunStart`/`onRunComplete`/`onPhaseStart`/`onPhaseEnd`/`onUnitStart`/`onUnitComplete`/
-  `onDecisionParked`). `{}` (default) = no hooks, byte-identical to today. Each hook is a bare
+  `onDecisionParked`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks
+  runs nothing until its hash is approved with `sparra trust --yes`. Each hook is a bare
   command string or `{run, required?, timeoutSec?, cwd?}` — argv-tokenized, no shell. Before-events
   (`onRunStart`/`onPhaseStart`/`onUnitStart`) can GATE on a `required: true` hook's non-zero
   exit/timeout (stops remaining hooks for that event); after-events are best-effort (warn only,

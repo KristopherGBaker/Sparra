@@ -34,6 +34,7 @@ import { parse } from "./util/args.ts";
 import { startupScratchSweep } from "./util/scratch.ts";
 import { cmdGc } from "./phases/gc.ts";
 import { cmdWorktreePrune } from "./phases/worktree.ts";
+import { cmdTrust } from "./phases/trust.ts";
 import { withPhaseHooks, type PhaseHooksDeps } from "./phaseHooks.ts";
 
 const HELP = `${color.bold("sparra")} — autonomous build harness on the Claude Agent SDK
@@ -42,7 +43,8 @@ ${color.bold("Flow:")}  0 ORIENT → A PLAN ⇄ B PROTOTYPE → freeze → C BUI
 
 ${color.bold("Commands")}
   init [--mode greenfield|existing] [--force] [--docs <dir>]
-                                                detect project type, scaffold .sparra/ (--docs: subfolder for PLAN.md etc.)
+                                                detect project type, scaffold .sparra/ (--docs: subfolder for PLAN.md etc.); auto-trusts only the config it writes itself
+  trust [--yes|--revoke]                        review the command-bearing fields of .sparra/config.yaml (scriptHooks, build.verifyCommands, build.env, format/measure/exercise commands) + their sha256 and trust status (dry run); --yes records the hash in your user trust store (SPARRA_TRUST_FILE, else $XDG_CONFIG_HOME/sparra/trust.json, else ~/.config/sparra/trust.json), --revoke removes it. Real-work commands refuse an untrusted command-bearing config
   orient [--light]                              Phase 0: map an existing codebase → CODEBASE_MAP.md
   plan                                          Phase A: collaborative planning interview (co-edit PLAN.md)
   prototype "<idea>"                            Phase B: throwaway prototype in isolation
@@ -109,6 +111,10 @@ export const HOOKABLE_PHASES: ReadonlySet<string> = new Set([
   "reflect",
   "batch",
 ]);
+
+/** Post-`loadCtx` commands that only READ state and never run a config command — they load an
+ *  untrusted command-bearing config (see `src/trust.ts`) instead of refusing it. */
+export const READ_ONLY_PHASE_COMMANDS: ReadonlySet<string> = new Set(["status"]);
 
 /** Test seams `dispatchPhase` forwards to `cmdReflect`: the injected `--check-shipped` judge/factory/
  *  commit source, and the prompt-ratchet session + replay-repo/git seams. */
@@ -257,13 +263,25 @@ export async function dispatchPhase(
   }
 }
 
-async function main(): Promise<void> {
-  const { positionals, flags } = parse(process.argv.slice(2));
+/**
+ * The CLI entry (`bin/sparra.mjs` → `main`): parse argv and route ONE command. Exported so tests can
+ * drive the real routing — including the config trust gate every real-work command passes through
+ * `loadCtx` / `loadCtxForRole` — in-process. Errors propagate (the entry-point wrapper reports them).
+ */
+export async function runCli(argv: string[]): Promise<void> {
+  const { positionals, flags } = parse(argv);
   const cmd = positionals[0] ?? "help";
   const root = (flags.root as string) || process.cwd();
 
   if (cmd === "help" || flags.help) {
     process.stdout.write(HELP + "\n");
+    return;
+  }
+
+  // `trust` reviews/approves the command-bearing config itself — it must work on an UNTRUSTED
+  // config, so it never goes through the gated loaders (and never runs a config command).
+  if (cmd === "trust") {
+    await cmdTrust(root, { yes: flags.yes === true, revoke: flags.revoke === true });
     return;
   }
 
@@ -330,8 +348,6 @@ async function main(): Promise<void> {
   // live-SDK auto-permission probe until AFTER flag validation, inside `cmdConduct`, so a malformed
   // invocation spends zero tokens and creates no run dir).
   if (cmd === "conduct") {
-    const conductCtx = await loadCtxForRole(root, { deferAutoProbe: true });
-    startupScratchSweep(conductCtx.config.scratch);
     // `--status <runId>` / `--list` are ZERO-SPEND, read-only reporting surfaces. Classify FIRST (a
     // pure check) so an illegal combo — a prompt alongside them, or `--status` with `--list`/
     // `--resume`/`--decide` — is rejected with exit 1 and no side effects BEFORE any other routing.
@@ -341,6 +357,11 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    // The read-only reports never run a config command, so they work on an untrusted config; every
+    // other conduct form (a run, --resume, --decide) is trust-gated at load.
+    const readOnly = report.kind === "status" || report.kind === "list";
+    const conductCtx = await loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: readOnly });
+    startupScratchSweep(conductCtx.config.scratch);
     if (report.kind === "status") {
       await cmdConductStatus(conductCtx, report.runId, { json: report.json, attempts: report.attempts });
       return;
@@ -373,8 +394,10 @@ async function main(): Promise<void> {
   // WITHOUT `sparra init` (config-less context; the auto-probe is deferred and never run: no model,
   // no writes). The closed argument rule is enforced inside `cmdTrace` (usage error → exit 1).
   // `gc` / `worktree prune` are zero-spend housekeeping surfaces that work without `sparra init`.
+  // These read-only surfaces run no config command, so their dry-runs (and `trace`) work on an
+  // UNTRUSTED config; a mutating `--yes` stays trust-gated (fail closed).
   if (cmd === "gc") {
-    const gcCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    const gcCtx = await loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: flags.yes !== true });
     const older = typeof flags["older-than"] === "string" ? Number(flags["older-than"]) : undefined;
     if (older !== undefined && !(Number.isFinite(older) && older >= 0)) {
       err("--older-than takes a number of hours (>= 0)");
@@ -385,7 +408,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "worktree") {
-    const wtCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    const wtCtx = await loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: flags.yes !== true });
     if (positionals[1] !== "prune" || flags.merged !== true) {
       err("usage: sparra worktree prune --merged [--into <ref>] [--yes]");
       process.exitCode = 1;
@@ -396,13 +419,13 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "trace") {
-    const traceCtx = await loadCtxForRole(root, { deferAutoProbe: true });
+    const traceCtx = await loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: true });
     await cmdTrace(traceCtx, parseTraceArgs(positionals, flags));
     return;
   }
 
-  // All other commands need an initialized project.
-  const ctx = await loadCtx(root);
+  // All other commands need an initialized project — and a TRUSTED config, except read-only `status`.
+  const ctx = await loadCtx(root, { allowUntrusted: READ_ONLY_PHASE_COMMANDS.has(cmd) });
   if (cmd === "build" || cmd === "batch" || cmd === "resume") startupScratchSweep(ctx.config.scratch);
 
   await dispatchPhase(cmd, ctx, positionals, flags);
@@ -430,12 +453,12 @@ async function resume(ctx: Awaited<ReturnType<typeof loadCtx>>): Promise<void> {
 }
 
 // Entry-point guard: `bin/sparra.mjs` runs this file directly via tsx (`process.argv[1]` is this
-// file's own path), so `main()` fires. A test module IMPORTING `cli.ts` for its exported helpers
-// (`HOOKABLE_PHASES`, `dispatchPhase`) does so under a different entry point (vitest's runner), so
-// this comparison is false there and `main()` never auto-runs — no argv parsing / process.exit
-// side effects just from importing.
+// file's own path), so `runCli()` fires. A test module IMPORTING `cli.ts` for its exported helpers
+// (`HOOKABLE_PHASES`, `dispatchPhase`, `runCli`) does so under a different entry point (vitest's
+// runner), so this comparison is false there and `runCli()` never auto-runs — no argv parsing /
+// process.exit side effects just from importing.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main().catch((e) => {
+  runCli(process.argv.slice(2)).catch((e) => {
     err((e as Error).message ?? String(e));
     if (process.env.SPARRA_DEBUG) console.error(e);
     process.exitCode = 1;

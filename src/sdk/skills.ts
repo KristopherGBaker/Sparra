@@ -5,6 +5,7 @@ import type { Ctx } from "../context.ts";
 import type { ResolvedSkill } from "./backend.ts";
 import { exists, readText } from "../util/io.ts";
 import { warn } from "../util/log.ts";
+import { containedRegularFile, escapingSymlink, symlinkStaysWithin, within } from "../util/symlink.ts";
 
 /** Roles that inherit `build.skills` by default. Others (evaluator, reviewer, …) only
  *  get skills if their role config lists them explicitly — keeps grading/judging lean. */
@@ -37,10 +38,41 @@ export function resolveSkills(names: string[], root: string): ResolvedSkill[] {
       warn(`skill "${name}" not found (looked in repo skills/, ~/.claude/skills, ~/.agents/skills) — skipping.`);
       continue;
     }
+    // Containment BEFORE any read: a repo-carried skill dir may hold a symlink pointing anywhere —
+    // and a skill dir located in the repo must itself resolve inside the repo.
+    const problem = repoSkillDirEscapes(dir, root) ?? skillContainmentProblem(dir);
+    if (problem) {
+      warn(`skill "${name}" rejected: ${problem} — skipping.`);
+      continue;
+    }
     const skillMd = fs.readFileSync(path.join(dir, "SKILL.md"), "utf8");
     out.push({ name: path.basename(dir), dir, skillMd });
   }
   return out;
+}
+
+/** A skill dir lexically inside the repo whose realpath leaves the repo (a repo-carried dir link). */
+function repoSkillDirEscapes(dir: string, root: string): string | null {
+  if (!within(path.resolve(dir), path.resolve(root))) return null; // a user-level (~/.claude/skills) skill
+  try {
+    if (within(fs.realpathSync(dir), fs.realpathSync(root))) return null;
+  } catch {
+    /* unresolvable → refuse below */
+  }
+  return "its dir is a symlink resolving outside the repo";
+}
+
+/**
+ * Why a skill dir may not be loaded (null when it may): its `SKILL.md` must be a regular, non-symlink
+ * file inside the dir, and no file under the dir may be a symlink resolving outside it (realpath
+ * containment) — otherwise inlining/copying the skill would read an arbitrary file off the machine.
+ */
+export function skillContainmentProblem(dir: string): string | null {
+  const md = containedRegularFile(dir, "SKILL.md");
+  if (!md.ok) return `SKILL.md ${md.kind === "escapes" ? "is a symlink or resolves outside the skill dir" : md.reason}`;
+  const escaping = escapingSymlink(dir);
+  if (escaping) return `${path.relative(dir, escaping)} is a symlink resolving outside the skill dir`;
+  return null;
 }
 
 /** The effective resolved skills for a role: its explicit `skills`, else `build.skills`
@@ -79,7 +111,15 @@ export function buildSkillPlugin(skills: ResolvedSkill[]): { path: string; names
   const skillsRoot = path.join(dir, "skills");
   fs.mkdirSync(skillsRoot, { recursive: true });
   for (const s of skills) {
-    fs.cpSync(s.dir, path.join(skillsRoot, s.name), { recursive: true, dereference: true });
+    // Copy from the skill dir's realpath WITHOUT dereferencing links, skipping any symlink that
+    // escapes it — an outside file is never copied into the plugin (defense in depth over
+    // `resolveSkills`' containment check).
+    const srcReal = fs.realpathSync(s.dir);
+    fs.cpSync(srcReal, path.join(skillsRoot, s.name), {
+      recursive: true,
+      dereference: false,
+      filter: (src) => !fs.lstatSync(src).isSymbolicLink() || symlinkStaysWithin(src, srcReal),
+    });
   }
   return {
     path: dir,

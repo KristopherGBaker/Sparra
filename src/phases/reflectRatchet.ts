@@ -25,6 +25,8 @@ import type { WorkItem } from "../build/types.ts";
 import { loadPrompt } from "../prompts.ts";
 import { runSession, type RunResult, type RunSessionParams } from "../sdk/session.ts";
 import { ensureDir, writeText } from "../util/io.ts";
+import { hooklessCommit } from "../util/git.ts";
+import { containedRegularFile, escapingSymlink, walkEntries, within } from "../util/symlink.ts";
 import { color, detail, info, ok, warn } from "../util/log.ts";
 
 /** The only role the gate can replay today; other gated roles fail closed as `unsupported`. */
@@ -100,31 +102,7 @@ function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = cleanGitEnv()
   return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
 }
 
-function within(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
 const isHoldoutName = (p: string): boolean => path.basename(p).toLowerCase() === "holdout.md";
-
-/** Every entry under `dir` (lstat — links are never followed), excluding `.git` at the top. */
-function walkEntries(dir: string, visit: (abs: string, entry: fs.Dirent) => void): void {
-  const step = (d: string) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const abs = path.join(d, e.name);
-      if (d === dir && e.name === ".git") continue;
-      visit(abs, e);
-      if (e.isDirectory() && !e.isSymbolicLink()) step(abs);
-    }
-  };
-  step(dir);
-}
 
 function holdoutPaths(dir: string): string[] {
   const out: string[] = [];
@@ -134,23 +112,8 @@ function holdoutPaths(dir: string): string[] {
   return out;
 }
 
-/** The first symlink under `dir` that does not resolve to a path inside `dir` (dangling counts). */
-export function escapingSymlink(dir: string): string | null {
-  const rootReal = fs.realpathSync(dir);
-  let bad: string | null = null;
-  walkEntries(dir, (abs, e) => {
-    if (bad || !e.isSymbolicLink()) return;
-    let real: string;
-    try {
-      real = fs.realpathSync(abs);
-    } catch {
-      bad = abs;
-      return;
-    }
-    if (!within(real, rootReal)) bad = abs;
-  });
-  return bad;
-}
+// The replay repo's symlink containment check (shared with skills — see `src/util/symlink.ts`).
+export { escapingSymlink };
 
 /** Why a materialized replay dir is not sanitized ("" when it is): the gold set or a holdout file. */
 function sanitizationProblem(dir: string): string {
@@ -223,12 +186,14 @@ export function defaultMaterializeReplayRepo(src: string, ref: string, dir: stri
     const steps: string[][] = [
       ["init", "-q", "--template="],
       ["add", "-A", "-f"],
-      ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-verify", "--allow-empty", "-m", "sparra prompt-ratchet replay"],
     ];
     for (const args of steps) {
       const r = git(dir, args, env);
-      if (r.status !== 0) return fail(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? args[0]} failed: ${(r.stderr || "").trim()}`);
+      if (r.status !== 0) return fail(`git ${args[0]} failed: ${(r.stderr || "").trim()}`);
     }
+    // The ONE hookless harness commit helper (`-c core.hooksPath=/dev/null` + `--no-verify`).
+    const c = hooklessCommit(dir, ["-q", "--allow-empty", "-m", "sparra prompt-ratchet replay"], { env, config: ["commit.gpgsign=false"] });
+    if (!c.ok) return fail(`git commit failed: ${c.out.trim()}`);
     return { ok: true, out: "" };
   } catch (e) {
     return fail(`materializing ${ref} threw: ${(e as Error).message}`);
@@ -307,9 +272,16 @@ export function loadGoldCases(ctx: Ctx, gatedRoles: readonly string[], seams: Ra
       rejected("case dir contains a HOLDOUT.md (gold cases may not carry a holdout)");
       continue;
     }
+    // Symlink containment BEFORE any read: a repo-carried `case.json` link could point anywhere.
+    const caseFile = containedRegularFile(dir, "case.json");
+    if (!caseFile.ok) {
+      if (caseFile.kind !== "escapes") malformed(`case.json unreadable or not JSON (${caseFile.reason})`);
+      else rejected(`case.json refused: ${caseFile.reason} (gold case files must be regular files inside the case dir)`);
+      continue;
+    }
     let raw: unknown;
     try {
-      raw = JSON.parse(fs.readFileSync(path.join(dir, "case.json"), "utf8"));
+      raw = JSON.parse(fs.readFileSync(caseFile.file, "utf8"));
     } catch (e) {
       malformed(`case.json unreadable or not JSON (${(e as Error).message.split("\n")[0]})`);
       continue;
@@ -347,11 +319,13 @@ export function loadGoldCases(ctx: Ctx, gatedRoles: readonly string[], seams: Ra
       malformed("contract must name a file inside the case dir");
       continue;
     }
-    const contractPath = path.resolve(dir, c.contract);
-    if (!fs.existsSync(contractPath) || !fs.statSync(contractPath).isFile()) {
-      malformed(`contract file ${c.contract} is missing`);
+    const contractFile = containedRegularFile(dir, c.contract);
+    if (!contractFile.ok) {
+      if (contractFile.kind !== "escapes") malformed(`contract file ${c.contract} is missing`);
+      else rejected(`contract refused: ${contractFile.reason} (gold case files must be regular files inside the case dir)`);
       continue;
     }
+    const contractPath = contractFile.file;
     if (typeof c.ref !== "string" || !SHA_RE.test(c.ref)) {
       malformed("ref must be a 40-hex commit sha");
       continue;
@@ -499,7 +473,10 @@ export async function replayGoldCase(args: {
     const problem = sanitizationProblem(dir);
     if (problem) return { error: `replay repo not sanitized: ${problem}`, costUsd: 0 };
 
-    const contractText = fs.readFileSync(goldCase.contractPath, "utf8");
+    // Re-check containment at READ time (the case could have changed since `loadGoldCases`).
+    const contractFile = containedRegularFile(goldCase.dir, path.relative(goldCase.dir, goldCase.contractPath));
+    if (!contractFile.ok) return { error: `gold case contract refused: ${contractFile.reason}`, costUsd: 0 };
+    const contractText = fs.readFileSync(contractFile.file, "utf8");
     const recording = async (p: RunSessionParams): Promise<RunResult> => {
       const r = await run(p);
       results.push(r);

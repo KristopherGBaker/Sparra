@@ -84,7 +84,9 @@ git:
   strategy: worktree          # worktree | branch | inplace
   branchPrefix: "sparra/"
   autoCommit: false           # true → commit each accepted item, ONLY on the Sparra
-                              # worktree/branch (never your main branch / in-place)
+                              # worktree/branch (never your main branch / in-place);
+                              # every harness commit is hookless and never includes a
+                              # .sparra/ control file (see "Repo-content trust" below)
   agentCommits: agent         # agent → the `committer` role splits the diff into atomic
                               # conventional commit(s), harness executes (model never runs
                               # git), one Sparra-Item trailer appended (carries the item's
@@ -189,7 +191,9 @@ build:
     maxRestarts: 20           # total wait cycles before stopping (resumable via `sparra build`)
   env: {}                     # string env vars injected into build SDK sessions, evaluator
                               #   run_command spawns, and verify/measure command spawns; merged
-                              #   over process.env, so PATH/auth vars survive and build.env wins
+                              #   over process.env, so PATH/auth vars survive and build.env wins.
+                              #   Security-relevant keys (PATH, HOME, NODE_OPTIONS, LD_*/DYLD_*/GIT_*,
+                              #   *_API_KEY/*_TOKEN, proxies, …) are rejected at load — see the denylist below
   skills: []                  # agent skills for the builder roles, e.g. ["xcodebuildmcp-cli", "swiftui-design"]
                               # (per-role override: roles.<role>.skills)
   verifyCommands:             # commands the GENERATOR may self-run (typecheck/test/build) to stop
@@ -388,7 +392,7 @@ scriptHooks: {}                            # user scripts at lifecycle points; {
 - **Contract-evaluator verification boundary** — a Claude contract-evaluator may auto-run configured bare `build.verifyCommands` only on an isolated autonomous worktree or `role run --kind contract-evaluator --worktree`. It uses the shared strict allow-hook; chains, redirects, network/install commands, mutations, and non-allowlisted commands are not granted. In-place contract evaluation gets no grant, and Codex relies on its OS sandbox rather than hooks.
 - **`build.verifyCommands`** — verification commands the **generator** may self-run (auto-approved) before finishing, so it stops "writing blind" — typecheck/test/build (e.g. `npm test`, `tsc`, `swift test`). A Bash command is auto-approved only when it **starts with** one of these **and** contains no command-chaining (`&&`/`;`/`|`), redirect, network install, mutation, or commit — so `npm test`/`tsc --noEmit` run but `npm test && rm -rf x`, `curl …`, `npm install`, `git commit` do not. Auto-approval is **deterministically enabled on any git worktree/branch boundary**: (1) the full autonomous build loop's `build.branch` (the Sparra-managed branch), and (2) a **linked git worktree** — which includes both a `unitWorktree` persistent per-unit generator tree and a `sparra eval --worktree` snapshot. On all boundary cases the allow-hook (`allowVerifyBash`) is used directly — no dependency on the `autoSupported` probe. An **in-place** `run_role` with no worktree/branch opts in separately via `allowVerify: true` / `sparra role run --verify` (generator only) — same strict allow-hook, just dropping the boundary precondition. **`unitWorktree` generators get self-verify automatically** (no `allowVerify` needed) because their workspace IS a linked worktree. **Codex** confines these to its workspace-write sandbox (no network); **Claude** has no OS sandbox, so for Claude these run with the worktree + "never commit to main" + the disqualifier list as the only guarantees (the same residual as the evaluator's exercise). Set to `[]` to disable generator self-verification. See [build loop](build-loop.md#generate). Two caveats on the generator self-verify surface (`run_role` / `sparra role run --kind generator --verify` — NOT `sparra eval`, the evaluator alias, where `--verify` is a no-op): **(a) each `verifyCommands` entry must be a single, directly matchable command** — chained/subshell forms (`(cd X && swift test)`, `a && b`) and multi-stage pipes (`a | b | c`) never match as a config entry, because the harness executor prefix-matches one bare command and any chain/pipe/redirect token disqualifies it for the no-shell executor; list `swift test` itself and point the role's workspace at the right directory instead. (The generator's call-time Bash allow-hook does support a leading literal env-var assignment and/or a trailing output-shaping filter pipe, as described above — that flexibility is allow-hook-only and does NOT affect what you write in `build.verifyCommands`.) **(b) a config-less ad-hoc run falls back to the DEFAULT `verifyCommands`** (npm/tsc/vitest/swift/cargo/go/pytest/make defaults), so a project with its own gates (`make seed`, a custom script) must declare them in `.sparra/config.yaml` `build.verifyCommands` before the generator can self-verify them.
 - **`build.preflightVerify`** — a **pre-evaluator gate** (no model), off by default. When on, after each generation and **before** the adversarial evaluator, the harness runs the contract's own *"I will verify by"* commands once via the same safe executor as the rerun gate (reusing `build.verifyCommands` as the argv[0]-allowlist opt-in and `build.env` as the environment). A **deterministic behavioral failure** (a command ran, exited nonzero, and isn't a broken *usage* or *unsafe* command) **skips the evaluator that round** and bounces straight back to the generator with the failing command's rendered, **holdout-redacted** output framed as a *preflight* failure — so a generation that deterministically fails its own gates never costs a full evaluator session. **usage** (command broken as written), **unsafe** (safety-rule-rejected, never ran), and **all-green** outcomes fall through to the evaluator unchanged. Capped at **one bounce before an evaluator round must run** (durable per-item state, so the cap survives a resume); a preflight bounce advances `st.round` like a failed eval round. See [build loop](build-loop.md#generate).
-- **`build.env`** — a string map of environment variables injected into the build's real execution surfaces: agent SDK sessions, evaluator `mcp__exercise__run_command` spawns, and the harness verify/measure command executor. Values must be strings; `FOO: 1`, booleans, objects, and null are rejected at config load with the key named. Sparra merges this map over `process.env` before injection because both shipped SDKs replace inherited env when an env object is supplied; `PATH`, auth variables, and other process env entries are preserved unless a `build.env` key intentionally overrides them. Empty/missing `env` preserves prior behavior.
+- **`build.env`** — a string map of environment variables injected into the build's real execution surfaces: agent SDK sessions, evaluator `mcp__exercise__run_command` spawns, and the harness verify/measure command executor. Values must be strings; `FOO: 1`, booleans, objects, and null are rejected at config load with the key named. Sparra merges this map over `process.env` before injection because both shipped SDKs replace inherited env when an env object is supplied; `PATH`, auth variables, and other process env entries are always preserved — a key on the [`build.env` denylist](#buildenv-denylist) is rejected at config load, so it can never override them. Ordinary keys (`DEVELOPER_DIR`, `CI`, `TMPDIR`, …) work as before. Empty/missing `env` preserves prior behavior. `build.env` is a command-bearing field: a config that sets it needs [`sparra trust`](#repo-content-trust-sparra-trust).
 - **default writable-scratch env layer (all sandboxed build sessions)** — the **evaluator**, the **contract-evaluator**, the **generator/writer**, and the **contract-negotiation** sessions run under a native sandbox / an unwritable `$HOME`, which EPERMs otherwise-innocent tooling *before any Sparra code runs*: Vitest's `node_modules/.vite-temp` + `/var/folders` temp writes, the tsx launcher's IPC socket **path** under `os.tmpdir()`, and clang's `~/.cache/clang/ModuleCache`. (The redirect fixes the socket *path*'s writability only — the sandbox still denies unix-socket `listen(2)` as **policy**; so the judge/evaluator sessions ALSO set **`SPARRA_JUDGE_SANDBOX=1`**, under which every real-CLI/tsx-subprocess suite vitest-SKIPS visibly (shared `test/helpers/judgeEnv.ts`), leaving the full suite EXPECTED green and a nonzero exit a REAL signal — no longer UN-RUN / mixed (EXCEPT the runner's own worker/reporter-RPC-timeout signature: whole files aborting on `Timeout calling "onTaskUpdate"`/`onCollected` with zero failing assertions is runner CPU saturation → UN-RUN, confirmed by an isolation re-run, never an artifact FAIL — see [backends → KNOWN RUNNER LIMITS](backends.md#known-runner-limits-cpu-saturation-flake)); see [backends → known-capability matrix](backends.md#known-sandbox-capability-matrix-surfaced-to-the-judge).) So for those sessions Sparra injects a **default env layer** (`src/build/judgeScratch.ts`, `createSandboxSessionEnv`) that redirects `TMPDIR`, `CLANG_MODULE_CACHE_PATH`, and `SWIFTPM_CACHE_DIR`. `TMPDIR` + `CLANG_MODULE_CACHE_PATH` point at a fresh **per-run writable scratch dir** (`<tmp>/sprj-<hex>/…`, regenerable), while **`SWIFTPM_CACHE_DIR`** points at a **durable, worktree-local** cache (`<tmp>/sparra-swiftpm/<hash>`, keyed on the workspace) so an **offline** `swift build` reuses what the provisioning-time **SwiftPM prewarm** (`git.provisionDeps.swiftPackages`) resolved. **Precedence** (lowest→highest): `process.env` → the scratch defaults → your `build.env` — so a `build.env` override of any of those keys still wins, unrelated process env is preserved, and (unlike `build.env`, which can be empty) the scratch keys always reach the SDK. Reviewer/contract-generator roles are untouched (they get the plain merged `build.env`, no scratch keys added). This is independent of `exercise.sandbox`: it only redirects temp/cache roots, it never widens write scope over the tracked source. See [backends](backends.md#per-role-sandbox-codex--the-worktree-safety-gate).
 - **`build.extraReadDirs`** — extra directories the build (generator **and** evaluator) may **read**, beyond the work dir and repo root — added to each backend's `additionalDirectories`. For large assets you don't want in git: pre-stage them once (e.g. a face-recognition model under `~/.cache/…`) and list the dir here, so the sandboxed build reads it **without committing it or opening network**. Paths may be absolute, `~`-prefixed, or relative to the repo root. (Codex grants read+write to these within its sandbox; Claude grants read with writes still gated — treat as read-only intent.)
 
@@ -435,6 +439,67 @@ integration branch), or `--into`. A `state.json` registry record that does not r
 name and git (branch `sparra/<name>`, a source that is a real git repo's top level, the name-derived
 sibling of that source as dir, and that source's `git worktree list` showing the dir as a linked
 worktree on that branch) is refused and never removed — see [phases](phases.md).
+
+## Repo-content trust (`sparra trust`)
+`.sparra/config.yaml` is git-tracked, so a cloned repo or a PR branch can carry config that Sparra
+would run **as you, with your full environment**. Sparra therefore treats repo content as untrusted
+input until you approve it:
+
+- **The trust gate (`src/trust.ts`).** These **command-bearing fields** are hashed — a canonical
+  sha256 over their values **as written in the file** (never the merged defaults; key order and YAML
+  layout don't matter): `scriptHooks`, `build.verifyCommands`, `build.env`, `format.command`,
+  `measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`. A field counts only
+  when it carries something (a blank string, `[]`, `{}`, or a `scriptHooks` map whose events are all
+  empty does not). A file that sets **none** of them needs no trust — behavior is unchanged, and the
+  defaults' own `verifyCommands` don't count. Otherwise every command that loads the config for real
+  work — every phase (`orient`/`plan`/`build`/…), `role run`, `eval`, `measure`, `conduct` (a run,
+  `--resume`, `--decide`), the MCP `run_role` / `remove_unit_worktree` tools, `gc --yes` and
+  `worktree prune --yes` — refuses with `config not trusted: … sets command-bearing field(s) … Review
+  it with \`sparra trust\` …` unless the hash is in your trust store. The one enforcement point is
+  `loadCtx` / `loadCtxForRole` (`src/context.ts`), before any hook, command, probe or session runs.
+- **Read-only surfaces keep working untrusted** and run no config command: `status`, `trace`, `gc`
+  and `worktree prune` (dry runs), `conduct --status` / `--list`, `trust`, `help` / `--help`.
+- **The store** lives outside the repo: `$SPARRA_TRUST_FILE` if set, else
+  `$XDG_CONFIG_HOME/sparra/trust.json`, else `~/.config/sparra/trust.json` (written `0600`). It is
+  keyed by **hash**, not path — the same approved config in a unit/build worktree or a second clone
+  is trusted too. A corrupt store trusts nothing (fail closed) and is never overwritten.
+- **`sparra trust`** prints the command-bearing fields with their values, the hash, and whether it is
+  trusted (a dry run — writes nothing). `sparra trust --yes` records the hash; `sparra trust --revoke`
+  removes it. **Any edit to a command-bearing value changes the hash and needs re-trust**; editing
+  any other knob (e.g. `build.maxRoundsPerItem`) does not.
+- **`sparra init`** auto-trusts only a config **it writes itself** (the written defaults list
+  `build.verifyCommands`, so their hash is recorded). It never trusts a pre-existing config — `init`
+  in a clone leaves a command-bearing config untrusted and tells you to run `sparra trust`.
+
+### `build.env` denylist
+`validateBuildEnv` rejects, with a config error naming the key, any `build.env` key (matched
+case-insensitively; the one shared list is `deniedBuildEnvKeyReason` in `src/build/env.ts`) that is:
+`PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
+`RUBYOPT`, `PERL5OPT`; prefixed `LD_`, `DYLD_`, `GIT_`, `ANTHROPIC_`, `OPENAI_`, `CODEX_`, `CLAUDE_`,
+`npm_config_` or `SPARRA_`; suffixed `_BASE_URL`, `_API_KEY` or `_TOKEN`; a proxy variable
+(`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, any case); or not a valid name (empty, or
+containing `=`). Ordinary keys such as `DEVELOPER_DIR`, `CI` or `TMPDIR` still work.
+
+### Harness commits: hookless, and never the control files
+- **Hookless.** Every commit Sparra itself makes — `git.autoCommit` (`commitItem`), conduct
+  `--commit`/`--merge` (`commitUnit`), the dependency-stacking commit, the stack/landing merge
+  commits and rebases, the best-round snapshot refs (`commit-tree` + `update-ref`, so not even a
+  `reference-transaction` hook fires), and the prompt-ratchet replay repo — runs with
+  `-c core.hooksPath=/dev/null` (and `--no-verify` on commits/merges) through the one helper
+  (`hooklessCommit` / `NO_HOOKS_CONFIG` in `src/util/git.ts`), so a `pre-commit`/`commit-msg`/
+  `post-commit` hook resolved via `core.hooksPath` (e.g. a generator-writable husky dir) never runs
+  as you. Your own `git commit`s are unaffected.
+- **Control files are never auto-committed.** `commitItem` and `commitUnit` exclude every path under
+  `.sparra/` — the tracked control files `config.yaml`, `prompts/**`, `calibration/**` (and its
+  `.gitignore`) — exactly like the holdout. A generator's edit to one is left **uncommitted** in the
+  worktree, reported (`uncommittedControlFiles`) with a warning naming each path, so you decide; a
+  conduct `--merge` keeps that unit's worktree instead of tearing it down. `reflect --apply` writes
+  prompts and never commits, so it is unaffected.
+- **Symlinks in repo content are not followed out.** A skill whose `SKILL.md`, or any file in its
+  dir, is a symlink resolving outside the skill dir (or a repo skill dir that links out of the repo)
+  is rejected with a warning, and the skill plugin copy never dereferences links (escaping ones are
+  skipped). A gold case whose `case.json`/`contract.md` is a symlink or realpaths outside its case dir
+  is rejected — each file is read only after the check (`src/util/symlink.ts`).
 
 ## Script hooks (`scriptHooks`)
 User-configurable **external scripts** run at harness lifecycle points. `{}` (default) — a config
@@ -498,9 +563,11 @@ put in an env var. A hook that doesn't read stdin is unaffected. Output (stdout+
 but capped (reusing the harness executor's `EXEC_OUTPUT_CAP` magnitude) so a chatty hook can never
 balloon memory.
 
-**Safety** — hooks are the user's OWN trusted commands from their own config, so they are **not**
-routed through the harness verify executor's argv[0] allowlist (`build.verifyCommands`'s safety
-rules); the only protections applied are: no shell, a per-hook timeout, and the output cap.
+**Safety** — hooks are **not** routed through the harness verify executor's argv[0] allowlist
+(`build.verifyCommands`'s safety rules); the protections applied are: the
+[trust gate](#repo-content-trust-sparra-trust) (a config that sets `scriptHooks` runs nothing until
+its hash is approved with `sparra trust --yes`, so a cloned repo's hooks never run unreviewed), no
+shell, a per-hook timeout, and the output cap.
 
 ## On-disk artifacts
 The filesystem is the source of truth and the only shared state — inspectable, diffable, resumable.

@@ -5,10 +5,11 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import type { Ctx } from "../src/context.ts";
-import { defaultConfig, loadConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig, type SparraConfig as SparraConfigT } from "../src/config.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
-import { mergedBuildEnv } from "../src/build/env.ts";
+import { deniedBuildEnvKeyReason, mergedBuildEnv } from "../src/build/env.ts";
+import { sandboxEnv } from "../src/build/judgeScratch.ts";
 import { runVerifyCommand } from "../src/build/exec.ts";
 import { measureAcceptedItem } from "../src/build/measure.ts";
 import { buildExerciser } from "../src/sdk/exercise.ts";
@@ -139,6 +140,71 @@ describe("build.env config", () => {
     const paths = new Paths(dir);
     fs.writeFileSync(paths.config, `build:\n  env:\n    FOO: ${value}\n`);
     await expect(loadConfig(paths)).rejects.toThrow(/FOO.*string/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("build.env denylist (validateBuildEnv, the one shared list)", () => {
+  async function loadWithEnv(key: string): Promise<{ cfg?: SparraConfigT; error?: Error }> {
+    const { dir } = await makeCtx();
+    try {
+      const paths = new Paths(dir);
+      fs.writeFileSync(paths.config, `build:\n  env:\n    ${JSON.stringify(key)}: "x"\n`);
+      return { cfg: await loadConfig(paths) };
+    } catch (e) {
+      return { error: e as Error };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const CONTRACT_KEYS = [
+    "PATH", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "GIT_DIR",
+    "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "FOO_BASE_URL", "FOO_API_KEY", "FOO_TOKEN",
+    "https_proxy", "npm_config_registry", "SPARRA_TRUST_FILE",
+    "PYTHONPATH", "BASH_ENV",
+  ];
+  const EXACT = ["PATH", "HOME", "SHELL", "BASH_ENV", "ENV", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT"];
+  const PREFIX_SAMPLES = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "GIT_SSH_COMMAND", "ANTHROPIC_API_URL", "OPENAI_ORG", "CODEX_SANDBOX", "CLAUDE_CODE_ENTRYPOINT", "npm_config_userconfig", "SPARRA_JUDGE_SANDBOX"];
+  const SUFFIX_SAMPLES = ["MY_BASE_URL", "STRIPE_API_KEY", "GH_TOKEN"];
+  const PROXIES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap((k) => [k, k.toLowerCase()]);
+
+  it.each([...new Set([...CONTRACT_KEYS, ...EXACT, ...PREFIX_SAMPLES, ...SUFFIX_SAMPLES, ...PROXIES])])(
+    "rejects %s with a config error naming the key",
+    async (key) => {
+      const r = await loadWithEnv(key);
+      expect(r.cfg).toBeUndefined();
+      expect(r.error!.message).toContain(`build.env.${key}`);
+      expect(r.error!.message).toMatch(/Invalid .*config\.yaml/);
+      expect(deniedBuildEnvKeyReason(key)).not.toBeNull();
+    }
+  );
+
+  it("rejects case variants and a key smuggling '=' (a second assignment)", async () => {
+    for (const key of ["Path", "node_options", "PATH=/evil:/usr/bin", "ld_preload"]) {
+      expect((await loadWithEnv(key)).error?.message, key).toContain(`build.env.${key}`);
+    }
+  });
+
+  it.each(["DEVELOPER_DIR", "CI", "MY_FLAG", "TMPDIR", "SWIFTPM_CACHE_DIR", "TOKENIZER_MODE", "PATHFINDER"])("accepts the ordinary key %s", async (key) => {
+    const r = await loadWithEnv(key);
+    expect(r.error).toBeUndefined();
+    expect(r.cfg!.build.env[key]).toBe("x");
+    expect(deniedBuildEnvKeyReason(key)).toBeNull();
+  });
+
+  it("so a loaded config's mergedBuildEnv / sandboxEnv never override a denied key", async () => {
+    const { dir } = await makeCtx();
+    const paths = new Paths(dir);
+    fs.writeFileSync(paths.config, "build:\n  env:\n    CI: '1'\n    PATH: /evil\n");
+    await expect(loadConfig(paths)).rejects.toThrow(/build\.env\.PATH/);
+    fs.writeFileSync(paths.config, "build:\n  env:\n    CI: '1'\n");
+    const cfg = await loadConfig(paths);
+    expect(mergedBuildEnv(cfg)!.PATH).toBe(process.env.PATH);
+    expect(mergedBuildEnv(cfg)!.CI).toBe("1");
+    expect(sandboxEnv(cfg, dir).PATH).toBe(process.env.PATH);
+    expect(sandboxEnv(cfg, dir).HOME).toBe(process.env.HOME);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

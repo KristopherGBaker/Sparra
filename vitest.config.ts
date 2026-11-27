@@ -28,6 +28,8 @@ const cores = typeof os.availableParallelism === "function" ? os.availableParall
 const MAX_FORKS = interactive ? Math.max(1, cores - 1) : Math.min(2, Math.max(1, cores - 1));
 const TEARDOWN_TIMEOUT = 60_000;
 const NON_INTERACTIVE_REPORTERS = ["dot"] as const;
+/** Points SPARRA_TRUST_FILE at a per-file temp store so no test touches the real user trust store. */
+const TRUST_STORE_SETUP = "./test/helpers/trustStoreSetup.ts";
 
 export default defineConfig({
   test: {
@@ -70,6 +72,8 @@ export default defineConfig({
           exclude: ["test/unitWorktree.test.ts", "test/conductMerge.test.ts", "test/conductStack.test.ts", "node_modules/**"],
           environment: "node",
           sequence: { groupOrder: 0 },
+          // Never the real user trust store (see the helper); NOT inherited from the root block.
+          setupFiles: [TRUST_STORE_SETUP],
           // Headroom for the many subprocess-spawning tests in this project (git, execFileSync,
           // etc.) under full-suite parallel load; NOT inherited from the root `test` block above.
           testTimeout: 30_000,
@@ -88,6 +92,7 @@ export default defineConfig({
           // still catch a genuinely hung subprocess — this is isolation, not a retry or a raised
           // global timeout.
           sequence: { groupOrder: 1 },
+          setupFiles: [TRUST_STORE_SETUP],
           fileParallelism: false,
           testTimeout: 30_000,
           hookTimeout: 30_000,

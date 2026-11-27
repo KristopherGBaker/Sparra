@@ -10,6 +10,17 @@ init → [orient] → plan ⇄ prototype → freeze → build → reflect
 
 The **only** edge that advances toward building is the human-run `freeze`. Nothing auto-advances.
 
+**Approving a repo's config — `sparra trust [--yes|--revoke]`** (`src/phases/trust.ts`). A
+`.sparra/config.yaml` that sets a command-bearing field (`scriptHooks`, `build.verifyCommands`,
+`build.env`, `format.command`, `measure.command`, `exercise.existingTestCommand`,
+`exercise.web.startCommand`) is refused by every phase, `role run`, `eval`, `measure`, `conduct` and
+the MCP tools until its sha256 is in your user trust store. `sparra trust` alone is a dry run: it
+prints those fields with their values, the hash, and the trust status, and writes nothing. `--yes`
+records the hash, `--revoke` removes it; any edit to a command-bearing value needs re-trust.
+`sparra init` trusts only a config it writes itself — never a cloned one. `status`, `trace`, the
+`gc`/`worktree prune` dry runs, `conduct --status`/`--list`, `trust` and `--help` work on an
+untrusted config. See [configuration → Repo-content trust](configuration.md#repo-content-trust-sparra-trust).
+
 **Tracing any output back — `sparra trace <target> [--json]`.** A zero-spend, read-only lineage join
 for ONE build item or conduct unit (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git;
 its `Sparra-Item`/`Sparra-Unit` trailer names the item/unit), a build item id, or a conduct unit id —
@@ -137,6 +148,7 @@ sparra clean [--yes] [--force]
 
 ## Reclaiming disk — `sparra gc` and `sparra worktree prune --merged`
 Two zero-spend housekeeping commands that work without `sparra init`; both are dry runs until `--yes`.
+The dry runs work on an untrusted config; a `--yes` needs a trusted one (`sparra trust`).
 
 ```
 sparra gc [--yes] [--older-than <hours>] [--json]
@@ -165,7 +177,9 @@ See [configuration](configuration.md#role-scratch--disk-space-scratch-disk).
 
 ## Script hooks fire points
 
-If [`scriptHooks`](configuration.md#script-hooks-scripthooks) is configured, every **hookable**
+If [`scriptHooks`](configuration.md#script-hooks-scripthooks) is configured (and the config is
+[trusted](configuration.md#repo-content-trust-sparra-trust) — an untrusted one refuses the phase
+before any hook runs), every **hookable**
 phase command — `orient`, `plan`, `prototype`, `freeze`, `build`, `reflect`, `batch` — fires
 `onPhaseStart` **before** the phase runs and `onPhaseEnd` **after** it completes, with
 `{ phase: "<cmd>", root }` context (`onPhaseEnd` also carries `status: "completed"`). This is the

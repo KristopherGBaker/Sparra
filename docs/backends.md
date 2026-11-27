@@ -63,7 +63,7 @@ roles:
 ```
 
 ## Skills
-Roles can be given [agent skills](https://docs.claude.com/en/docs/claude-code/skills) (SKILL.md) via `build.skills` (builder roles `generator`/`prototyper` inherit it) or per-role `roles.<role>.skills` (other roles opt in). Resolution searches the repo's `skills/`, then `~/.claude/skills`, then `~/.agents/skills` (or an explicit path). Missing skills warn and are skipped. The backends differ — Sparra normalizes it:
+Roles can be given [agent skills](https://docs.claude.com/en/docs/claude-code/skills) (SKILL.md) via `build.skills` (builder roles `generator`/`prototyper` inherit it) or per-role `roles.<role>.skills` (other roles opt in). Resolution searches the repo's `skills/`, then `~/.claude/skills`, then `~/.agents/skills` (or an explicit path). Missing skills warn and are skipped. A skill whose `SKILL.md` — or any file in its dir — is a symlink resolving outside the skill dir (or a repo skill dir that links out of the repo) is rejected with a warning before anything is read, and the Claude plugin copy never dereferences links. The backends differ — Sparra normalizes it:
 
 - **Claude** — loaded natively as a scoped throwaway local plugin (`Options.plugins` + `Options.skills`), so `settingSources` stays `[]` and **only the declared skills** are available (no ambient/parent-project leak).
 - **Codex** — the resolved `SKILL.md` bodies are **inlined into the input** (Codex's SDK exposes no system-prompt or declared-skill channel), so the role gets the same guidance wherever the skill lives.
@@ -80,7 +80,7 @@ roles:
 > Heads-up: decomposition is a *planning* act and reads best on a model that follows the decomposer prompt closely. If you put the builder on Codex, keep `decomposer` on Claude (Codex tends to over-split). That's why `decomposer` is its own role.
 
 ## Environment variables
-`build.env` is injected for both shipped backends. Claude receives the merged map via `Options.env`; Codex receives it via `CodexOptions.env`. Both installed SDK declaration files state that providing `env` replaces inherited `process.env`, so Sparra first builds a string-only merge of `process.env` plus `build.env` (with `build.env` winning) before passing it to either SDK. That preserves `PATH` and auth variables while letting a project pin tool cache homes such as `HOME=/private/tmp`.
+`build.env` is injected for both shipped backends. Claude receives the merged map via `Options.env`; Codex receives it via `CodexOptions.env`. Both installed SDK declaration files state that providing `env` replaces inherited `process.env`, so Sparra first builds a string-only merge of `process.env` plus `build.env` (with `build.env` winning) before passing it to either SDK. That preserves `PATH` and auth variables while letting a project pin ordinary tool settings such as `DEVELOPER_DIR` or `CI`; security-relevant keys (`PATH`, `HOME`, `NODE_OPTIONS`, `LD_*`/`DYLD_*`/`GIT_*`, `*_API_KEY`/`*_TOKEN`/`*_BASE_URL`, proxies, …) are rejected at config load ([denylist](configuration.md#buildenv-denylist)), and a config that sets `build.env` needs [`sparra trust`](configuration.md#repo-content-trust-sparra-trust).
 
 Future backends should use a real env option when their SDK exposes one. If a backend lacks env injection entirely, document that asymmetry and degrade by adding the expected environment facts to the role brief; Claude and Codex do not use that prompt-only path.
 

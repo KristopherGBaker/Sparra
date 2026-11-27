@@ -108,6 +108,7 @@ flowchart TB
 
 ```bash
 cd your-project/     # new or existing; Sparra detects which
+sparra trust         # cloned a repo with a .sparra/config.yaml? review its commands, then `sparra trust --yes`
 sparra plan && sparra freeze && sparra build && sparra reflect
 sparra status        # where am I? what's next?
 sparra resume        # continue any phase from disk
@@ -121,11 +122,11 @@ sparra resume        # continue any phase from disk
 - **Best-round ratchet.** Every evaluated round is snapshotted to a hidden git ref; an item that fails or runs out of budget ends holding its **best** round's code, not its last. → [docs/build-loop.md](docs/build-loop.md#best-round-ratchet-buildroundsnapshots)
 - **Cross-model on tap.** Pick the backend per role — one model family builds while another judges, for a genuinely independent second opinion. → [docs/backends.md](docs/backends.md)
 - **Holdout wall.** Evaluator-only acceptance checks the builder never sees, so it can't teach to the test. → [docs/role-runner.md](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)
-- **Bounded & safe by default.** Per-item budgets, sandboxed permissions, and a git-worktree boundary — Sparra never commits to your main branch. → [docs/build-loop.md](docs/build-loop.md#sandbox-first-safety)
+- **Bounded & safe by default.** Per-item budgets, sandboxed permissions, and a git-worktree boundary — Sparra never commits to your main branch. A repo's `.sparra/config.yaml` that carries commands (`scriptHooks`, `build.verifyCommands`, `build.env`, …) runs nothing until you approve its hash with `sparra trust --yes`; harness commits skip repo git hooks and never include `.sparra/` control files. → [docs/configuration.md](docs/configuration.md#repo-content-trust-sparra-trust)
 - **Cleans up after itself.** Each role session's scratch `TMPDIR` (where Swift module caches and isolated verify copies land, often 10–40 GB) is deleted when the session ends; launches are refused below a free-disk floor; `sparra gc` and `sparra worktree prune --merged` reclaim what a crash or a merged unit left. → [docs/configuration.md](docs/configuration.md#role-scratch--disk-space-scratch-disk)
 - **Filesystem is the source of truth.** Contracts, verdicts, traces, and memory all live in `.sparra/` on disk — resumable from any point, and it survives provider rate limits unattended. → [docs/configuration.md](docs/configuration.md)
 - **Self-improving.** `sparra reflect` reads build traces, or safe ad-hoc role-run trace bundles, and proposes prompt edits you approve. → [docs/phases.md](docs/phases.md#self-improvement-outer-loop)
-- **Script hooks.** Run your own scripts at phase/run/unit start-and-end lifecycle points (`scriptHooks` config) — a `required` before-hook can gate the step. → [docs/configuration.md](docs/configuration.md#script-hooks-scripthooks)
+- **Script hooks.** Run your own scripts at phase/run/unit start-and-end lifecycle points (`scriptHooks` config, run only once you approve the config with `sparra trust --yes`) — a `required` before-hook can gate the step. → [docs/configuration.md](docs/configuration.md#script-hooks-scripthooks)
 
 ## Adapt it to your stack
 

@@ -10,8 +10,9 @@ import { warn as logWarn } from "./util/log.ts";
  *
  * A single entry point, `runScriptHooks`, spawns each configured hook for one event IN ORDER, no
  * shell (argv array only — never `unsafeExecReason`'s argv[0] allowlist from `src/build/exec.ts`;
- * these are the user's OWN trusted commands from their own config, not a contracted verify
- * command). The only safety applied is: no shell, a per-hook timeout, a combined stdout+stderr
+ * these are the operator's OWN commands, not a contracted verify command — a repo-sourced config
+ * only reaches here once its hash is approved via `sparra trust`, enforced at `loadCtx` /
+ * `loadCtxForRole` by `src/trust.ts`). The only safety applied here is: no shell, a per-hook timeout, a combined stdout+stderr
  * BYTE cap (`OutputCapture`, shared across both streams, measured on raw bytes not decoded
  * chars), and a scrubbed `SPARRA_HOOK_*` env namespace (`sanitizedParentEnv` deletes every
  * reserved key from the parent env copy BEFORE layering the ctx-derived vars back on, so a

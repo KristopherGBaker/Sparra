@@ -10,6 +10,7 @@ import { changedFiles, workingDiff, commitPaths, revParse } from "../util/git.ts
 import { mergedBuildEnv } from "../build/env.ts";
 import { readBytesSync } from "../util/io.ts";
 import { contractTrailerSegment, stripSparraTrailers, type ReadContract } from "../lineage.ts";
+import { partitionControlPaths, warnUncommittedControlFiles } from "../paths.ts";
 
 /**
  * `src/conduct/commit.ts` — commit an ACCEPTED conduct unit's worktree WIP onto its own
@@ -102,6 +103,9 @@ export interface CommitUnitResult {
   /** Changed (non-holdout) files that were NOT committed — a failed commit (`ok:false` with WIP) or a
    *  partial agent plan. Absent when everything landed or there was nothing to commit. */
   uncommitted?: string[];
+  /** Changed Sparra control files (`.sparra/config.yaml`, `prompts/**`, `calibration/**`, …) that a
+   *  harness commit never includes — left in the worktree for the operator, with a warning. */
+  uncommittedControlFiles?: string[];
 }
 
 /**
@@ -109,25 +113,41 @@ export interface CommitUnitResult {
  * when there's nothing to commit. Mirrors `commitItem` (template vs agent, holdout exclusion).
  */
 export async function commitUnit(ctx: Ctx, args: CommitUnitArgs): Promise<CommitUnitResult> {
-  const { unit, runId, worktreeDir } = args;
+  const { unit, worktreeDir } = args;
   const gi: ConductCommitGit = { ...realGit, ...args.git };
+  // Never include the holdout in the diff, the plan, or any commit — even if it's a changed tracked
+  // file in the worktree. It's evaluator-only machinery (mirrors `commitItem`).
+  const holdoutRel = (args.holdoutPaths ?? [])
+    .map((p) => path.relative(worktreeDir, p))
+    .filter((p) => p && !p.startsWith(".."));
+  // Sparra's control files (`.sparra/config.yaml`, `prompts/`, `calibration/`, …) are excluded the
+  // same way: a generator's edit to them is reported and left uncommitted — the operator decides.
+  const { commit: changed, control } = partitionControlPaths(
+    gi
+      .changedFiles(worktreeDir)
+      .map((p) => path.relative(worktreeDir, p))
+      .filter((f) => !holdoutRel.includes(f))
+  );
+  if (control.length) warnUncommittedControlFiles(`unit ${unit.id}`, worktreeDir, control);
+  const res: CommitUnitResult = changed.length ? await commitUnitPaths(ctx, args, gi, changed, holdoutRel) : { ok: false, commits: 0 };
+  return control.length ? { ...res, uncommittedControlFiles: control } : res;
+}
+
+/** `commitUnit`'s commit step over the already-filtered (no holdout, no control file) `changed` set. */
+async function commitUnitPaths(
+  ctx: Ctx,
+  args: CommitUnitArgs,
+  gi: ConductCommitGit,
+  changed: string[],
+  holdoutRel: string[]
+): Promise<CommitUnitResult> {
+  const { unit, runId, worktreeDir } = args;
   const run = args.runSessionFn ?? runSession;
   // Hash the graded contract ONCE so every commit of this unit carries the same trailer.
   const contractBytes = unit.contractPath ? (args.readContract ?? readBytesSync)(unit.contractPath) : null;
   const readOnce: ReadContract = () => contractBytes;
   const template = (): string => templateUnitCommitMessage(unit, runId, readOnce);
   const trailer = conductTrailer(unit, runId, readOnce);
-
-  // Never include the holdout in the diff, the plan, or any commit — even if it's a changed tracked
-  // file in the worktree. It's evaluator-only machinery (mirrors `commitItem`).
-  const holdoutRel = (args.holdoutPaths ?? [])
-    .map((p) => path.relative(worktreeDir, p))
-    .filter((p) => p && !p.startsWith(".."));
-  const changed = gi
-    .changedFiles(worktreeDir)
-    .map((p) => path.relative(worktreeDir, p))
-    .filter((f) => !holdoutRel.includes(f));
-  if (!changed.length) return { ok: false, commits: 0 };
 
   const tip = (): string | undefined => gi.revParse(worktreeDir, "HEAD") ?? undefined;
 

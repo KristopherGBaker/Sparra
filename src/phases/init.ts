@@ -1,4 +1,6 @@
-import { loadConfig, writeDefaultConfig } from "../config.ts";
+import { loadConfig, readConfigSource, writeDefaultConfig } from "../config.ts";
+import { evaluateConfigTrust } from "../trust.ts";
+import { trustWrittenConfig } from "./trust.ts";
 import { detect } from "../detect.ts";
 import { Paths } from "../paths.ts";
 import { seedPrompts } from "../prompts.ts";
@@ -27,7 +29,16 @@ export async function cmdInit(root: string, opts: { mode?: Mode; force?: boolean
   if (d.signals.length === 0) detail("empty directory — clean greenfield");
 
   await paths.ensureScaffold();
+  // Auto-trust ONLY a config this init writes itself; a pre-existing (e.g. cloned) one stays
+  // untrusted until the operator reviews it with `sparra trust`.
+  const configPreexisted = exists(paths.config);
   await writeDefaultConfig(paths, d.mode, docsDir);
+  if (!configPreexisted && exists(paths.config)) {
+    const trust = await trustWrittenConfig(paths);
+    if (trust.hash) detail(`trusted the config init wrote (${trust.hash.slice(0, 19)}…) — edits to its command-bearing fields need \`sparra trust --yes\``);
+  } else if (configPreexisted && !evaluateConfigTrust(await readConfigSource(paths), paths.config).trusted) {
+    warn("The existing .sparra/config.yaml sets command-bearing fields and is not trusted — review it with `sparra trust`, then `sparra trust --yes`.");
+  }
   await seedPrompts(paths);
 
   if (!exists(paths.plan)) {

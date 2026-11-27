@@ -1041,3 +1041,149 @@ describe("A27 symlink containment (real git, real materializer)", () => {
     expect(defaultMaterializeReplayRepo(src, ref, dir).ok).toBe(true);
   });
 });
+
+// ───────────────────────────── sec-d: gold-case symlinks, hookless replay commit ─────────────────────────────
+
+describe("sec-d — a gold case's case.json / contract.md symlink is rejected and its target never read", () => {
+  const SECRET = "GOLD_OUTSIDE_SECRET_5d2e";
+
+  /** An outside dir (sibling of the repo) holding a detectable file. */
+  function outsideFile(name: string, content: string): string {
+    const f = path.join(mkTmp("sparra-gold-outside-"), name);
+    fs.writeFileSync(f, content);
+    return f;
+  }
+
+  /** Every readFileSync target (realpath'd when it exists), to prove the outside file is never read. */
+  function readSpy(): { reads: string[] } {
+    const reads: string[] = [];
+    const orig = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof p === "string") {
+        try {
+          reads.push(fs.realpathSync(p));
+        } catch {
+          reads.push(p);
+        }
+      }
+      return (orig as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync);
+    return { reads };
+  }
+
+  it("case.json symlinked outside → rejected; the outside JSON (a would-be-valid case) is never parsed", async () => {
+    const ctx = await makeCtx();
+    const outside = outsideFile("case.json", JSON.stringify({ role: "evaluator", contract: "contract.md", ref: sha(1), expect: "pass", note: SECRET }));
+    const dir = goldPath(ctx, "linked");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "contract.md"), "# Contract\nCASE:linked\n1. it works\n");
+    fs.symlinkSync(outside, path.join(dir, "case.json"));
+    writeCase(ctx, "valid", { expect: "pass" });
+    const spy = readSpy();
+    const stamp = seedCandidates(ctx, { evaluator: `X ${CAND}\n` });
+    const s = fakeSession(() => ({ verdict: "pass" }));
+    await applyReflection(ctx, { runSessionFn: s.fn, ...fakeRepo().seams });
+    const r = readReport(stamp);
+    expect(r.cases.map((c) => c.id)).toEqual(["valid"]);
+    expect(r.rejected).toEqual([expect.objectContaining({ id: "linked", reason: expect.stringMatching(/case\.json refused: .*symlink/) })]);
+    // The spy is live (it saw the valid case's reads) — and never the outside target.
+    expect(spy.reads).toContain(fs.realpathSync(path.join(goldPath(ctx, "valid"), "case.json")));
+    expect(spy.reads).not.toContain(fs.realpathSync(outside));
+    expect(s.calls.every((c) => !c.req.prompt.includes(SECRET) && !c.req.systemPrompt.includes(SECRET))).toBe(true);
+  });
+
+  it("contract.md symlinked outside (or via a symlinked subdir) → rejected; no replay prompt carries the outside content", async () => {
+    const ctx = await makeCtx();
+    const outside = outsideFile("contract.md", `# Contract\nCASE:leak\n${SECRET}\n`);
+    const d1 = writeCase(ctx, "leak", { expect: "pass" }, { contract: null });
+    fs.symlinkSync(outside, path.join(d1, "contract.md"));
+    const d2 = writeCase(ctx, "subleak", { expect: "pass", contract: "sub/contract.md" }, { contract: null });
+    fs.symlinkSync(path.dirname(outside), path.join(d2, "sub"));
+    writeCase(ctx, "valid", { expect: "pass" });
+    const spy = readSpy();
+    const stamp = seedCandidates(ctx, { evaluator: `X ${CAND}\n` });
+    const s = fakeSession(() => ({ verdict: "pass" }));
+    await applyReflection(ctx, { runSessionFn: s.fn, ...fakeRepo().seams });
+    const r = readReport(stamp);
+    expect(r.cases.map((c) => c.id)).toEqual(["valid"]);
+    expect(r.rejected.map((x) => x.id).sort()).toEqual(["leak", "subleak"]);
+    expect(r.rejected.every((x) => /contract refused/.test(x.reason))).toBe(true);
+    expect(spy.reads).toContain(fs.realpathSync(path.join(goldPath(ctx, "valid"), "contract.md")));
+    expect(spy.reads).not.toContain(fs.realpathSync(outside));
+    expect(s.calls.length).toBeGreaterThan(0);
+    expect(s.calls.every((c) => !c.req.prompt.includes(SECRET))).toBe(true);
+  });
+
+  it("replayGoldCase re-checks at read time: a contract swapped for an outside symlink after load is refused unread", async () => {
+    const ctx = await makeCtx();
+    const outside = outsideFile("contract.md", `# Contract\n${SECRET}\n`);
+    const dir = writeCase(ctx, "swap", { expect: "pass" });
+    fs.rmSync(path.join(dir, "contract.md"));
+    fs.symlinkSync(outside, path.join(dir, "contract.md"));
+    const goldCase: GoldCase = { id: "swap", dir, role: "evaluator", contractPath: path.join(dir, "contract.md"), ref: sha(1), expect: "pass" };
+    const s = fakeSession(() => ({ verdict: "pass" }));
+    const out = await replayGoldCase({ ctx, goldCase, template: "T", outDir: mkTmp("sparra-gold-out-"), maxBudgetUsd: 1, seams: { ...fakeRepo().seams, runSessionFn: s.fn } });
+    expect(out.error).toMatch(/gold case contract refused: .*symlink/);
+    expect(s.calls).toHaveLength(0);
+  });
+});
+
+describe("sec-d — the replay repo's commit never runs a git hook (global core.hooksPath)", () => {
+  it("defaultMaterializeReplayRepo commits through the hookless helper even when ~/.gitconfig sets core.hooksPath", () => {
+    const src = mkTmp("sparra-ratchet-hooksrc-");
+    git(src, "init", "-q");
+    fs.writeFileSync(path.join(src, "a.txt"), "a\n");
+    git(src, "add", "-A");
+    git(src, "commit", "-q", "-m", "base");
+    const ref = git(src, "rev-parse", "HEAD");
+
+    const home = mkTmp("sparra-ratchet-home-");
+    const hooks = path.join(home, "hooks");
+    const marker = path.join(home, "marker");
+    fs.mkdirSync(hooks);
+    for (const h of ["pre-commit", "commit-msg", "post-commit", "prepare-commit-msg"]) {
+      fs.writeFileSync(path.join(hooks, h), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+    }
+    fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\thooksPath = ${hooks}\n[user]\n\tname = t\n\temail = t@t\n`);
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    process.env.HOME = home;
+    delete process.env.XDG_CONFIG_HOME;
+    try {
+      // Contrast: with this HOME a plain commit in a fresh repo DOES run the hook.
+      const probe = mkTmp("sparra-ratchet-hookprobe-");
+      const env = { ...process.env };
+      for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+      spawnSync("git", ["init", "-q"], { cwd: probe, env });
+      const plain = spawnSync("git", ["commit", "-q", "--allow-empty", "-m", "x"], { cwd: probe, env, encoding: "utf8" });
+      expect(plain.status).not.toBe(0);
+      expect(fs.existsSync(marker)).toBe(true);
+      fs.rmSync(marker);
+
+      const dir = path.join(mkTmp("sparra-ratchet-hookreplay-"), "r");
+      const res = defaultMaterializeReplayRepo(src, ref, dir);
+      expect(res).toEqual({ ok: true, out: "" });
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+    }
+  });
+});
+
+describe("sec-d — reflect --apply's deliberate prompt write still works (it writes, it does not commit)", () => {
+  it("in a real git repo the applied prompt is written and no commit is created", async () => {
+    const root = mkTmp("sparra-ratchet-applygit-");
+    git(root, "init", "-q");
+    fs.writeFileSync(path.join(root, "README.md"), "x\n");
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "-m", "base");
+    const head = git(root, "rev-parse", "HEAD");
+    const ctx = await makeCtx({}, root);
+    seedCandidates(ctx, { evaluator: `X ${CAND}\n` });
+    await captured(() => applyReflection(ctx, { skipGate: true, runSessionFn: throwingSession, ...fakeRepo().seams }));
+    expect(live(ctx)).toBe(`X ${CAND}\n`);
+    expect(git(root, "rev-parse", "HEAD")).toBe(head);
+  });
+});

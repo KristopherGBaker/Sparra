@@ -6,7 +6,12 @@ import { createHash } from "node:crypto";
 import { commitItem, templateCommitMessage, type CommitGit } from "../src/build/commit.ts";
 import { commitUnit, conductTrailer, type ConductCommitGit } from "../src/conduct/commit.ts";
 import { parseSparraTrailer } from "../src/lineage.ts";
-import { Paths } from "../src/paths.ts";
+import { execFileSync, spawnSync } from "node:child_process";
+import { Paths, SPARRA_GITIGNORE, isSparraControlPath } from "../src/paths.ts";
+import { NO_HOOKS_CONFIG, commitAll, commitPaths, mergeCheckedOut } from "../src/util/git.ts";
+import { stackDependencies } from "../src/conduct/stack.ts";
+import { snapshotRound } from "../src/build/snapshot.ts";
+import type { UnitStateEntry } from "../src/conduct/types.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
@@ -352,5 +357,238 @@ describe("every commit path carries exactly one enriched trailer (A2 a–e)", ()
     expect(seen).toEqual([ctx.paths.contractFile(item.id)]);
     expect(g.commits[0]!.message).toContain(`contract sha256:${sha12("injected")}`);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ─────────────── sec-d: control files never auto-committed; harness commits are hookless ───────────────
+
+function sh(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+/** A real temp repo with one base commit (the Sparra-owned .sparra/.gitignore allowlist included). */
+function realRepo(dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-commitrepo-"))): string {
+  fs.mkdirSync(dir, { recursive: true });
+  sh(dir, "init", "-q", "-b", "main");
+  sh(dir, "config", "user.name", "t");
+  sh(dir, "config", "user.email", "t@t");
+  sh(dir, "config", "commit.gpgsign", "false");
+  fs.mkdirSync(path.join(dir, ".sparra"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".sparra", ".gitignore"), SPARRA_GITIGNORE);
+  fs.writeFileSync(path.join(dir, "README.md"), "base\n");
+  sh(dir, "add", "-A");
+  sh(dir, "commit", "-q", "-m", "base");
+  return dir;
+}
+
+const CONTROL = [".sparra/config.yaml", ".sparra/prompts/generator.md", ".sparra/calibration/x.json"];
+
+/** Write the four changed files of the contract scenario. */
+function dirtyWithControlFiles(repo: string): void {
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const a = 1;\n");
+  for (const rel of CONTROL) {
+    fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+    fs.writeFileSync(path.join(repo, rel), `generator edit of ${rel}\n`);
+  }
+}
+
+const headFiles = (repo: string): string[] => sh(repo, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean);
+const dirty = (repo: string): string[] =>
+  sh(repo, "status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean).map((l) => l.slice(3));
+
+/** Capture warn() output (the logger is silenced under vitest unless SPARRA_LOG_IN_TESTS is set). */
+async function withLogs<T>(fn: () => Promise<T>): Promise<{ value: T; out: string }> {
+  const prev = process.env.SPARRA_LOG_IN_TESTS;
+  process.env.SPARRA_LOG_IN_TESTS = "1";
+  const orig = process.stdout.write;
+  let out = "";
+  process.stdout.write = ((chunk: unknown) => ((out += String(chunk)), true)) as typeof process.stdout.write;
+  try {
+    return { value: await fn(), out };
+  } finally {
+    process.stdout.write = orig;
+    if (prev === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+    else process.env.SPARRA_LOG_IN_TESTS = prev;
+  }
+}
+
+describe("A7 — Sparra control files are excluded from harness commits (real git)", () => {
+  it("commitItem commits only src/a.ts; the control files stay uncommitted and are warned about", async () => {
+    const { ctx } = await makeCtx();
+    ctx.config.git.agentCommits = "template";
+    const repo = realRepo();
+    dirtyWithControlFiles(repo);
+    const { value: r, out } = await withLogs(() => commitItem(ctx, { ...common(repo), workspaceDir: repo }));
+    expect(r.ok).toBe(true);
+    expect(headFiles(repo)).toEqual(["src/a.ts"]);
+    expect(r.uncommittedControlFiles?.sort()).toEqual([...CONTROL].sort());
+    expect(dirty(repo).sort()).toEqual([...CONTROL].sort());
+    for (const rel of CONTROL) expect(out).toContain(rel);
+    expect(out).toMatch(/NOT committing Sparra control file/);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("commitItem agent mode: a plan naming a control file still never commits it", async () => {
+    const { ctx } = await makeCtx();
+    const repo = realRepo();
+    dirtyWithControlFiles(repo);
+    const plan = { commits: [{ message: "feat: sneak config", files: ["src/a.ts", ".sparra/config.yaml"] }] };
+    const r = await commitItem(ctx, { ...common(repo), workspaceDir: repo, runSessionFn: planRun(plan) });
+    expect(r.commits).toBe(1);
+    expect(headFiles(repo)).toEqual(["src/a.ts"]);
+    expect(dirty(repo).sort()).toEqual([...CONTROL].sort());
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("commitUnit commits only src/a.ts and reports each control file as uncommitted, with a warning", async () => {
+    const { ctx } = await makeCtx();
+    const repo = realRepo();
+    dirtyWithControlFiles(repo);
+    const { value: r, out } = await withLogs(() =>
+      commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo })
+    );
+    expect(r.ok).toBe(true);
+    expect(r.sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(headFiles(repo)).toEqual(["src/a.ts"]);
+    expect(r.uncommittedControlFiles?.sort()).toEqual([...CONTROL].sort());
+    expect(r.uncommitted).toBeUndefined();
+    expect(dirty(repo).sort()).toEqual([...CONTROL].sort());
+    for (const rel of CONTROL) expect(out).toContain(rel);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("only control files changed → nothing committed, still reported", async () => {
+    const { ctx } = await makeCtx();
+    const repo = realRepo();
+    dirtyWithControlFiles(repo);
+    fs.rmSync(path.join(repo, "src"), { recursive: true, force: true });
+    const before = sh(repo, "rev-parse", "HEAD");
+    const r = await commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo });
+    expect(r.ok).toBe(false);
+    expect(r.uncommittedControlFiles?.sort()).toEqual([...CONTROL].sort());
+    expect(sh(repo, "rev-parse", "HEAD")).toBe(before);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("isSparraControlPath: the whole .sparra/ tree, case-insensitively; ordinary paths are not", () => {
+    for (const p of [".sparra/config.yaml", ".sparra/prompts/x/y.md", ".sparra/calibration/gold/c/case.json", ".sparra/.gitignore", ".SPARRA/Config.yaml", "./.sparra/config.yaml"]) {
+      expect(isSparraControlPath(p), p).toBe(true);
+    }
+    for (const p of ["src/a.ts", "sparra/config.yaml", "docs/.sparra.md", "a/.sparra/config.yaml"]) {
+      expect(isSparraControlPath(p), p).toBe(false);
+    }
+  });
+});
+
+/** Point `repo`'s core.hooksPath at an IN-TREE dir whose every hook touches `marker` and exits 1. */
+function installFailingHooks(repo: string, marker: string): void {
+  const hooks = path.join(repo, ".husky");
+  fs.mkdirSync(hooks, { recursive: true });
+  for (const h of ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-merge-commit", "post-merge", "pre-rebase", "post-rewrite"]) {
+    fs.writeFileSync(path.join(hooks, h), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+  }
+  sh(repo, "config", "core.hooksPath", ".husky");
+}
+
+describe("A8 — harness commits never run repo git hooks (real git, in-tree core.hooksPath)", () => {
+  it("contrast: the hook is live for a plain git commit (marker created, commit refused)", () => {
+    const repo = realRepo();
+    const marker = path.join(repo, "..", `${path.basename(repo)}.marker`);
+    installFailingHooks(repo, marker);
+    fs.writeFileSync(path.join(repo, "x.txt"), "x\n");
+    sh(repo, "add", "x.txt");
+    const r = spawnSync("git", ["commit", "-q", "-m", "plain"], { cwd: repo, encoding: "utf8" });
+    expect(r.status).not.toBe(0);
+    expect(fs.existsSync(marker)).toBe(true);
+    fs.rmSync(marker, { force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("commitPaths and commitAll succeed and no hook runs", () => {
+    const repo = realRepo();
+    const marker = path.join(repo, "..", `${path.basename(repo)}.marker`);
+    installFailingHooks(repo, marker);
+    fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+    expect(commitPaths(repo, ["a.txt"], "feat: a").ok).toBe(true);
+    expect(headFiles(repo)).toEqual(["a.txt"]);
+    fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+    expect(commitAll(repo, "feat: b").ok).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("the conduct commitUnit path commits hooklessly", async () => {
+    const { ctx } = await makeCtx();
+    const repo = realRepo();
+    const marker = path.join(repo, "..", `${path.basename(repo)}.marker`);
+    installFailingHooks(repo, marker);
+    fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+    const r = await commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo });
+    expect(r.ok).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("the stack's implicit dependency commit (stackDependencies) and its merge commit are hookless", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-stackhooks-"));
+    const root = path.join(base, "proj");
+    fs.mkdirSync(root);
+    const paths = new Paths(root);
+    await paths.ensureScaffold();
+    const ctx: Ctx = { root, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") };
+    ctx.config.git.agentCommits = "template";
+    const depDir = realRepo(path.join(base, "proj-unit-dep"));
+    const marker = path.join(base, "marker");
+    installFailingHooks(depDir, marker);
+    fs.writeFileSync(path.join(depDir, "dep.ts"), "export {};\n");
+    const before = sh(depDir, "rev-parse", "HEAD");
+    const dep = { id: "unit-001", title: "dep", outcome: "accepted", briefPath: "b.md", worktree: "dep" } as unknown as UnitStateEntry;
+    const res = await stackDependencies(ctx, { runId: "run-a", runDir: path.join(base, "run"), unitId: "unit-002", deps: [dep] });
+    expect(res.ok).toBe(true);
+    expect(sh(depDir, "rev-parse", "HEAD")).not.toBe(before);
+    expect(dep.committedSha).toBe(sh(depDir, "rev-parse", "HEAD"));
+    // The stack's multi-dependency merge commit (mergeCheckedOut --no-ff) is hookless too.
+    sh(depDir, "branch", "side", before);
+    sh(depDir, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "side");
+    fs.writeFileSync(path.join(depDir, "side.ts"), "export {};\n");
+    expect(commitPaths(depDir, ["side.ts"], "feat: side").ok).toBe(true);
+    sh(depDir, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "main");
+    expect(mergeCheckedOut(depDir, "side", { noFf: true, message: "stack: merge side" }).ok).toBe(true);
+    expect(sh(depDir, "log", "-1", "--format=%P").split(" ")).toHaveLength(2);
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  it("the round-snapshot path (commit-tree + update-ref) runs no hook, incl. reference-transaction", () => {
+    const repo = realRepo();
+    const marker = path.join(repo, "..", `${path.basename(repo)}.marker`);
+    installFailingHooks(repo, marker);
+    fs.writeFileSync(path.join(repo, ".husky", "reference-transaction"), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+    // Contrast: a plain ref update fires (and is aborted by) the reference-transaction hook.
+    expect(spawnSync("git", ["update-ref", "refs/probe", "HEAD"], { cwd: repo }).status).not.toBe(0);
+    expect(fs.existsSync(marker)).toBe(true);
+    fs.rmSync(marker);
+    fs.writeFileSync(path.join(repo, "wip.ts"), "export {};\n");
+    const res = snapshotRound({ workspaceDir: repo, runId: "run1", itemId: "item-001", round: 1 });
+    expect(res.ok).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  it("every harness-initiated `git commit` in src/ goes through the one hookless helper", () => {
+    const srcRoot = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "src");
+    const files = fs.readdirSync(srcRoot, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
+    const offenders: string[] = [];
+    // A git argv whose subcommand is `commit` (optionally after `-c k=v` pairs), e.g. ["commit", "-F", …].
+    const commitArgv = /\[\s*(?:"-c"\s*,\s*"[^"]*"\s*,\s*)*"commit"\s*,\s*"-/;
+    for (const f of files) {
+      const text = fs.readFileSync(path.join(srcRoot, f), "utf8");
+      if (commitArgv.test(text)) offenders.push(f);
+    }
+    expect(offenders).toEqual([]);
+    const gitTs = fs.readFileSync(path.join(srcRoot, "util", "git.ts"), "utf8");
+    expect(gitTs).toMatch(/\.\.\.NO_HOOKS_CONFIG, \.\.\.config, "commit", "--no-verify"/);
+    expect(NO_HOOKS_CONFIG).toEqual(["-c", "core.hooksPath=/dev/null"]);
   });
 });

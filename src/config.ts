@@ -2,6 +2,7 @@ import YAML from "yaml";
 import { readText, writeText, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 import { warn } from "./util/log.ts";
+import { deniedBuildEnvKeyReason } from "./build/env.ts";
 
 /** Model alias accepted by the SDK ('opus' | 'sonnet' | 'haiku' | 'fable') or a full model id. */
 export type ModelRef = string;
@@ -336,7 +337,8 @@ export interface SparraConfig {
      * Environment variables injected into build execution surfaces: agent SDK sessions,
      * evaluator exercise commands, and harness verify/measure commands. Values must be strings.
      * The runner merges these over process.env before passing env to SDKs/spawns because the SDKs
-     * replace inherited env whenever env is provided.
+     * replace inherited env whenever env is provided. Security-relevant keys (PATH, NODE_OPTIONS,
+     * LD_/DYLD_/GIT_/…, *_API_KEY/*_TOKEN, proxies) are rejected at load (`deniedBuildEnvKeyReason`).
      */
     env: Record<string, string>;
     /**
@@ -1028,19 +1030,33 @@ export function deepMerge<T>(base: T, over: unknown): T {
   return out as T;
 }
 
+/** Load + validate the config WITHOUT the trust gate — real-work callers use `loadCtx`/`loadCtxForRole`. */
 export async function loadConfig(paths: Paths): Promise<SparraConfig> {
-  const def = defaultConfig();
-  if (!exists(paths.config)) return def;
+  return configFromParsed(await readConfigSource(paths), paths.config);
+}
+
+/**
+ * The parsed `.sparra/config.yaml` exactly as written (no defaults merged), or `undefined` when the
+ * file is absent/empty. Read ONCE by the trust-gated loaders (`src/context.ts`) so the bytes that
+ * are trust-checked (`src/trust.ts`) are the bytes that get merged — no check/use race.
+ */
+export async function readConfigSource(paths: Paths): Promise<unknown> {
+  if (!exists(paths.config)) return undefined;
   const raw = await readText(paths.config);
-  if (!raw) return def;
-  let parsed: unknown;
+  if (!raw) return undefined;
   try {
-    parsed = YAML.parse(raw);
+    return YAML.parse(raw) ?? undefined;
   } catch (e) {
     throw new Error(`Could not parse ${paths.config}: ${(e as Error).message}`);
   }
-  validateBuildEnv(parsed, paths.config);
-  validateScriptHooks(parsed, paths.config);
+}
+
+/** Validate a parsed config file (see `readConfigSource`) and merge it over the defaults. */
+export function configFromParsed(parsed: unknown, configPath: string): SparraConfig {
+  const def = defaultConfig();
+  if (parsed === undefined) return def;
+  validateBuildEnv(parsed, configPath);
+  validateScriptHooks(parsed, configPath);
   return deepMerge(def, parsed);
 }
 
@@ -1057,6 +1073,12 @@ function validateBuildEnv(parsed: unknown, configPath: string): void {
   for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
     if (typeof value !== "string") {
       throw new Error(`Invalid ${configPath}: build.env.${key} must be a string`);
+    }
+    const denied = deniedBuildEnvKeyReason(key);
+    if (denied) {
+      throw new Error(
+        `Invalid ${configPath}: build.env.${key} ${denied} — it cannot be set via build.env (it would override Sparra's own process environment)`
+      );
     }
   }
 }

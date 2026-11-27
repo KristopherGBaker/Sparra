@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { workspaceOwnershipRefusal, type OwnershipGateInput, type OwnershipDeps } from "./reset.ts";
+import { NO_HOOKS_CONFIG } from "../util/git.ts";
 
 /**
  * `src/build/snapshot.ts` — the build loop's BEST-ROUND RATCHET storage (docs/build-loop.md).
@@ -298,7 +299,9 @@ export function realSnapshotDeps(): SnapshotDeps {
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of GIT_REDIRECT_ENV) delete env[k];
     Object.assign(env, opts.env ?? {});
-    const r = spawnSync("git", ["-C", dir, ...args], {
+    // Hookless: a snapshot's commit-tree/update-ref (reference-transaction) and the terminal restore
+    // never run a repo hook as the operator.
+    const r = spawnSync("git", [...NO_HOOKS_CONFIG, "-C", dir, ...args], {
       encoding: "utf8",
       env,
       input: opts.input,

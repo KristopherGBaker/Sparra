@@ -68,6 +68,11 @@ Verify Claude authentication and both the authenticated `codex` CLI and installe
 evaluator fallback as same-family, not cross-model. Keep each verify command as a separate bare
 entry; do not combine entries with chains, pipes, or environment prefixes.
 
+`verifyCommands` (like `scriptHooks`, `build.env`, and the format/measure/exercise commands) is a
+command-bearing field: after editing one, `run_role` and every `sparra` command refuse with
+`config not trusted` until the human reviews `sparra trust` and approves with `sparra trust --yes`.
+Ask the human to run that; never approve a cloned repo's config on their behalf.
+
 An in-place generator whose contract names a configured gate needs `allowVerify: true` over MCP
 or `--verify` on the CLI. A `unitWorktree` generator enables self-verification automatically.
 If `verifyGateWarning` appears, enable verification before spending another role turn.

@@ -21,6 +21,39 @@ function git(root: string, args: string[]): { ok: boolean; out: string } {
   return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };
 }
 
+/**
+ * Git `-c` flags that disable EVERY repo hook for one harness-initiated invocation. Hooks resolve via
+ * `core.hooksPath` (e.g. an in-tree husky dir a generator can write), so a harness commit/merge/rebase
+ * must never run them as the operator.
+ */
+export const NO_HOOKS_CONFIG: readonly string[] = ["-c", "core.hooksPath=/dev/null"];
+
+/** The default runner for the harness's commit-creating merge/rebase seams: real `git`, hookless. */
+function hooklessGit(root: string, args: string[]): { ok: boolean; out: string } {
+  return git(root, [...NO_HOOKS_CONFIG, ...args]);
+}
+
+/**
+ * The ONE harness `git commit`: `git -c core.hooksPath=/dev/null [-c <config>…] commit --no-verify
+ * <args>`, so no pre-commit / prepare-commit-msg / commit-msg / post-commit hook ever runs. Every
+ * Sparra-initiated commit (`commitPaths`, `commitAll`, the prompt-ratchet replay repo) goes through
+ * here. `config` adds further `-c key=value` pairs; `input` is fed on stdin (for `-F -`).
+ */
+export function hooklessCommit(
+  root: string,
+  args: string[],
+  opts: { input?: string; env?: NodeJS.ProcessEnv; config?: string[] } = {}
+): { ok: boolean; out: string } {
+  const config = (opts.config ?? []).flatMap((kv) => ["-c", kv]);
+  const r = spawnSync("git", [...NO_HOOKS_CONFIG, ...config, "commit", "--no-verify", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+  });
+  return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };
+}
+
 export function currentBranch(root: string): string | null {
   const r = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]);
   return r.ok ? r.out.trim() : null;
@@ -99,8 +132,7 @@ export function commitAll(root: string, message: string): { ok: boolean; out: st
   const add = git(root, ["add", "-A"]);
   if (!add.ok) return { ok: false, out: `git add failed: ${add.out.trim()}` };
   if (git(root, ["status", "--porcelain"]).out.trim() === "") return { ok: false, out: "nothing to commit" };
-  const r = spawnSync("git", ["commit", "-F", "-"], { cwd: root, encoding: "utf8", input: message });
-  return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };
+  return hooklessCommit(root, ["-F", "-"], { input: message });
 }
 
 /** A unified diff of the current changes (tracked vs HEAD) plus the list of untracked files —
@@ -126,8 +158,8 @@ export function commitPaths(root: string, files: string[], message: string): { o
   if (!add.ok) return { ok: false, out: `git add failed: ${add.out.trim()}` };
   if (git(root, ["diff", "--cached", "--quiet", "--", ...files]).ok) return { ok: false, out: "nothing to commit" };
   // `-- <files>` restricts the commit to these paths regardless of what else is in the index.
-  const r = spawnSync("git", ["commit", "-F", "-", "--", ...files], { cwd: root, encoding: "utf8", input: message });
-  return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };
+  // Hookless: a repo hook (e.g. a generator-written husky `pre-commit`) never runs as the operator.
+  return hooklessCommit(root, ["-F", "-", "--", ...files], { input: message });
 }
 
 /**
@@ -332,7 +364,7 @@ export function mergeFfOnly(
   root: string,
   target: string,
   source: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
 ): { ok: boolean; out: string } {
   // Cheap, read-only check first — does NOT mutate checkout state. Exit code 0 ⇒ ancestor.
   const ancestor = run(root, ["merge-base", "--is-ancestor", target, source]);
@@ -356,7 +388,7 @@ export function mergeFfOnly(
 export function rebaseBranch(
   worktreeDir: string,
   onto: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
 ): { ok: boolean; out: string } {
   return run(worktreeDir, ["rebase", onto]);
 }
@@ -365,7 +397,7 @@ export function rebaseBranch(
  *  pre-rebase state. Best-effort: a no-op error (no rebase in progress) is harmless. */
 export function abortRebase(
   worktreeDir: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
 ): { ok: boolean; out: string } {
   return run(worktreeDir, ["rebase", "--abort"]);
 }
@@ -382,9 +414,10 @@ export function mergeCheckedOut(
   targetDir: string,
   source: string,
   opts: { noFf?: boolean; message?: string } = {},
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
 ): { ok: boolean; out: string } {
-  const args = ["merge"];
+  // `--no-verify` (+ the hookless default runner) — a merge commit never runs a repo hook.
+  const args = ["merge", "--no-verify"];
   if (opts.noFf) args.push("--no-ff");
   else args.push("--ff-only");
   if (opts.message) args.push("-m", opts.message);
@@ -396,7 +429,7 @@ export function mergeCheckedOut(
  *  index, and working tree. Best-effort: a no-op error (no merge in progress) is harmless. */
 export function abortMerge(
   targetDir: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
 ): { ok: boolean; out: string } {
   return run(targetDir, ["merge", "--abort"]);
 }

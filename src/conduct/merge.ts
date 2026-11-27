@@ -262,7 +262,12 @@ export async function landAcceptedUnits(ctx: Ctx, deps: LandingDeps): Promise<vo
     if (status === "merged") {
       entry.mergedInto = target.branch;
       await deps.writer.write(deps.state);
-      await teardownUnitWorktree(ctx, deps, entry, worktreeDir, branch, target.dir);
+      // Uncommitted Sparra control-file edits stay for the operator: never force-remove them.
+      if (committed?.controlFiles?.length) {
+        warn(`conduct: keeping unit ${entry.id}'s worktree ${worktreeDir} — it still holds uncommitted control file(s) ${committed.controlFiles.join(", ")}.`);
+      } else {
+        await teardownUnitWorktree(ctx, deps, entry, worktreeDir, branch, target.dir);
+      }
     } else if (status === "parked") {
       // The park answer decided skip-unit (continue) vs abort-merge (stop). Recorded already.
       if (entry.decisions?.some((d) => d.kind === "merge-blocked" && d.chosen === "abort-merge")) {
@@ -315,7 +320,7 @@ async function commitAcceptedUnit(
   ctx: Ctx,
   deps: LandingDeps,
   entry: UnitStateEntry,
-): Promise<{ sha?: string } | undefined> {
+): Promise<{ sha?: string; controlFiles?: string[] } | undefined> {
   const worktreeDir = unitWorktreeDir(ctx, entry);
   if (!worktreeDir) {
     detail(`conduct: unit ${entry.id} has no unit worktree — nothing to commit.`);
@@ -338,7 +343,8 @@ async function commitAcceptedUnit(
     ...(deps.commitGit ? { git: deps.commitGit } : {}),
   });
   if (res.ok) info(`conduct: committed unit ${entry.id} WIP (${res.commits} commit(s)) → ${res.sha?.slice(0, 8)}.`);
-  return res.ok ? { ...(res.sha ? { sha: res.sha } : {}) } : undefined;
+  const control = res.uncommittedControlFiles?.length ? { controlFiles: res.uncommittedControlFiles } : {};
+  return res.ok ? { ...(res.sha ? { sha: res.sha } : {}), ...control } : undefined;
 }
 
 /**

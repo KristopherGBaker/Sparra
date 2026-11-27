@@ -8,6 +8,7 @@ import { appendText, exists, readText } from "../util/io.ts";
 import { prepareWorkspace, changedFiles, pullUpstream } from "../util/git.ts";
 import { provisionWorkspaceDeps, prewarmSwiftPackages } from "../util/provision.ts";
 import { commitItem } from "../build/commit.ts";
+import { partitionControlPaths } from "../paths.ts";
 import { writeScopeViolations } from "../sdk/scoping.ts";
 import { ensureAutoProbed } from "../sdk/guard.ts";
 import { decompose } from "../build/decompose.ts";
@@ -632,12 +633,16 @@ export async function cmdBuild(
     const holdoutRel = [ctx.paths.holdout, ctx.paths.frozenHoldout]
       .map((p) => path.relative(workspaceDir, p))
       .filter((p) => p && !p.startsWith(".."));
-    const files = changedFiles(workspaceDir)
-      .map((p) => path.relative(workspaceDir, p))
-      .filter((f) => !holdoutRel.includes(f));
+    // Mirrors `commitItem`'s exclusions: never the holdout, never a `.sparra/` control file.
+    const { commit: files, control } = partitionControlPaths(
+      changedFiles(workspaceDir)
+        .map((p) => path.relative(workspaceDir, p))
+        .filter((f) => !holdoutRel.includes(f))
+    );
     const cap = 50;
     const shown = files.slice(0, cap).map((f) => `- ${f}`);
     if (files.length > cap) shown.push(`- …(+${files.length - cap} more)`);
+    if (control.length) shown.push(`- (left uncommitted — Sparra control files: ${control.join(", ")})`);
     return shown.join("\n");
   };
 

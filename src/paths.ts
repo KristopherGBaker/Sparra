@@ -1,6 +1,7 @@
 import path from "node:path";
 import { ensureDir, writeTextIfAbsent } from "./util/io.ts";
 import { containedJoin } from "./util/safeId.ts";
+import { warn } from "./util/log.ts";
 
 /**
  * The Sparra-owned nested `.sparra/.gitignore` (the terraform/direnv pattern). A FAIL-CLOSED
@@ -35,6 +36,34 @@ export const SPARRA_GITIGNORE = `# Sparra-owned nested .gitignore — fail-close
 !/calibration/
 !/calibration/**
 `;
+
+/**
+ * Is `rel` (a repo-relative path) one of Sparra's tracked CONTROL files — anything under `.sparra/`:
+ * `config.yaml`, `prompts/**`, `calibration/**` (the allowlisted, git-tracked set), its `.gitignore`,
+ * or anything a generator un-ignored there? Harness auto-commits (`commitItem` / `commitUnit`) never
+ * include one: a generator's edit to them would otherwise land on the branch (and, via `--land`, the
+ * default branch). Case-insensitive, so a case-folding filesystem can't sneak one past.
+ */
+export function isSparraControlPath(rel: string): boolean {
+  const norm = path.posix.normalize(rel.replace(/\\/g, "/")).replace(/^\.\//, "").toLowerCase();
+  return norm === ".sparra" || norm.startsWith(".sparra/");
+}
+
+/** Split repo-relative changed paths into those a harness commit may include and the control files. */
+export function partitionControlPaths(rels: string[]): { commit: string[]; control: string[] } {
+  const commit: string[] = [];
+  const control: string[] = [];
+  for (const rel of rels) (isSparraControlPath(rel) ? control : commit).push(rel);
+  return { commit, control };
+}
+
+/** The one warning both commit paths emit for control files they left uncommitted. */
+export function warnUncommittedControlFiles(what: string, dir: string, control: string[]): void {
+  warn(
+    `${what}: NOT committing Sparra control file(s) ${control.join(", ")} — harness commits never include ` +
+      `.sparra/ control files; they stay uncommitted in ${dir} for you to review and commit yourself.`
+  );
+}
 
 /**
  * Canonical on-disk layout. The filesystem is Sparra's source of truth and the
