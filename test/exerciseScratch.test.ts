@@ -61,9 +61,12 @@ describe("exerciseScratchEnabled — truth table", () => {
 describe("exerciseSandboxMode — the danger-full-access carve-out", () => {
   const judgeOn = { judge: true, hasBranch: true, isWorktree: false } as const;
 
-  it("grants the REQUESTED writable mode on an isolated checkout (branch OR worktree)", () => {
+  it("grants the REQUESTED writable mode on an isolated checkout (branch OR worktree for workspace-write; worktree for full access)", () => {
     expect(exerciseSandboxMode({ ...judgeOn, sandbox: "workspace-write" })).toBe("workspace-write");
-    expect(exerciseSandboxMode({ ...judgeOn, sandbox: "danger-full-access" })).toBe("danger-full-access");
+    // sec-c: this used to assert full access on a branch alone (the vulnerable behavior) — a persisted
+    // build.branch is no isolation proof for a lifted sandbox, so it now downgrades to workspace-write.
+    expect(exerciseSandboxMode({ ...judgeOn, sandbox: "danger-full-access" })).toBe("workspace-write");
+    expect(exerciseSandboxMode({ judge: true, sandbox: "danger-full-access", hasBranch: true, isWorktree: true })).toBe("danger-full-access");
     // The worktree branch of the gate grants full access too (a standalone `sparra eval` on a worktree).
     expect(
       exerciseSandboxMode({ judge: true, sandbox: "danger-full-access", hasBranch: false, isWorktree: true })
@@ -102,14 +105,28 @@ describe("exerciseSandboxMode — the danger-full-access carve-out", () => {
     expect(exerciseSandboxMode({ judge: false, sandbox: "danger-full-access", hasBranch: false, isWorktree: thunk })).toBe(
       "read-only"
     );
+    expect(exerciseSandboxMode({ judge: true, sandbox: "workspace-write", hasBranch: true, isWorktree: thunk })).toBe(
+      "workspace-write"
+    );
+    expect(called).toBe(0);
+    // sec-c: full access always consults the worktree probe — a branch no longer short-circuits it.
     expect(exerciseSandboxMode({ judge: true, sandbox: "danger-full-access", hasBranch: true, isWorktree: thunk })).toBe(
       "danger-full-access"
     );
-    expect(called).toBe(0);
+    expect(called).toBe(1);
     expect(exerciseSandboxMode({ judge: true, sandbox: "danger-full-access", hasBranch: false, isWorktree: thunk })).toBe(
       "danger-full-access"
     );
-    expect(called).toBe(1);
+    expect(called).toBe(2);
+  });
+
+  it("sec-c: a stale build.branch with no linked worktree downgrades full access to workspace-write, with a warning", () => {
+    const mode = exerciseSandboxMode({ judge: true, sandbox: "danger-full-access", hasBranch: true, isWorktree: false });
+    expect(mode).toBe("workspace-write");
+    const w = fullAccessRefusalWarning({ requested: "danger-full-access", mode, roleLabel: "evaluator-item-001" });
+    expect(w).toMatch(/Refusing 'danger-full-access' exercise sandbox for evaluator-item-001: its workspace is not a linked git worktree/);
+    expect(fullAccessRefusalWarning({ requested: "danger-full-access", mode: "danger-full-access", roleLabel: "r" })).toBeUndefined();
+    expect(fullAccessRefusalWarning({ requested: "workspace-write", mode: "workspace-write", roleLabel: "r" })).toBeUndefined();
   });
 });
 

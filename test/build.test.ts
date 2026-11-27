@@ -2623,6 +2623,89 @@ describe("dependency graph — decompose validation", () => {
   }
   const raw = (id: string, dependsOn: string[]) => ({ id, title: id, summary: "", dependsOn, rationale: "" });
 
+  /** Every path under `root` (recursive), skipping `.sparra/` — the "written outside .sparra" probe. */
+  function outsideSparra(root: string): string[] {
+    const out: string[] = [];
+    const walk = (d: string) => {
+      for (const n of fs.readdirSync(d)) {
+        const p = path.join(d, n);
+        if (p === path.join(root, ".sparra")) continue;
+        out.push(path.relative(root, p));
+        if (fs.lstatSync(p).isDirectory()) walk(p);
+      }
+    };
+    walk(root);
+    return out.sort();
+  }
+
+  it("sec-c: unsafe model ids get collision-free item-NNN fallbacks, dependsOn follows, no path leaves .sparra/", async () => {
+    // `.sparra/contracts/../../probe/x.contract.md` is `<root>/probe/x.contract.md`: the escape the
+    // unvalidated id produced. The probe below lists everything under the root outside `.sparra/`.
+    const { ctx, dir } = await makeCtx({ maxItems: 0 });
+    const long = "x".repeat(65);
+    const rec = decomposeWith([
+      { id: "../../probe/x", title: "a", summary: "", dependsOn: [], rationale: "" },
+      { id: "a/b", title: "b", summary: "", dependsOn: ["../../probe/x"], rationale: "" },
+      { id: "..", title: "c", summary: "", dependsOn: [], rationale: "" },
+      { id: ".", title: "d", summary: "", dependsOn: [], rationale: "" },
+      { id: "", title: "e", summary: "", dependsOn: [], rationale: "" },
+      { id: 42, title: "f", summary: "", dependsOn: [], rationale: "" },
+      { id: long, title: "g", summary: "", dependsOn: [], rationale: "" },
+      { id: "ok-1", title: "h", summary: "", dependsOn: ["a/b", long], rationale: "" },
+      { id: "item-001", title: "i", summary: "", dependsOn: ["ok-1"], rationale: "" },
+    ]);
+    const before = outsideSparra(dir);
+    const out = captureStdout();
+    const result = await decompose(ctx, path.join(ctx.paths.traces, "t"), true, dir, rec.fn);
+    out.restore();
+    const ids = result.map((i) => i.id);
+    expect(result).toHaveLength(9);
+    expect(ids[7]).toBe("ok-1");
+    expect(ids[8]).toBe("item-001");
+    expect(ids.slice(0, 7).every((id) => /^item-\d{3}$/.test(id) && id !== "item-001")).toBe(true);
+    expect(new Set(ids).size).toBe(9);
+    expect(result[1]!.dependsOn).toEqual([ids[0]]);
+    expect(result[7]!.dependsOn).toEqual([ids[1], ids[6]]);
+    expect(out.lines()).toContain("unsafe item id");
+    // items.json persists the sanitized ids.
+    expect((JSON.parse(fs.readFileSync(ctx.paths.workitemsFile, "utf8")) as WorkItem[]).map((i) => i.id)).toEqual(ids);
+    // Compute AND write every id-joined artifact path: all land under .sparra/, nothing outside.
+    const runId = "build-ids";
+    for (const it of result) {
+      for (const f of [
+        ctx.paths.contractFile(it.id),
+        ctx.paths.verdictFile(it.id, 1, runId),
+        ctx.paths.reviewFile(it.id, 1),
+        ctx.paths.stopReportFile(runId, it.id),
+        buildAttemptLedgerPath(ctx.paths, runId, it.id),
+      ]) {
+        expect(path.relative(ctx.paths.dir, f).startsWith("..")).toBe(false);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, "x");
+      }
+    }
+    expect(outsideSparra(dir)).toEqual(before);
+    expect(fs.existsSync(path.join(dir, "probe"))).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sec-c: a hand-edited items.json with an unsafe id is sanitized on load (file left as written)", async () => {
+    const { ctx, dir } = await makeCtx();
+    const handEdited = [raw("../../x", []), raw("item-002", ["../../x"])];
+    fs.writeFileSync(ctx.paths.workitemsFile, JSON.stringify(handEdited));
+    const out = captureStdout();
+    const result = await decompose(ctx, path.join(dir, "trace"), false, dir, async () => {
+      throw new Error("must not run the decomposer on a load");
+    });
+    out.restore();
+    expect(result.map((i) => i.id)).toEqual(["item-001", "item-002"]);
+    expect(result[1]!.dependsOn).toEqual(["item-001"]);
+    expect(out.lines()).toContain(`unsafe item id "../../x" replaced with "item-001"`);
+    expect(() => result.map((i) => ctx.paths.contractFile(i.id))).not.toThrow();
+    expect(JSON.parse(fs.readFileSync(ctx.paths.workitemsFile, "utf8"))).toEqual(handEdited);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("dependency: fresh decompose strips self/unknown edges and edges to items dropped by the build.maxItems clamp", async () => {
     const { ctx, dir } = await makeCtx({ maxItems: 3 });
     const rec = decomposeWith([

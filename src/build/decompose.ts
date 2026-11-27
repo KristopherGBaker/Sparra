@@ -9,6 +9,7 @@ import { readJson, readText, writeJson, exists } from "../util/io.ts";
 import { info, warn } from "../util/log.ts";
 import type { WorkItem } from "./types.ts";
 import { validateDepGraph } from "./depGraph.ts";
+import { assignSafeIds } from "../util/safeId.ts";
 import { mergedBuildEnv } from "./env.ts";
 
 /** Read the frozen plan and produce items.json. Idempotent unless force is set.
@@ -28,9 +29,10 @@ export async function decompose(
     const existing = await readJson<WorkItem[]>(ctx.paths.workitemsFile);
     if (existing && existing.length) {
       info(`Using existing decomposition (${existing.length} items).`);
-      // A hand-edited (or pre-validation) items.json gets the same graph check, sanitized in memory
-      // only — the file is the human's to fix, so it's left as written.
-      return sanitizeGraph(existing);
+      // A hand-edited (or pre-validation) items.json gets the same id + graph checks, sanitized in
+      // memory only — the file is the human's to fix, so it's left as written.
+      const safe = sanitizeIds(existing);
+      return sanitizeGraph(existing.map((it, i) => ({ ...it, id: safe.ids[i]!, dependsOn: safe.dependsOn[i]! })));
     }
   }
 
@@ -88,12 +90,15 @@ Order matters: earlier items should not depend on later ones.`;
     warn("Decomposition produced no parseable items; check the trace.");
     return [];
   }
-  // Normalize ids/fields.
+  // Normalize ids/fields. An id becomes a path component (contract/verdict/review/stop-report/ledger),
+  // so only a single safe segment survives; anything else gets a collision-free `item-NNN` fallback
+  // and `dependsOn` follows the remap (the shared `assignSafeIds`).
+  const safe = sanitizeIds(items);
   const all: WorkItem[] = items.map((it, i) => ({
-    id: it.id || `item-${String(i + 1).padStart(3, "0")}`,
+    id: safe.ids[i]!,
     title: it.title ?? `Item ${i + 1}`,
     summary: it.summary ?? "",
-    dependsOn: Array.isArray(it.dependsOn) ? it.dependsOn : [],
+    dependsOn: safe.dependsOn[i]!,
     rationale: it.rationale ?? "",
     // Only honor the tag when a local generator is configured; never invent it otherwise.
     ...(hasLocal && it.gen === "local" ? { gen: "local" as const } : {}),
@@ -123,6 +128,13 @@ Order matters: earlier items should not depend on later ones.`;
   await writeJson(ctx.paths.workitemsFile, normalized);
   info(`Decomposed into ${normalized.length} work items.`);
   return normalized;
+}
+
+/** Replace every unsafe item id (see `src/util/safeId.ts`), warning once per replacement. */
+function sanitizeIds(items: ReadonlyArray<{ id?: unknown; dependsOn?: unknown }>) {
+  const safe = assignSafeIds(items, "item");
+  for (const w of safe.warnings) warn(`work-item ids: ${w}`);
+  return safe;
 }
 
 /** Validate the dependency graph (unknown/self/duplicate ids, cycles — see depGraph.ts), warn once

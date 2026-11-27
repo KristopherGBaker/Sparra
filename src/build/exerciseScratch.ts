@@ -19,7 +19,9 @@
  *     merely failing to write: an iOS/macOS gate needs CoreSimulatorService XPC (and `xcodebuild`
  *     needs both that and writes), which no amount of writable scratch enables. The OS sandbox is
  *     lifted entirely, so — unlike `workspace-write` — network cannot be withheld from the judge.
- *     The isolated checkout is then the ONLY boundary, which is why it is gated identically.
+ *     The isolated checkout is then the ONLY boundary, so it is gated MORE strictly: only on the
+ *     judge's workspace being a linked git worktree (git ground truth). A `build.branch` alone (which
+ *     a stale earlier build can leave in `state.json`) downgrades it to `workspace-write`.
  *
  * In every relaxed mode the runner arms the source-integrity guard, which reverts (and FAILS on) any
  * write the judge makes to the artifact surface — so a relaxed judge still cannot mutate the code it
@@ -45,9 +47,16 @@ export function exerciseSandboxMode(args: ExerciseSandboxArgs): ExerciseSandboxM
   const requested =
     args.sandbox === "workspace-write" || args.sandbox === "danger-full-access" ? args.sandbox : null;
   if (!args.judge || requested === null) return "read-only";
+  const worktree = () => (typeof args.isWorktree === "function" ? args.isWorktree() : args.isWorktree);
+  // Full access is bound to the judge's ACTUAL workspace being a linked worktree (git ground truth) —
+  // a persisted `build.branch` alone (possibly stale from an earlier build) never lifts the sandbox.
+  // Branch-only falls back to the scratch mode a branch still qualifies for.
+  if (requested === "danger-full-access") {
+    if (worktree()) return "danger-full-access";
+    return args.hasBranch ? "workspace-write" : "read-only";
+  }
   // `hasBranch` first so the lazy worktree probe is skipped when a branch already proves isolation.
-  const isolated = args.hasBranch || (typeof args.isWorktree === "function" ? args.isWorktree() : args.isWorktree);
-  return isolated ? requested : "read-only";
+  return args.hasBranch || worktree() ? requested : "read-only";
 }
 
 /** Whether the judge gets writable scratch — true for EVERY relaxed mode (both writable modes can
@@ -79,7 +88,7 @@ export function appleSandboxWarning(args: {
     `${args.roleLabel} will exercise a Swift/Xcode project under the '${args.mode}' OS sandbox, which ` +
     `refuses xcodebuild/CoreSimulator, SwiftPM's own sandbox, and SwiftLint/clang cache writes — expect ` +
     `its build and test gates to come back UN-RUN instead of graded. Set exercise.sandbox: ` +
-    `danger-full-access (honored only on a git worktree or Sparra build branch; the integrity guard ` +
+    `danger-full-access (honored only when the judge's workspace is a linked git worktree; the integrity guard ` +
     `still reverts artifact writes, but network is not withheld).`
   );
 }
@@ -97,7 +106,15 @@ export function fullAccessRefusalWarning(args: {
   mode: ExerciseSandboxMode;
   roleLabel: string;
 }): string | undefined {
-  if (args.requested !== "danger-full-access" || args.mode !== "read-only") return undefined;
+  if (args.requested !== "danger-full-access" || args.mode === "danger-full-access") return undefined;
+  if (args.mode === "workspace-write") {
+    return (
+      `Refusing 'danger-full-access' exercise sandbox for ${args.roleLabel}: its workspace is not a linked ` +
+      `git worktree (a Sparra build branch alone is not an isolation boundary for full access). The ` +
+      `exercise runs under workspace-write, so a gate that needs CoreSimulatorService XPC (e.g. an iOS ` +
+      `build) will be UN-RUN, not graded. Build on a worktree (git.strategy: worktree) to enable it.`
+    );
+  }
   return (
     `Refusing 'danger-full-access' exercise sandbox for ${args.roleLabel}: this run has no isolated ` +
     `checkout (no Sparra build branch and not a linked git worktree), which is the only safety ` +

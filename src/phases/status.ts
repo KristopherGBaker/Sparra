@@ -2,6 +2,7 @@ import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { banner, color, detail, info } from "../util/log.ts";
 import { exists } from "../util/io.ts";
+import { isSafeId } from "../util/safeId.ts";
 import { buildAttemptLedgerPath, readAttemptLedger, renderAttemptLine } from "../build/attemptLedger.ts";
 
 const NEXT: Record<string, string> = {
@@ -44,7 +45,8 @@ export function cmdStatus(ctx: Ctx, opts: { attempts?: boolean } = {}): void {
       // `--attempts`: the durable per-round lineage ledger for this item, one compact line per record
       // (round, kind, lineage ref, score/verdict-or-unevaluated, decision, reason). Default output stays
       // compact — no per-round dump unless the flag is set. A missing ledger renders nothing (not an error).
-      if (opts.attempts && s.build.runId) {
+      // A tampered state.json key that is not a safe id never reaches a path helper (they throw).
+      if (opts.attempts && s.build.runId && isSafeId(id)) {
         const records = readAttemptLedger(buildAttemptLedgerPath(ctx.paths, s.build.runId, id));
         for (const r of records) detail(`    ${renderAttemptLine(r)}`);
       }
@@ -52,7 +54,7 @@ export function cmdStatus(ctx: Ctx, opts: { attempts?: boolean } = {}): void {
       // without a report render no marker — absence is never an error).
       // (`blocked` never writes a report of its own today; listed so the terminal set stays complete.)
       const nonPass = it.status === "failed" || it.status === "abandoned" || it.status === "budget_exceeded" || it.status === "blocked";
-      if (nonPass && s.build.runId) {
+      if (nonPass && s.build.runId && isSafeId(id)) {
         const reportPath = ctx.paths.stopReportFile(s.build.runId, id);
         if (exists(reportPath)) detail(`    stop report: ${path.relative(ctx.root, reportPath)}`);
       }

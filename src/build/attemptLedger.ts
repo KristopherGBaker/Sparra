@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import type { Paths } from "../paths.ts";
 import { appendText, readTextSync } from "../util/io.ts";
+import { containedJoin } from "../util/safeId.ts";
 
 /**
  * `src/build/attemptLedger.ts` — the typed, durable, APPEND-ONLY per-round ATTEMPT LEDGER for both
@@ -107,7 +108,8 @@ export interface AttemptInput {
 
 /** The on-disk ledger path for a BUILD item (`.sparra/runs/<runId>/<itemId>/attempts.jsonl`). */
 export function buildAttemptLedgerPath(paths: Paths, runId: string, itemId: string): string {
-  return path.join(paths.runs, runId, itemId, ATTEMPT_LEDGER_BASENAME);
+  // Throws when the run/item id is not one safe segment (defense in depth; see `src/util/safeId.ts`).
+  return containedJoin(paths.runs, runId, itemId, ATTEMPT_LEDGER_BASENAME);
 }
 
 /** The on-disk ledger path for a CONDUCT unit (`<runDir>/<unitId>/attempts.jsonl`). */

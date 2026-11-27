@@ -9,7 +9,7 @@ import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuar
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
 import { buildReadDirs } from "./readscope.ts";
-import { gateSandbox } from "./sandbox.ts";
+import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import { snapshotArtifact, enforceArtifactIntegrity, realIntegrityDeps, type IntegrityDeps } from "./integrity.ts";
 import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
@@ -1897,9 +1897,11 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     ...(spec.guard === "writer"
       ? {
           writeScope: [workspace],
+          // Full access is bound to THIS writer's workspace being a linked worktree (git ground
+          // truth), never to persisted `build.branch` — probed only when full access is requested.
           sandbox: gateSandbox({
             requested: role.sandbox,
-            hasBranch: !!ctx.store.data.build.branch,
+            isolated: role.sandbox === "danger-full-access" && isIsolatedWorkspace(workspace),
             roleLabel: `role-run-${roleKind}`,
           }),
         }

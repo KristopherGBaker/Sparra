@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { exists } from "../util/io.ts";
@@ -8,6 +9,7 @@ import {
   defaultBranch,
   deleteBranch,
   isBranchMerged,
+  gitToplevel,
   isDirty,
   listWorktrees,
   pruneWorktrees,
@@ -274,6 +276,104 @@ export interface RemoveUnitWorktreeDeps {
   isBranchMergedFn?: typeof isBranchMerged;
   removeWorktreeFn?: typeof removeWorktree;
   deleteBranchFn?: typeof deleteBranch;
+  /** Git ground truth for the ownership check (default `listWorktrees`). */
+  listWorktreesFn?: typeof listWorktrees;
+  /** Path canonicalizer for the ownership check (default `fs.realpathSync`). */
+  realpathFn?: (p: string) => string;
+  /** A checkout's git top level, or null when it isn't in a repo (default `gitToplevel`). */
+  gitToplevelFn?: (dir: string) => string | null;
+  /** Existence probe for the stale-registration case (default `exists`). */
+  existsFn?: (p: string) => boolean;
+}
+
+/** Realpath `p`; a missing leaf resolves through its parent (a vanished tree dir still compares). */
+function canonical(p: string, realpathFn: (p: string) => string): string {
+  try {
+    return realpathFn(p);
+  } catch {
+    try {
+      return path.join(realpathFn(path.dirname(p)), path.basename(p));
+    } catch {
+      return path.resolve(p);
+    }
+  }
+}
+
+/**
+ * The OWNERSHIP check run before any unit-worktree removal. `state.json`'s registry is persisted,
+ * hand-editable data, so a record is never trusted as a deletion target: the creation invariants are
+ * re-derived from the NAME and from git ground truth. Returns `null` when every one holds, else the
+ * reason to refuse (nothing is touched):
+ *   - the name is a valid unit-worktree name;
+ *   - `branch` is exactly the name-derived `sparra/<name>`;
+ *   - `src` realpaths to the top level of a real git repository (`git rev-parse --show-toplevel`) —
+ *     `ctx.root` or a run_role `workspace` override, whichever `ensureUnitWorktree` was given;
+ *   - `dir` realpaths to the name-derived sibling dir `defaultUnitWorktreeDir(src, name)`;
+ *   - `git -C <src> worktree list` lists that dir as a LINKED worktree (not the main one), checked
+ *     out on exactly that branch.
+ */
+export function verifyUnitWorktreeRecord(
+  name: string,
+  rec: { dir?: unknown; branch?: unknown; src?: unknown } | undefined,
+  deps: OwnershipDeps = {}
+): string | null {
+  return checkUnitWorktreeRecord(name, rec, deps).problem;
+}
+
+type OwnershipDeps = Pick<RemoveUnitWorktreeDeps, "listWorktreesFn" | "realpathFn" | "gitToplevelFn">;
+
+/** {@link verifyUnitWorktreeRecord}, also telling whether ONLY the git-listing check failed
+ *  (`gitOnly`) — every name-derived invariant held, but git lists no worktree at that dir. */
+function checkUnitWorktreeRecord(
+  name: string,
+  rec: { dir?: unknown; branch?: unknown; src?: unknown } | undefined,
+  deps: OwnershipDeps
+): { problem: string | null; gitOnly: boolean } {
+  const problem = (p: string | null, gitOnly = false) => ({ problem: p, gitOnly });
+  const realpathFn = deps.realpathFn ?? ((p: string) => fs.realpathSync(p));
+  const listWorktreesFn = deps.listWorktreesFn ?? listWorktrees;
+  const gitToplevelFn = deps.gitToplevelFn ?? gitToplevel;
+  const nameErr = validateUnitWorktreeName(name);
+  if (nameErr) return problem(`the registry name is invalid (${nameErr})`);
+  if (!rec || typeof rec.dir !== "string" || typeof rec.branch !== "string" || typeof rec.src !== "string") {
+    return problem("the registry record is malformed");
+  }
+  const branch = unitWorktreeBranch(name);
+  if (rec.branch !== branch) return problem(`its branch ${JSON.stringify(rec.branch)} is not the name-derived ${branch}`);
+  // `src` may be any checkout `ensureUnitWorktree` accepted (`ctx.root`, or a run_role `workspace`
+  // override) — so it is proven from git, not compared to ctx.root: it must be a real repo's top level.
+  const srcReal = canonical(rec.src, realpathFn);
+  const top = gitToplevelFn(rec.src);
+  if (!top || canonical(top, realpathFn) !== srcReal) return problem(`its src ${rec.src} is not the top level of a git repository`);
+  const expectedDir = canonical(defaultUnitWorktreeDir(srcReal, name), realpathFn);
+  if (canonical(rec.dir, realpathFn) !== expectedDir) return problem(`its dir ${rec.dir} is not the name-derived ${expectedDir}`);
+  const all = listWorktreesFn(rec.src);
+  const idx = all.findIndex((w) => canonical(w.path, realpathFn) === expectedDir);
+  // The first `git worktree list` entry is the MAIN worktree — never a unit tree.
+  if (idx < 0) return problem(`git does not list ${rec.dir} as a linked worktree of ${rec.src}`, true);
+  if (idx === 0) return problem(`${rec.dir} is the main worktree of ${rec.src}, not a linked unit worktree`);
+  const listed = all[idx]!;
+  if (listed.branch !== branch) return problem(`git has ${rec.dir} checked out on ${listed.branch ?? "a detached HEAD"}, not ${branch}`);
+  return problem(null);
+}
+
+/** A record whose name-derived invariants all hold but whose tree is GONE (no dir, and git lists no
+ *  worktree there — e.g. an interrupted teardown already pruned). Its registration can be dropped
+ *  safely, touching nothing in git; the branch is left (its ownership can't be proven from a tree). */
+function isStaleRegistration(
+  check: { problem: string | null; gitOnly: boolean },
+  rec: { dir: string },
+  existsFn: (p: string) => boolean
+): boolean {
+  return check.problem !== null && check.gitOnly && !existsFn(rec.dir);
+}
+
+/** The refusal message for a record that fails {@link verifyUnitWorktreeRecord}. */
+function ownershipRefusal(name: string, why: string): string {
+  return (
+    `refusing to remove unit worktree ${JSON.stringify(name)}: the state.json registry record does not match what ` +
+    `Sparra created — ${why}. Nothing was removed. Inspect it with \`git worktree list\`, and remove it by hand if it is yours.`
+  );
 }
 
 export interface RemoveUnitWorktreeResult {
@@ -287,7 +387,9 @@ export interface RemoveUnitWorktreeResult {
  * WIP-safe teardown of the unit worktree `name`: removes the worktree, deletes its branch, and drops
  * the registry entry. By DEFAULT it REFUSES a dirty tree (uncommitted changes) and an unmerged
  * branch (git's own `-d` safety), each overridable ONLY by `force`. An unknown name is a clear error
- * listing the known names (nothing is removed, the registry is untouched). On `force` the worktree
+ * listing the known names (nothing is removed, the registry is untouched). A record that fails the
+ * ownership check ({@link verifyUnitWorktreeRecord}) is refused the same way — even with `force`,
+ * which overrides only the dirty/unmerged safeties, never ownership. On `force` the worktree
  * is force-removed and the branch `-D`-deleted. The registry entry is dropped whenever a removal was
  * attempted, so a partially-failed teardown doesn't leave a dangling registration.
  */
@@ -305,6 +407,25 @@ export async function removeUnitWorktree(
       ok: false,
       message: `unknown unit worktree ${JSON.stringify(name)}. Known: ${known.length ? known.join(", ") : "(none)"}.`,
     };
+  }
+
+  // Ownership first, before ANY git probe or removal: a tampered record is refused untouched (and its
+  // registration kept, so the human sees it).
+  const check = checkUnitWorktreeRecord(name, rec, deps);
+  if (check.problem) {
+    if (isStaleRegistration(check, rec, deps.existsFn ?? exists)) {
+      const next = { ...registry };
+      delete next[name];
+      ctx.store.data.build.unitWorktrees = next;
+      await ctx.store.save();
+      return {
+        ok: true,
+        message:
+          `unit worktree ${JSON.stringify(name)} is already gone (${rec.dir} absent, not listed by git); dropped its ` +
+          `registration only. Branch ${rec.branch} was left untouched — delete it by hand if it is yours.`,
+      };
+    }
+    return { ok: false, message: ownershipRefusal(name, check.problem) };
   }
 
   const force = !!opts.force;
@@ -370,7 +491,8 @@ export interface PruneUnitWorktreesResult {
 /**
  * `sparra worktree prune --merged [--into <ref>] [--yes]` — remove every registered unit worktree
  * whose tree is clean and whose branch is merged (see `removeUnitWorktree`). Dry-run by default.
- * Never forces: a dirty tree or unmerged branch is always kept.
+ * Never forces: a dirty tree or unmerged branch is always kept, and a record that fails the
+ * ownership check is reported in `failed` without being touched.
  */
 export async function pruneMergedUnitWorktrees(
   ctx: Ctx,
@@ -383,6 +505,17 @@ export async function pruneMergedUnitWorktrees(
   const isBranchMergedFn = deps.isBranchMergedFn ?? isBranchMerged;
   const res: PruneUnitWorktreesResult = { dryRun: !opts.yes, candidates: [], kept: [], removed: [], failed: [] };
   for (const [name, rec] of Object.entries(registry)) {
+    // A record that fails the ownership check is never a candidate; it is reported as failed (the
+    // CLI exits nonzero), dry-run or not, and nothing of it is touched.
+    const check = checkUnitWorktreeRecord(name, rec, deps);
+    if (check.problem) {
+      if (isStaleRegistration(check, rec, deps.existsFn ?? exists)) {
+        res.kept.push({ name, reason: `its tree is already gone — drop the registration with \`sparra role rm-worktree --name ${name}\`` });
+      } else {
+        res.failed.push({ name, message: ownershipRefusal(name, check.problem) });
+      }
+      continue;
+    }
     if (isDirtyFn(rec.dir)) {
       res.kept.push({ name, reason: `uncommitted changes in ${rec.dir}` });
       continue;

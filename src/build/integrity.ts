@@ -15,6 +15,11 @@ import path from "node:path";
  * (node_modules, .vite-temp, coverage, build output). So test/build scratch is left untouched
  * while real source mutations are reverted.
  *
+ * The real restore never follows a link the judge planted: a tracked file (or an ancestor dir)
+ * replaced by a symlink is reported as mutated, the link itself (never its target) is removed, real
+ * dirs are recreated, and the bytes are written O_NOFOLLOW after a realpath containment check — so
+ * nothing outside the workspace is ever written (`restoreFile` / `restoreLink` / `unsafeAncestor`).
+ *
  * Pure + dependency-injected so the unit tests need no real git/fs.
  */
 
@@ -38,6 +43,16 @@ export interface IntegrityDeps {
   readLink?: (absPath: string) => string | null;
   /** Recreate a symlink pointing at `target` (restore). Real impl: unlink-then-`fs.symlinkSync`. */
   writeLink?: (absPath: string, target: string) => void;
+  /** Whether any ANCESTOR dir of `rel` below `workspace` is not a real directory (a symlink, or a
+   *  file in a dir's place) — then a read/write of `rel` would resolve outside the tracked tree.
+   *  Optional (absent ⇒ false) so in-memory fakes need not supply it. Real impl: lstat per segment. */
+  unsafeAncestor?: (workspace: string, rel: string) => boolean;
+  /** CONTAINED, no-follow restore of a regular file: replaces a symlinked leaf/ancestor with real
+   *  entries, never writes through a link, never writes outside `workspace`. Preferred over
+   *  `writeFile` when present; throws when containment can't be proven (the path stays reported). */
+  restoreFile?: (workspace: string, rel: string, content: Buffer) => void;
+  /** Contained counterpart of `writeLink` (same ancestor repair). Preferred over `writeLink`. */
+  restoreLink?: (workspace: string, rel: string, target: string) => void;
 }
 
 export interface SourceSnapshot {
@@ -170,12 +185,17 @@ export function enforceArtifactIntegrity(workspace: string, before: SourceSnapsh
   const mutated = new Set<string>();
   const current = new Set(artifactSurface(workspace, deps));
 
-  // Restore anything in the snapshot that changed or vanished (byte-exact comparison).
+  // Restore anything in the snapshot that changed or vanished (byte-exact comparison). A regular-file
+  // entry now reached through a symlink (the leaf, or an ancestor dir) is never read or written
+  // through: it counts as mutated and is restored as a real file at the tracked path.
   for (const [rel, content] of before.files) {
     const abs = path.resolve(workspace, rel);
-    const now = deps.readFile(abs);
+    const redirected = (deps.unsafeAncestor?.(workspace, rel) ?? false) || (deps.isSymlink?.(abs) ?? false);
+    const now = redirected ? null : deps.readFile(abs);
     if (now === null || !now.equals(content)) {
-      deps.writeFile(abs, content); // recreate (missing) or revert (modified)
+      // recreate (missing/redirected) or revert (modified)
+      if (deps.restoreFile) restoreContained(() => deps.restoreFile!(workspace, rel, content));
+      else deps.writeFile(abs, content);
       mutated.add(rel);
     }
   }
@@ -185,9 +205,12 @@ export function enforceArtifactIntegrity(workspace: string, before: SourceSnapsh
   const links = before.links ?? new Map<string, string>();
   for (const [rel, target] of links) {
     const abs = path.resolve(workspace, rel);
-    const now = deps.isSymlink?.(abs) ? (deps.readLink?.(abs) ?? null) : null;
+    const redirected = deps.unsafeAncestor?.(workspace, rel) ?? false;
+    const now = !redirected && deps.isSymlink?.(abs) ? (deps.readLink?.(abs) ?? null) : null;
     if (now !== target) {
-      deps.writeLink?.(abs, target); // recreate (missing/replaced) or repoint (retargeted)
+      // recreate (missing/replaced) or repoint (retargeted)
+      if (deps.restoreLink) restoreContained(() => deps.restoreLink!(workspace, rel, target));
+      else deps.writeLink?.(abs, target);
       mutated.add(rel);
     }
   }
@@ -203,6 +226,92 @@ export function enforceArtifactIntegrity(workspace: string, before: SourceSnapsh
   }
 
   return [...mutated].sort();
+}
+
+/** Run one contained restore. A refusal (containment unprovable) or fs error leaves the path reported
+ *  as mutated — the verdict fails either way — and never falls back to a following write. */
+function restoreContained(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // reported via the mutated list
+  }
+}
+
+/** True when `p` is `root` or lies inside it (both already realpath'd). */
+function within(root: string, p: string): boolean {
+  return p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
+
+/** Split a git relpath into plain segments; throws on an absolute path or a `..` segment. */
+function relSegments(rel: string): string[] {
+  const segs = rel.replace(/\\/g, "/").split("/").filter((s) => s && s !== ".");
+  if (!segs.length || segs.includes("..") || path.isAbsolute(rel)) throw new Error(`not a contained relative path: ${rel}`);
+  return segs;
+}
+
+/** lstat without throwing (undefined when absent). */
+function lstatOrUndefined(p: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether any ancestor of `rel` below `workspace` is not a real directory (see `unsafeAncestor`). */
+export function hasUnsafeAncestor(workspace: string, rel: string): boolean {
+  let segs: string[];
+  try {
+    segs = relSegments(rel);
+  } catch {
+    return true;
+  }
+  let cur = workspace;
+  for (const seg of segs.slice(0, -1)) {
+    cur = path.join(cur, seg);
+    const st = lstatOrUndefined(cur);
+    if (!st) return false; // a missing ancestor is just a deletion; the restore recreates it
+    if (!st.isDirectory()) return true; // lstat: a symlink is never isDirectory()
+  }
+  return false;
+}
+
+/**
+ * Make `rel`'s leaf position safe to (re)create inside `workspace` and return its absolute path:
+ * every ancestor becomes a REAL directory (a symlinked ancestor is unlinked — the link only, never
+ * its target — and recreated as a dir), a symlink or directory at the leaf is removed, and the
+ * leaf's parent must realpath inside the workspace. Throws when containment can't be proven.
+ */
+function prepareContainedLeaf(workspace: string, rel: string): string {
+  const root = fs.realpathSync(workspace);
+  const segs = relSegments(rel);
+  let cur = root;
+  for (const seg of segs.slice(0, -1)) {
+    cur = path.join(cur, seg);
+    const st = lstatOrUndefined(cur);
+    if (st && !st.isDirectory()) fs.unlinkSync(cur);
+    if (!st || !st.isDirectory()) fs.mkdirSync(cur);
+  }
+  const leaf = path.join(cur, segs[segs.length - 1]!);
+  const st = lstatOrUndefined(leaf);
+  if (st?.isDirectory()) fs.rmSync(leaf, { recursive: true, force: true }); // rm -r never follows links inside
+  else if (st && !st.isFile()) fs.unlinkSync(leaf); // a symlink (or other non-file): drop the LINK only
+  if (!within(root, fs.realpathSync(path.dirname(leaf)))) throw new Error(`restore target escapes the workspace: ${rel}`);
+  return leaf;
+}
+
+/** Write `content` to `leaf` without following a symlink there (O_NOFOLLOW), then re-verify. */
+function writeNoFollow(root: string, leaf: string, content: Buffer): void {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(leaf, flags, 0o666);
+  try {
+    let off = 0;
+    while (off < content.length) off += fs.writeSync(fd, content, off, content.length - off);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!within(root, fs.realpathSync(leaf))) throw new Error(`restored file resolves outside the workspace: ${leaf}`);
 }
 
 /** Wire the real git/fs. Resilient: if `git` fails (not a git tree), the lister returns [] and the
@@ -254,6 +363,17 @@ export function realIntegrityDeps(): IntegrityDeps {
     writeFile: (absPath, content) => {
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, content);
+    },
+    unsafeAncestor: hasUnsafeAncestor,
+    restoreFile: (workspace, rel, content) => {
+      const leaf = prepareContainedLeaf(workspace, rel);
+      writeNoFollow(fs.realpathSync(workspace), leaf, content);
+    },
+    restoreLink: (workspace, rel, target) => {
+      const leaf = prepareContainedLeaf(workspace, rel);
+      // A regular file in the link's place (the judge replaced it) must go too: symlinkSync is EEXIST.
+      if (lstatOrUndefined(leaf)) fs.unlinkSync(leaf);
+      fs.symlinkSync(target, leaf);
     },
     removeFile: (absPath) => {
       try {

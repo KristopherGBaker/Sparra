@@ -167,9 +167,10 @@ sandbox (`sandbox_apply`), and SwiftLint/clang cache writes are all refused — 
 `exercise.mechanism: ios`) without full access, the runner warns at run start
 (`appleSandboxWarning`, `src/build/exerciseScratch.ts`).
 
-**Same safety gate as the write-role knob:** full access is honored **only on an isolated checkout** — a
-Sparra build branch **or** a linked git worktree. Denied, the exercise stays `read-only` and Sparra emits
-a **loud warning** naming the consequence (the gate will be UN-RUN, not graded) rather than quietly
+**Same safety gate as the write-role knob:** full access is honored **only when the judge's own
+workspace is a linked git worktree** (git ground truth) — a Sparra build branch alone (possibly stale
+in `state.json`) is not enough. With only a branch the exercise is downgraded to `workspace-write`;
+with neither it stays `read-only`. Either way Sparra emits a **loud warning** naming the consequence (the gate will be UN-RUN, not graded) rather than quietly
 handing back a read-only judge. The **Claude** judge has no OS sandbox and ignores the knob. The judge's
 injected **KNOWN-capability matrix** tracks the granted mode, so a full-access judge is no longer told
 that unix-domain-socket `listen(2)` is denied — it isn't.
@@ -185,7 +186,9 @@ non-scratch untracked file) is still on the artifact surface and still reverted.
 The "isolated-checkout boundary" is **a Sparra build branch (`state.build.branch`) OR a linked
 git worktree** (`isLinkedWorktree`) — not specifically `build.branch`. So a standalone `sparra
 eval`/`run_role` on a git worktree gets writable scratch **without editing `state.json`**. A plain
-in-place run (the main worktree, no `build.branch`) still gets **no** scratch.
+in-place run (the main worktree, no `build.branch`) still gets **no** scratch. (That either-or rule is
+for the writable-scratch `workspace-write` mode; `danger-full-access` additionally requires the
+linked worktree — see above.)
 
 The **contract-evaluator** is a sandboxed judge too: it runs the contract's *"I will verify by"*
 commands (e.g. `npm test`) to prove they're runnable. On an **isolated checkout** (temp worktree via
@@ -240,8 +243,9 @@ artifact evaluator, and contract-negotiation judge). It states the `SPARRA_JUDGE
 above and, for any OTHER gate that fails ONLY on a listed denied capability, instructs **classify,
 don't re-prove**: that one is **environment-blocked / UN-RUN** (never an artifact FAIL), at most **one**
 confirming probe spent. A **Claude** judge has no OS sandbox, so it gets no sandbox-policy rows — but
-it still receives the KNOWN RUNNER LIMITS note below; a `danger-full-access` sandbox (gated to a
-worktree/branch — `roles.*.sandbox` for a write role, `exercise.sandbox` for the judge's exercise)
+it still receives the KNOWN RUNNER LIMITS note below; a `danger-full-access` sandbox (gated —
+`roles.*.sandbox` for a write role, to the writer's workspace being a separate git worktree;
+`exercise.sandbox` for the judge's exercise, to the judge's workspace being a linked git worktree)
 restores socket listen (still with the runner-limits note).
 
 #### KNOWN RUNNER LIMITS (CPU-saturation flake)
@@ -284,13 +288,22 @@ gets **nothing injected**. All three injection sites are covered — the interac
 (`roleRun.ts`), the autonomous artifact evaluator (`evaluate.ts`), and the contract-evaluator
 (`contract.ts`).
 
-**Safety gate.** Codex runs `hooks: false` + `approvalPolicy: "never"`, so the git
-worktree/branch is the *only* boundary. `danger-full-access` is therefore honored **only when
-the build is on a worktree/branch** (`build.branch` set). On an in-place / greenfield-no-git run
-the request is downgraded to `workspace-write` with a **loud warning** — never silently granted.
-The gate lives at the request-construction layer (`src/build/generate.ts` / `roleRun.ts`, via
-`gateSandbox`), which is the only place that can see git state; the backend cannot. Use
-`git.strategy: worktree` to enable full access.
+**Safety gate.** Codex runs `hooks: false` + `approvalPolicy: "never"`, so a separate git
+worktree is the *only* boundary. `danger-full-access` is therefore honored **only when the
+writer's actual workspace is a real isolation boundary**, judged from that workspace itself (git
+ground truth), never from persisted state:
+- **build-loop generator** (`src/build/generate.ts`) — its workspace is the build worktree: a
+  linked git worktree that is **not** `ctx.root`;
+- **role-run generator** (`src/build/roleRun.ts`) — its workspace is a linked git worktree
+  (`isLinkedWorktree`), e.g. a `--unit-worktree` tree.
+
+Anything else (an in-place build, the main checkout, greenfield-no-git) is downgraded to
+`workspace-write` with a **loud warning** (`Refusing 'danger-full-access' sandbox for <role>: its
+workspace is not a separate git worktree …`) — never silently granted. A `build.branch` left in
+`state.json` by an earlier worktree build grants nothing. The gate (`gateSandbox`, a pure function
+of the requested mode and an `isolated` flag from `isIsolatedWorkspace`) lives at the
+request-construction layer, the only place that knows the writer's workspace; the backend cannot.
+Use `git.strategy: worktree` (or a unit worktree) to enable full access.
 
 **Generator self-verify.** Same boundary, same idea for the *writer*: on a worktree/branch the
 generator may auto-run `build.verifyCommands` (typecheck/test/build) so it stops "writing blind". On an isolated worktree, the Claude contract-evaluator receives the same strict allow-hook so it can prove configured gates are runnable; in-place contract evaluation receives no such grant.

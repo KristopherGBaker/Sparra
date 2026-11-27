@@ -87,8 +87,8 @@ sparra prompts audit   # concision + readability review of role prompts (cut red
 sparra status          # where am I / what's next
 sparra new "<title>"   # next feature, same project: archive this cycle → fresh plan
 sparra clean           # prune stale sparra worktrees/branches + snapshot refs (dry-run; --yes acts, --force unmerged)
-sparra gc              # role scratch (sprj-* in $TMPDIR): state + size; --yes deletes orphans (never a live run's)
-sparra worktree prune --merged [--into <ref>]   # remove clean, merged unit worktrees (dry-run; --yes acts)
+sparra gc              # role scratch (sprj-* in $TMPDIR): state + size; --yes deletes orphans (never a live run's or a foreign one)
+sparra worktree prune --merged [--into <ref>]   # remove clean, merged unit worktrees (dry-run; --yes acts; refuses a tampered registry record)
 sparra resume          # continue whatever phase, from .sparra/state.json
 ```
 

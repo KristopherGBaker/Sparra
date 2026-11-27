@@ -577,3 +577,86 @@ describe("TRACKED symlink on the artifact surface (regression: Sumi's Apps/Sumi/
     }
   });
 });
+
+describe("sec-c: the restore never writes through a symlink the judge planted (real git repo)", () => {
+  const g = (dir: string, args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+
+  /** A repo with a tracked `a.txt` and a tracked dir `lib/` (two files), plus OUTSIDE dummies. */
+  function tmpRepo() {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-integ-escape-"));
+    const ws = path.join(parent, "repo");
+    const outsideFile = path.join(parent, "outside.txt");
+    const outsideDir = path.join(parent, "outside-dir");
+    fs.mkdirSync(path.join(ws, "lib"), { recursive: true });
+    fs.mkdirSync(outsideDir);
+    fs.writeFileSync(outsideFile, "OUTSIDE FILE\n");
+    fs.writeFileSync(path.join(outsideDir, "one.ts"), "OUTSIDE ONE\n");
+    fs.writeFileSync(path.join(outsideDir, "two.ts"), "export const two = 2;\n"); // byte-identical to the tracked copy
+    g(ws, ["init", "-q"]);
+    g(ws, ["config", "user.email", "t@t"]);
+    g(ws, ["config", "user.name", "t"]);
+    fs.writeFileSync(path.join(ws, "a.txt"), "tracked a\n");
+    fs.writeFileSync(path.join(ws, "lib", "one.ts"), "export const one = 1;\n");
+    fs.writeFileSync(path.join(ws, "lib", "two.ts"), "export const two = 2;\n");
+    g(ws, ["add", "-A"]);
+    g(ws, ["commit", "-q", "-m", "base"]);
+    return { parent, ws, outsideFile, outsideDir };
+  }
+  const contentsOf = (dir: string) =>
+    Object.fromEntries(fs.readdirSync(dir).map((n) => [n, fs.readFileSync(path.join(dir, n), "utf8")]));
+
+  it("a tracked file → symlink and a tracked dir → symlink: outside targets untouched, real entries restored, reported", () => {
+    const { parent, ws, outsideFile, outsideDir } = tmpRepo();
+    try {
+      const deps = realIntegrityDeps();
+      const before = snapshotArtifact(ws, deps);
+      const outsideDirBefore = contentsOf(outsideDir);
+
+      // The judge swaps a tracked file and a tracked dir for symlinks to outside paths.
+      fs.rmSync(path.join(ws, "a.txt"));
+      fs.symlinkSync(outsideFile, path.join(ws, "a.txt"));
+      fs.rmSync(path.join(ws, "lib"), { recursive: true });
+      fs.symlinkSync(outsideDir, path.join(ws, "lib"));
+
+      const mutated = enforceArtifactIntegrity(ws, before, deps);
+
+      // Outside targets are byte-identical (nothing written through either link).
+      expect(fs.readFileSync(outsideFile, "utf8")).toBe("OUTSIDE FILE\n");
+      expect(contentsOf(outsideDir)).toEqual(outsideDirBefore);
+      // Real regular files / dirs are back at the tracked paths, with the snapshot bytes.
+      expect(fs.lstatSync(path.join(ws, "a.txt")).isFile()).toBe(true);
+      expect(fs.readFileSync(path.join(ws, "a.txt"), "utf8")).toBe("tracked a\n");
+      expect(fs.lstatSync(path.join(ws, "lib")).isDirectory()).toBe(true);
+      expect(fs.lstatSync(path.join(ws, "lib", "one.ts")).isFile()).toBe(true);
+      expect(fs.readFileSync(path.join(ws, "lib", "one.ts"), "utf8")).toBe("export const one = 1;\n");
+      // Even the file whose OUTSIDE twin is byte-identical is reported (it was reached through a link).
+      expect(fs.readFileSync(path.join(ws, "lib", "two.ts"), "utf8")).toBe("export const two = 2;\n");
+      expect(mutated).toEqual(expect.arrayContaining(["a.txt", "lib/one.ts", "lib/two.ts"]));
+      // And the tree is clean against git again.
+      expect(g(ws, ["status", "--porcelain"]).trim()).toBe("");
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("a link-to-a-link ancestor is repaired too, and a clean run still reports nothing", () => {
+    const { parent, ws, outsideDir } = tmpRepo();
+    try {
+      const deps = realIntegrityDeps();
+      const before = snapshotArtifact(ws, deps);
+      expect(enforceArtifactIntegrity(ws, before, deps)).toEqual([]); // no false positive
+      const outsideDirBefore = contentsOf(outsideDir);
+      fs.rmSync(path.join(ws, "lib"), { recursive: true });
+      fs.mkdirSync(path.join(parent, "nest"));
+      fs.symlinkSync(outsideDir, path.join(parent, "nest", "lib"));
+      fs.symlinkSync(path.join(parent, "nest", "lib"), path.join(ws, "lib"));
+      const mutated = enforceArtifactIntegrity(ws, before, deps);
+      expect(contentsOf(outsideDir)).toEqual(outsideDirBefore);
+      expect(fs.lstatSync(path.join(ws, "lib")).isDirectory()).toBe(true);
+      expect(fs.lstatSync(path.join(parent, "nest", "lib")).isSymbolicLink()).toBe(true); // only OUR link was dropped
+      expect(mutated).toEqual(expect.arrayContaining(["lib/one.ts", "lib/two.ts"]));
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});

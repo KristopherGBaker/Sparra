@@ -1,5 +1,6 @@
 import path from "node:path";
 import { ensureDir, writeTextIfAbsent } from "./util/io.ts";
+import { containedJoin } from "./util/safeId.ts";
 
 /**
  * The Sparra-owned nested `.sparra/.gitignore` (the terraform/direnv pattern). A FAIL-CLOSED
@@ -180,7 +181,8 @@ export class Paths {
   }
   /** A build item's stop report: `.sparra/reports/<runId>/<itemId>.stop.md`. */
   stopReportFile(runId: string, itemId: string) {
-    return path.join(this.reportsDir(runId), `${itemId}.stop.md`);
+    // Like every id-joining helper below: throws when an id is not one safe segment (containedJoin).
+    return containedJoin(this.reports, runId, `${itemId}.stop.md`);
   }
   /** The run-level stop summary when a RUN cap stopped the build: `.sparra/reports/<runId>/run.stop.md`. */
   runStopReportFile(runId: string) {
@@ -204,15 +206,15 @@ export class Paths {
     return path.join(this.prompts, `${role}.md`);
   }
   contractFile(itemId: string) {
-    return path.join(this.contracts, `${itemId}.contract.md`);
+    return containedJoin(this.contracts, `${itemId}.contract.md`);
   }
   /** Autonomous evaluator verdict file. When a `runId` is given the file lands in a RUN-SCOPED
    *  subdir (`verdicts/<runId>/<item>.rN.verdict.md`) so two build runs that reuse item ids (the
    *  common u1–u4 convention) never clobber each other; a resumed run keeps the same `runId`, so it
    *  writes alongside its own earlier rounds. Omitting `runId` preserves the flat legacy layout. */
   verdictFile(itemId: string, round: number, runId?: string) {
-    const dir = runId ? path.join(this.verdicts, runId) : this.verdicts;
-    return path.join(dir, `${itemId}.r${round}.verdict.md`);
+    const file = `${itemId}.r${round}.verdict.md`;
+    return runId ? containedJoin(this.verdicts, runId, file) : containedJoin(this.verdicts, file);
   }
   /** Interactive role-run verdict file. Named with a caller-supplied unique token (a timestamp +
    *  random suffix) so two evaluator role-runs grading the same item across process restarts produce
@@ -229,7 +231,7 @@ export class Paths {
     return path.join(this.critiques, `role-run-${roleKind}-${token}.critique.md`);
   }
   reviewFile(itemId: string, round: number) {
-    return path.join(this.reviews, `${itemId}.r${round}.review.md`);
+    return containedJoin(this.reviews, `${itemId}.r${round}.review.md`);
   }
   traceDir(runId: string) {
     return path.join(this.traces, runId);

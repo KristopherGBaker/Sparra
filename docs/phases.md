@@ -145,11 +145,21 @@ sparra worktree prune --merged [--into <ref>] [--yes]
 
 - **`gc`** lists every role scratch folder (`sprj-*` in the temp dir) with its state — `live`
   (owner pid running), `orphan` (owner gone, or owner-less and idle ≥ `scratch.orphanAgeHours` /
-  `--older-than`), `recent` — and size, and with `--yes` deletes the orphans. A live run's folder is
-  never touched. Scratch is normally deleted when its session ends; `gc` catches what a `kill -9` left.
+  `--older-than`), `recent`, `foreign` — and size, and with `--yes` deletes the orphans. A live run's
+  folder is never touched, and neither is a `foreign` one: only a real directory (not a symlink)
+  owned by the current uid, with a regular own-uid owner file (if any), can be an orphan. Scratch is
+  normally deleted when its session ends; `gc` catches what a `kill -9` left.
 - **`worktree prune --merged`** removes every registered unit worktree whose tree is clean and whose
   branch is merged into `--into`, else the default branch or the HEAD of the checkout it was cut from.
-  It never forces; a dirty or unmerged unit is listed as kept.
+  It never forces; a dirty or unmerged unit is listed as kept. The `state.json` registry is never
+  trusted as a deletion target: before any removal (here, `role rm-worktree` and the
+  `remove_unit_worktree` MCP tool alike) Sparra re-derives the record from its name and git — the
+  branch must be exactly `sparra/<name>`, the source checkout must be the top level of a real git
+  repo (the project root, or a run_role `workspace` override the tree was cut from), the dir must be
+  that source's name-derived sibling `<src>-unit-<name>` (compared after realpath), and
+  `git -C <src> worktree list` must show the dir as a linked worktree on that branch. A record that fails is refused (`refusing to remove unit worktree "<name>": the state.json
+  registry record does not match what Sparra created — …`), nothing is touched, and `prune` reports
+  it as a failure and exits nonzero, dry run included.
 
 See [configuration](configuration.md#role-scratch--disk-space-scratch-disk).
 

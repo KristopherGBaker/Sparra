@@ -7,6 +7,7 @@ import { holdoutFreeCwd } from "../build/readscope.ts";
 import { mergedBuildEnv } from "../build/env.ts";
 import { extractJson } from "../util/extract.ts";
 import { validateDepGraph } from "../build/depGraph.ts";
+import { assignSafeIds } from "../util/safeId.ts";
 import { info, warn } from "../util/log.ts";
 import type { ConductUnit } from "./types.ts";
 
@@ -90,14 +91,17 @@ every edge serializes the run. List a unit after the units it depends on. Do NOT
     return [];
   }
 
+  // A unit id becomes a path component (`<runDir>/<id>/…`, briefs, ledgers), so only a single safe
+  // segment survives — the SAME validator as the build decomposer; anything else (incl. `.`/`..`)
+  // gets a collision-free `unit-NNN` fallback and `dependsOn` follows the remap.
+  const safe = assignSafeIds(raw, "unit");
+  for (const w of safe.warnings) warn(`conduct unit ids: ${w}`);
   const all: ConductUnit[] = raw.map((u, i) => {
-    const id = u.id && /^[A-Za-z0-9._-]+$/.test(u.id) ? u.id : `unit-${String(i + 1).padStart(3, "0")}`;
     const title = u.title ?? `Unit ${i + 1}`;
     const summary = u.summary ?? "";
     const rationale = u.rationale ?? "";
     const brief = renderBrief({ prompt: opts.prompt, title, summary, rationale });
-    const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string") : [];
-    return { id, title, summary, brief, dependsOn };
+    return { id: safe.ids[i]!, title, summary, brief, dependsOn: safe.dependsOn[i]! };
   });
 
   // Clamp to --max-units (head kept, order preserved). A kept unit's edge to a DROPPED unit is

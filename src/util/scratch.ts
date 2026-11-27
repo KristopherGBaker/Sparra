@@ -22,6 +22,10 @@ import { randomUUID } from "node:crypto";
  *     synchronously. A `kill -9` leaves an orphan; the startup sweep and `sparra gc` remove it.
  *   - The sweep never touches a folder whose owner pid is alive, and never touches a folder without
  *     an owner file (one made by an older Sparra) until it has been idle for the age fallback.
+ *   - The temp dir is SHARED, so a scratch-shaped name proves nothing: only a real directory (lstat,
+ *     not a symlink) owned by the current uid, whose owner file (if any) is a regular file owned by
+ *     the current uid, can ever be an orphan. Anything else is `foreign` — reported, never deleted.
+ *     New scratch roots are created mode 0700.
  *   - `SPARRA_KEEP_SCRATCH=1` or `scratch.keep: true` keeps scratches for debugging (and disables the
  *     sweep's deletes for this process).
  *
@@ -70,6 +74,10 @@ function writeOwner(dir: string): void {
 }
 
 function materialize(dir: string): void {
+  // The root is private to this user (0700, chmod'd so a permissive umask can't widen it): the temp
+  // dir is shared, and the sweep only ever deletes dirs owned by the current uid.
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
   for (const sub of SCRATCH_SUBDIRS) fs.mkdirSync(path.join(dir, sub), { recursive: true });
   writeOwner(dir);
 }
@@ -179,7 +187,17 @@ export function installScratchExitCleanup(
 
 // ── Orphan detection, the startup sweep, and `sparra gc` ────────────────────────────────────────
 
-export type ScratchState = "live" | "orphan" | "recent";
+/** `foreign`: a scratch-shaped entry Sparra cannot prove this user owns (a symlink, another uid's
+ *  dir, or a symlinked / other-uid owner file). Reported, never deleted by the sweep or `sparra gc`. */
+export type ScratchState = "live" | "orphan" | "recent" | "foreign";
+
+/** The slice of `fs.Stats` the ownership checks read (an injectable seam for tests). */
+export interface ScratchStat {
+  uid: number;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+}
 
 export interface ScratchEntry {
   dir: string;
@@ -199,6 +217,39 @@ export interface ScratchScanOpts {
   /** Liveness probe for an owner pid (default: `process.kill(pid, 0)`, EPERM counts as alive). */
   isAlive?: (pid: number) => boolean;
   host?: string;
+  /** No-follow stat used by the ownership checks (default `fs.lstatSync`). */
+  lstat?: (p: string) => ScratchStat;
+  /** The current uid (default `process.getuid()`; absent on platforms without one ⇒ no uid check). */
+  uid?: number;
+}
+
+/** Why `dir` is NOT provably this user's scratch (→ `foreign`), or `undefined` when it is: a real
+ *  directory (not a symlink) owned by the current uid, whose owner file — if present — is a regular
+ *  file owned by the current uid. A stat failure is foreign too (default-deny). */
+function foreignReason(dir: string, opts: ScratchScanOpts): string | undefined {
+  const lstat = opts.lstat ?? ((p: string) => fs.lstatSync(p));
+  const uid = "uid" in opts ? opts.uid : process.getuid?.();
+  let st: ScratchStat;
+  try {
+    st = lstat(dir);
+  } catch {
+    return "cannot be stat'ed — not provably ours";
+  }
+  if (st.isSymbolicLink()) return "is a symlink, not a directory";
+  if (!st.isDirectory()) return "is not a directory";
+  if (uid !== undefined && st.uid !== uid) return `owned by uid ${st.uid}, not this user (${uid})`;
+  let ost: ScratchStat | undefined;
+  try {
+    ost = lstat(path.join(dir, SCRATCH_OWNER_FILE));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return "owner file cannot be stat'ed — not provably ours";
+  }
+  if (ost) {
+    if (ost.isSymbolicLink()) return "owner file is a symlink";
+    if (!ost.isFile()) return "owner file is not a regular file";
+    if (uid !== undefined && ost.uid !== uid) return `owner file owned by uid ${ost.uid}, not this user (${uid})`;
+  }
+  return undefined;
 }
 
 export function pidIsAlive(pid: number): boolean {
@@ -227,7 +278,7 @@ function newestMtimeMs(dir: string): number {
   let newest = 0;
   for (const p of [dir, ...SCRATCH_SUBDIRS.map((s) => path.join(dir, s))]) {
     try {
-      newest = Math.max(newest, fs.statSync(p).mtimeMs);
+      newest = Math.max(newest, fs.lstatSync(p).mtimeMs); // lstat: never follow a planted link
     } catch {
       // a missing subdir is fine
     }
@@ -243,6 +294,10 @@ export function classifyScratch(dir: string, opts: ScratchScanOpts = {}): Scratc
   const maxIdleMs = (opts.orphanAgeHours ?? DEFAULT_ORPHAN_AGE_HOURS) * 3_600_000;
   const idleMs = Math.max(0, now - newestMtimeMs(dir));
   if (owned.has(dir)) return { dir, state: "live", reason: "owned by this process", idleMs };
+  // Ownership BEFORE the owner file is even read: a shared temp dir lets anyone plant a
+  // `sprj-<8hex>` entry (or a symlink to their target), so only this user's real dirs can be orphans.
+  const foreign = foreignReason(dir, opts);
+  if (foreign) return { dir, state: "foreign", reason: foreign, idleMs };
   const owner = readOwner(dir);
   if (owner) {
     if (owner.host !== host) return { dir, state: "live", reason: `owned by pid ${owner.pid} on another host (${owner.host})`, owner, idleMs };
@@ -255,9 +310,11 @@ export function classifyScratch(dir: string, opts: ScratchScanOpts = {}): Scratc
     : { dir, state: "recent", reason: `no owner file, idle only ${hours}h — kept`, idleMs };
 }
 
-/** Every `sprj-<8hex>` directory directly under `baseDir` (never follows a symlink), classified. */
+/** Every `sprj-<8hex>` directory OR symlink directly under `baseDir`, classified (never followed: a
+ *  symlink is reported `foreign`). Other non-directory entries are skipped. */
 export function scanScratch(opts: ScratchScanOpts = {}): ScratchEntry[] {
   const baseDir = opts.baseDir ?? os.tmpdir();
+  const lstat = opts.lstat ?? ((p: string) => fs.lstatSync(p));
   let names: string[];
   try {
     names = fs.readdirSync(baseDir);
@@ -269,7 +326,8 @@ export function scanScratch(opts: ScratchScanOpts = {}): ScratchEntry[] {
     if (!SCRATCH_NAME_RE.test(name)) continue;
     const dir = path.join(baseDir, name);
     try {
-      if (!fs.lstatSync(dir).isDirectory()) continue;
+      const st = lstat(dir);
+      if (!st.isDirectory() && !st.isSymbolicLink()) continue;
     } catch {
       continue;
     }
@@ -311,7 +369,7 @@ export interface SweepResult {
 }
 
 /**
- * Delete every ORPHAN scratch under `baseDir`. Live and recent folders are never touched. Async so a
+ * Delete every ORPHAN scratch under `baseDir`. Live, recent and foreign entries are never touched. Async so a
  * long-lived server does not block on a 40 GB delete; errors are collected, never thrown.
  */
 export async function sweepOrphanScratch(opts: ScratchScanOpts = {}): Promise<SweepResult> {

@@ -78,8 +78,9 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   defaults to `claude`; set `codex` to run that role on Codex. `baseUrl` points a codex role at a
   local OpenAI-compatible endpoint (LM Studio/Ollama). `sandbox` (`workspace-write` default |
   `danger-full-access`) widens a **write** role's Codex OS sandbox for native toolchains (e.g.
-  `xcodebuild`); full access is honored **only on a git worktree/branch** boundary, else downgraded
-  with a loud warning. Roles: orienter, planner, **decomposer**,
+  `xcodebuild`); full access is honored **only when the writer's own workspace is a separate git
+  worktree** (the build worktree, or a role-run's unit worktree), else downgraded with a loud warning
+  — a stale `build.branch` in `state.json` grants nothing. Roles: orienter, planner, **decomposer**,
   prototyper, contractGenerator, contractEvaluator, generator, evaluator, **evaluatorSecond**, **reviewer**, reflector.
 - **`roles.generatorLocal`** + work-item **`gen: "local"`** — hybrid builds: tagged items build on
   a local model, the rest on `generator`. Decomposer tags trivial items when `generatorLocal` is set;
@@ -193,7 +194,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   opt-in for a gate Seatbelt denies OUTRIGHT rather than starving of scratch — an **iOS/macOS**
   exercise needs CoreSimulatorService XPC, which scratch can't grant, so a `workspace-write` judge
   marks those gates UN-RUN; it lifts the sandbox (guard still armed, network no longer withholdable)
-  and, like `roles.*.sandbox`, is honored only on an isolated checkout — denied, you get a loud
+  and, like `roles.*.sandbox`, is honored only when the judge's own workspace is a linked git
+  worktree (a build branch alone downgrades it to `workspace-write`) — denied, you get a loud
   warning, not a silent read-only judge. **Use it on every Swift/Xcode project with a Codex judge**:
   under `workspace-write` 83% of those verdicts had un-run gates (3% with full access), and the
   runner warns at run start when a Codex judge exercises one without it. The Claude evaluator exercises via the in-process runner

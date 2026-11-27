@@ -9,6 +9,7 @@ import { loadCtxForRole, type Ctx } from "../src/context.ts";
 import { cmdConduct, cmdConductDecide, parseConductFlags } from "../src/phases/conduct.ts";
 import { parse } from "../src/util/args.ts";
 import { runConduct, type ConductOptions, type ConductResult } from "../src/conduct/run.ts";
+import { decomposeConduct } from "../src/conduct/decompose.ts";
 import {
   DECISION_PARKED_RE,
   formatDecisionParkedAnnouncement,
@@ -708,6 +709,40 @@ describe("conduct — docs/flag parity (verify step 7)", () => {
     for (const f of docFlags) {
       if (f === "--root") continue;
       expect(FLAGS).toContain(f);
+    }
+  });
+});
+
+describe("sec-c: conduct decomposer unit ids are single safe segments (shared validator)", () => {
+  function decomposer(units: unknown[]) {
+    return async (_p: RunSessionParams): Promise<RunResult> => ({
+      ok: true, subtype: "success", resultText: "```json\n" + JSON.stringify(units) + "\n```", sessionId: "d",
+      costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+    });
+  }
+
+  it("rejects `.` and `..` (and other unsafe ids) with collision-free unit-NNN fallbacks; dependsOn follows", async () => {
+    const dir = tmpdir();
+    try {
+      const ctx = await makeCtx(dir);
+      const units = await decomposeConduct(
+        ctx,
+        { prompt: "p", maxUnits: 10, traceDir: path.join(dir, "trace") },
+        decomposer([
+          { id: "." },
+          { id: "..", dependsOn: ["."] },
+          { id: "../../x" },
+          { id: "unit-001", dependsOn: ["..", "../../x"] },
+        ]),
+      );
+      const ids = units.map((u) => u.id);
+      expect(ids[3]).toBe("unit-001");
+      expect(ids.slice(0, 3).every((id) => /^unit-\d{3}$/.test(id) && id !== "unit-001")).toBe(true);
+      expect(new Set(ids).size).toBe(4);
+      expect(units[1]!.dependsOn).toEqual([ids[0]]);
+      expect(units[3]!.dependsOn).toEqual([ids[1], ids[2]]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

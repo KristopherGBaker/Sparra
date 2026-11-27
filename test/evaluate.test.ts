@@ -95,19 +95,44 @@ describe("evaluateItem — exercising evaluator scratch + integrity guard", () =
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("carries the opt-in danger-full-access exercise sandbox through to the request on a branch boundary", async () => {
+  // sec-c: this used to assert the VULNERABLE behavior — a persisted build.branch alone lifted the
+  // judge's sandbox. Full access now needs the judge's workspace to be a real linked worktree.
+  it("a stale build.branch alone does NOT lift the exercise sandbox: workspace-write scratch, no full access", async () => {
     const { ctx, dir } = await makeCtx();
     ctx.store.data.build.branch = "sparra/x";
     ctx.config.exercise.sandbox = "danger-full-access";
     const rec = recorder();
     await run(ctx, dir, rec, cleanIntegrityDeps);
-    // readOnly intent + the scratch carve-out still hold; `sandbox` selects WHICH relaxed mode, so a
-    // Codex judge gets a lifted sandbox (CoreSimulatorService XPC) rather than workspace-write.
     expect(rec.calls[0]!.readOnly).toBe(true);
-    expect(rec.calls[0]!.exerciseScratch).toBe(true);
-    expect(rec.calls[0]!.sandbox).toBe("danger-full-access");
+    expect(rec.calls[0]!.exerciseScratch).toBe(true); // the branch still earns workspace-write scratch
+    expect(rec.calls[0]!.sandbox).toBeUndefined(); // …but never the lifted sandbox
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it("carries the opt-in danger-full-access exercise sandbox when the judge's workspace is a real linked worktree", async () => {
+    const { ctx, dir } = await makeCtx();
+    const gx = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const wt = `${dir}-wt`;
+    try {
+      gx(dir, ["init", "-q"]);
+      fs.writeFileSync(path.join(dir, ".gitignore"), ".sparra/\n");
+      gx(dir, ["add", "-A"]);
+      gx(dir, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"]);
+      gx(dir, ["worktree", "add", "-q", "-b", "sparra/x", wt]);
+      ctx.store.data.build.branch = "sparra/x";
+      ctx.config.exercise.sandbox = "danger-full-access";
+      const rec = recorder();
+      await run(ctx, wt, rec, cleanIntegrityDeps);
+      // readOnly intent + the scratch carve-out still hold; `sandbox` selects WHICH relaxed mode, so a
+      // Codex judge gets a lifted sandbox (CoreSimulatorService XPC) rather than workspace-write.
+      expect(rec.calls[0]!.readOnly).toBe(true);
+      expect(rec.calls[0]!.exerciseScratch).toBe(true);
+      expect(rec.calls[0]!.sandbox).toBe("danger-full-access");
+    } finally {
+      fs.rmSync(wt, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it("leaves the default workspace-write request shape untouched — no `sandbox` field", async () => {
     const { ctx, dir } = await makeCtx();

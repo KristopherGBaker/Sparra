@@ -22,7 +22,8 @@ exercise:
   mechanism: ios
   # Codex evaluators only: CoreSimulatorService XPC is denied by Seatbelt under workspace-write, so
   # simctl boot/install/launch (and xcodebuild) report UN-RUN. Lift the judge's sandbox to run them.
-  # Gated to a worktree/branch boundary; the source-integrity guard stays armed, but network can no
+  # Gated to the judge's workspace being a linked git worktree (a build branch alone downgrades to
+  # workspace-write); the source-integrity guard stays armed, but network can no
   # longer be withheld. A Claude evaluator exercises in-process and ignores this.
   sandbox: danger-full-access
   ios:

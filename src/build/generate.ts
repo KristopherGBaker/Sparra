@@ -20,7 +20,7 @@ import { changedFiles } from "../util/git.ts";
 import type { WorkItem } from "./types.ts";
 import type { RoleConfig } from "../config.ts";
 import { buildReadDirs } from "./readscope.ts";
-import { gateSandbox } from "./sandbox.ts";
+import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import { createSandboxSessionEnv } from "./judgeScratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 
@@ -136,11 +136,12 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     // $HOME) instead of forcing a `--disable-sandbox` workaround. User `build.env` still overrides.
     env: createSandboxSessionEnv(ctx.config, workspaceDir),
     skills: skillsForRole(ctx, "generator"),
-    // Native-sandbox intent (Codex honors it; Claude ignores it). danger-full-access is
-    // gated to a git worktree/branch boundary — the only safety wall on an autonomous run.
+    // Native-sandbox intent (Codex honors it; Claude ignores it). danger-full-access is gated to
+    // THIS generator's workspace being a separate build worktree (a linked worktree that is not
+    // ctx.root) — the only safety wall on an autonomous run; never to persisted `build.branch`.
     sandbox: gateSandbox({
       requested: role.sandbox,
-      hasBranch: !!ctx.store.data.build.branch,
+      isolated: role.sandbox === "danger-full-access" && isIsolatedWorkspace(workspaceDir, { notRoot: ctx.root }),
       roleLabel: `generator-${item.id}`,
     }),
     ...scopedWriterGuard(ctx, [workspaceDir], {

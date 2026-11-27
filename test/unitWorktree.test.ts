@@ -9,6 +9,7 @@ import {
   defaultUnitWorktreeDir,
   ensureUnitWorktree,
   removeUnitWorktree,
+  pruneMergedUnitWorktrees,
 } from "../src/build/unitWorktree.ts";
 import { branchExists, isDirty, isLinkedWorktree, listWorktrees } from "../src/util/git.ts";
 import { Paths } from "../src/paths.ts";
@@ -486,6 +487,188 @@ describe("removeUnitWorktree — WIP-safe teardown", () => {
       expect(ctx.store.data.build.unitWorktrees!.u1).toBeDefined(); // untouched
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sec-c: removal re-derives ownership — a tampered state.json registry record is refused", () => {
+  /** A repo with two genuine unit worktrees (u1, u2), a merged non-sparra branch `victim-merged`, a
+   *  merged `sparra/other` branch, and an unrelated linked worktree `victim-wt` on `victim-wt`. */
+  async function fixture() {
+    const repo = makeRepo();
+    const ctx = await makeCtx(repo);
+    const u1 = await ensureUnitWorktree(ctx, "u1", repo);
+    const u2 = await ensureUnitWorktree(ctx, "u2", repo);
+    g(repo, ["branch", "victim-merged"]);
+    g(repo, ["branch", "sparra/other"]);
+    const victimWt = `${repo}-victim-wt`;
+    g(repo, ["worktree", "add", "-q", "-b", "victim-wt", victimWt]);
+    const genuine = { ...ctx.store.data.build.unitWorktrees!.u1! };
+    // A real OTHER repo whose name-derived `-unit-u1` sibling exists — but as a linked worktree of the
+    // MAIN repo (on `victim-foreign`), so `git -C <otherRepo> worktree list` does not contain it.
+    const otherRepo = makeRepo();
+    const foreignWt = defaultUnitWorktreeDir(otherRepo, "u1");
+    g(repo, ["worktree", "add", "-q", "-b", "victim-foreign", foreignWt]);
+    const notARepo = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-unitwt-plain-"));
+    const state = () => ({
+      worktrees: listWorktrees(repo).map((w) => `${real(w.path)}@${w.branch}`).sort(),
+      branches: g(repo, ["branch", "--format=%(refname:short)"]).split("\n").filter(Boolean).sort(),
+    });
+    const cleanup = () => {
+      for (const d of [u1.dir, u2.dir, victimWt, foreignWt, otherRepo, notARepo, repo]) fs.rmSync(d, { recursive: true, force: true });
+    };
+    return { repo, ctx, u1, u2, victimWt, genuine, otherRepo, foreignWt, notARepo, state, cleanup };
+  }
+
+  type Fx = Awaited<ReturnType<typeof fixture>>;
+  const tampers: Array<[string, (f: Fx) => { dir: string; branch: string; src: string }, RegExp]> = [
+    ["dir → another linked worktree (u2's)", (f) => ({ ...f.genuine, dir: f.u2.dir }), /dir .* is not the name-derived/],
+    ["dir+branch → an unrelated linked worktree", (f) => ({ ...f.genuine, dir: f.victimWt, branch: "victim-wt" }), /branch "victim-wt" is not the name-derived sparra\/u1/],
+    ["branch → a non-sparra merged branch", (f) => ({ ...f.genuine, branch: "victim-merged" }), /branch "victim-merged" is not the name-derived sparra\/u1/],
+    ["branch → a DIFFERENT sparra/ branch (prefix-only check would pass)", (f) => ({ ...f.genuine, branch: "sparra/other" }), /branch "sparra\/other" is not the name-derived sparra\/u1/],
+    // A src that isn't ctx.root is no longer refused on that ground alone (a run_role `workspace`
+    // override is legitimate) — it is refused because git ground truth does not back it.
+    ["src → another repo whose worktree list does not contain the dir", (f) => ({ ...f.genuine, src: f.otherRepo, dir: f.foreignWt }), /git does not list .* as a linked worktree of/],
+    ["src → another repo, dir still ours (not that src's derived sibling)", (f) => ({ ...f.genuine, src: f.otherRepo }), /dir .* is not the name-derived/],
+    ["src → not a git repository", (f) => ({ ...f.genuine, src: f.notARepo, dir: defaultUnitWorktreeDir(f.notARepo, "u1") }), /src .* is not the top level of a git repository/],
+    ["src → a subdir of the repo (not its top level)", (f) => ({ ...f.genuine, src: path.join(f.repo, ".sparra") }), /src .* is not the top level of a git repository/],
+    ["dir → not the name-derived sibling", (f) => ({ ...f.genuine, dir: path.join(f.repo, "..", "elsewhere-u1") }), /dir .* is not the name-derived/],
+  ];
+
+  for (const [label, tamper, why] of tampers) {
+    it(`refuses (removeUnitWorktree force + prune --yes), touching nothing: ${label}`, { timeout: 40_000 }, async () => {
+      const f = await fixture();
+      try {
+        const before = f.state();
+        f.ctx.store.data.build.unitWorktrees!.u1 = tamper(f);
+        await f.ctx.store.save();
+
+        const rm = await removeUnitWorktree(f.ctx, "u1", { force: true });
+        expect(rm.ok).toBe(false);
+        expect(rm.message).toMatch(/refusing to remove unit worktree "u1"/);
+        expect(rm.message).toMatch(why);
+        expect(rm.removedDir).toBeUndefined();
+        expect(f.state()).toEqual(before);
+        expect(f.ctx.store.data.build.unitWorktrees!.u1).toBeDefined(); // registration kept for the human
+
+        const u2Real = real(f.u2.dir);
+        const pr = await pruneMergedUnitWorktrees(f.ctx, { yes: true });
+        expect(pr.removed).not.toContain("u1");
+        expect(pr.failed.map((x) => x.name)).toContain("u1");
+        expect(pr.failed.find((x) => x.name === "u1")!.message).toMatch(why);
+        // The genuine, merged u2 is still pruned — the refusal is per-record, not a global stop.
+        expect(pr.removed).toEqual(["u2"]);
+        const after = f.state();
+        expect(after.worktrees).toEqual(before.worktrees.filter((w) => !w.startsWith(`${u2Real}@`)));
+        expect(after.branches).toEqual(before.branches.filter((b) => b !== "sparra/u2"));
+        expect(fs.existsSync(f.u1.dir)).toBe(true);
+        expect(fs.existsSync(f.victimWt)).toBe(true);
+      } finally {
+        f.cleanup();
+      }
+    });
+  }
+
+  it("a registry NAME that is not a valid unit-worktree name is refused", GIT_IT, async () => {
+    const f = await fixture();
+    try {
+      const before = f.state();
+      f.ctx.store.data.build.unitWorktrees!["../victim"] = { ...f.genuine };
+      const rm = await removeUnitWorktree(f.ctx, "../victim", { force: true });
+      expect(rm.ok).toBe(false);
+      expect(rm.message).toMatch(/registry name is invalid/);
+      expect(f.state()).toEqual(before);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("an ALTERNATE-workspace unit worktree (run_role `workspace` override ≠ ctx.root) round-trips: create → remove force / merged → prune", { timeout: 60_000 }, async () => {
+    const repo = makeRepo();
+    const alt = makeRepo(); // a separate checkout handed in as the workspace
+    const altWt = `${repo}-altwt`; // and a linked worktree of ctx.root used as the workspace
+    const made: string[] = [];
+    try {
+      g(repo, ["worktree", "add", "-q", "-b", "alt-base", altWt]);
+      const ctx = await makeCtx(repo);
+      for (const [name, src] of [["a1", alt], ["a2", alt], ["a3", alt], ["a4", altWt]] as const) {
+        const wt = await ensureUnitWorktree(ctx, name, src);
+        made.push(wt.dir);
+        expect(real(wt.dir)).toBe(real(defaultUnitWorktreeDir(src, name)));
+      }
+      // force (dirty + unmerged)
+      const a1 = ctx.store.data.build.unitWorktrees!.a1!;
+      fs.writeFileSync(path.join(a1.dir, "f.txt"), "x\n");
+      g(a1.dir, ["add", "-A"]);
+      g(a1.dir, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "f"]);
+      fs.writeFileSync(path.join(a1.dir, "dirty.txt"), "y\n");
+      const forced = await removeUnitWorktree(ctx, "a1", { force: true });
+      expect(forced.ok).toBe(true);
+      expect(fs.existsSync(a1.dir)).toBe(false);
+      expect(branchExists(alt, "sparra/a1")).toBe(false);
+      // merged (default, no force)
+      const a2 = ctx.store.data.build.unitWorktrees!.a2!;
+      const merged = await removeUnitWorktree(ctx, "a2");
+      expect(merged.ok).toBe(true);
+      expect(fs.existsSync(a2.dir)).toBe(false);
+      expect(branchExists(alt, "sparra/a2")).toBe(false);
+      // prune --yes sweeps the remaining merged alternate-workspace trees (incl. one cut from a linked worktree)
+      const dry = await pruneMergedUnitWorktrees(ctx, {});
+      expect(dry.failed).toEqual([]);
+      expect(dry.candidates.sort()).toEqual(["a3", "a4"]);
+      const pr = await pruneMergedUnitWorktrees(ctx, { yes: true });
+      expect(pr.failed).toEqual([]);
+      expect(pr.removed.sort()).toEqual(["a3", "a4"]);
+      for (const d of made) expect(fs.existsSync(d)).toBe(false);
+      expect(branchExists(alt, "sparra/a3")).toBe(false);
+      expect(branchExists(repo, "sparra/a4")).toBe(false);
+      expect(ctx.store.data.build.unitWorktrees).toEqual({});
+      expect(fs.existsSync(altWt)).toBe(true); // the workspace itself is never touched
+      expect(branchExists(repo, "alt-base")).toBe(true);
+    } finally {
+      for (const d of [...made, altWt, alt, repo]) fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it("a genuine record whose tree is ALREADY gone (dir absent, git no longer lists it) only drops the registration", GIT_IT, async () => {
+    const f = await fixture();
+    try {
+      g(f.repo, ["worktree", "remove", "--force", f.u1.dir]); // interrupted teardown: tree gone, branch lives
+      const branchesBefore = f.state().branches;
+      const pr = await pruneMergedUnitWorktrees(f.ctx, {});
+      expect(pr.kept.find((k) => k.name === "u1")!.reason).toMatch(/already gone/);
+      const rm = await removeUnitWorktree(f.ctx, "u1");
+      expect(rm.ok).toBe(true);
+      expect(rm.message).toMatch(/dropped its registration only/);
+      expect(f.ctx.store.data.build.unitWorktrees!.u1).toBeUndefined();
+      expect(f.state().branches).toEqual(branchesBefore); // sparra/u1 left untouched
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a GENUINE record from ensureUnitWorktree is still removed — merged (default) and force", { timeout: 40_000 }, async () => {
+    const f = await fixture();
+    try {
+      const merged = await removeUnitWorktree(f.ctx, "u1");
+      expect(merged.ok).toBe(true);
+      expect(fs.existsSync(f.u1.dir)).toBe(false);
+      expect(branchExists(f.repo, "sparra/u1")).toBe(false);
+      // force on an unmerged, dirty genuine tree
+      fs.writeFileSync(path.join(f.u2.dir, "f.txt"), "x\n");
+      g(f.u2.dir, ["add", "-A"]);
+      g(f.u2.dir, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "f"]);
+      fs.writeFileSync(path.join(f.u2.dir, "dirty.txt"), "y\n");
+      const forced = await removeUnitWorktree(f.ctx, "u2", { force: true });
+      expect(forced.ok).toBe(true);
+      expect(fs.existsSync(f.u2.dir)).toBe(false);
+      expect(branchExists(f.repo, "sparra/u2")).toBe(false);
+      // the unrelated worktree and branches are untouched throughout
+      expect(fs.existsSync(f.victimWt)).toBe(true);
+      expect(branchExists(f.repo, "victim-merged")).toBe(true);
+      expect(branchExists(f.repo, "sparra/other")).toBe(true);
+    } finally {
+      f.cleanup();
     }
   });
 });

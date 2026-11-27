@@ -9,6 +9,13 @@ export function isGitRepo(root: string): boolean {
   return exists(path.join(root, ".git"));
 }
 
+/** The git top level of `dir` (`git rev-parse --show-toplevel`), or null when it is not inside a work tree. */
+export function gitToplevel(dir: string): string | null {
+  const r = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8" });
+  const top = r.status === 0 ? String(r.stdout).trim() : "";
+  return top || null;
+}
+
 function git(root: string, args: string[]): { ok: boolean; out: string } {
   const r = spawnSync("git", args, { cwd: root, encoding: "utf8" });
   return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };

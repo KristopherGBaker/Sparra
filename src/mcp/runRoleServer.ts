@@ -270,7 +270,8 @@ export async function startRunRoleServer(root: string): Promise<void> {
     (process.stderr.write as (...a: unknown[]) => boolean)(chunk, enc, cb)) as typeof process.stdout.write;
 
   // Delete role scratch folders (sprj-*) orphaned by a crashed or killed earlier run. Fire-and-forget:
-  // it never blocks the handshake, and it never touches a folder whose owner pid is still running.
+  // it never blocks the handshake, and it never touches a folder whose owner pid is still running or
+  // a `foreign` one this uid can't prove it owns (a symlink, another uid's dir or owner file).
   loadCtxForRole(root, { deferAutoProbe: true })
     .then((ctx) => startupScratchSweep(ctx.config.scratch, { log: (m) => process.stderr.write(`sparra-run: ${m}\n`) }))
     .catch(() => {});
@@ -425,7 +426,9 @@ export async function startRunRoleServer(root: string): Promise<void> {
     "Tear down a PERSISTENT per-unit generator worktree created via run_role's `unitWorktree` (on accept/abandon). " +
       "Call it right after a unit is accepted and merged — each unit worktree holds a full build (10+ GB). " +
       "By DEFAULT refuses a dirty tree (uncommitted WIP) and a branch not merged into the default branch, the source checkout's HEAD, or `into` — pass `force: true` to override each. " +
-      "An unknown name lists the known ones. Removes the worktree, deletes its `sparra/<name>` branch, and drops the registry entry.",
+      "An unknown name lists the known ones. Always refuses (even with `force`, touching nothing) a registry record that does not re-derive from its name and git: " +
+      "branch exactly `sparra/<name>`, a source that is a real git repo's top level, the dir that source's name-derived sibling, and that source's git listing the dir as a linked worktree on that branch. " +
+      "Removes the worktree, deletes its `sparra/<name>` branch, and drops the registry entry.",
     {
       name: z.string().describe("The unitWorktree name to dispose of."),
       force: z.boolean().optional().describe("Override the dirty-tree and unmerged-branch refusals (force-remove + `branch -D`)."),

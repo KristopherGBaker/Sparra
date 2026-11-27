@@ -348,6 +348,30 @@ describe("cmdBuild — attempt ledger", () => {
   });
 });
 
+describe("sec-c: buildAttemptLedgerPath containment", () => {
+  it("returns the same path for safe ids and throws for an id that would leave .sparra/runs", () => {
+    const paths = new Paths("/tmp/proj");
+    expect(buildAttemptLedgerPath(paths, "build-x", "item-001")).toBe(path.join(paths.runs, "build-x", "item-001", ATTEMPT_LEDGER_BASENAME));
+    for (const bad of ["../../x", "..", ".", "a/b", ""]) {
+      expect(() => buildAttemptLedgerPath(paths, "build-x", bad)).toThrow(/refusing a path outside/);
+    }
+    expect(() => buildAttemptLedgerPath(paths, "../..", "item-001")).toThrow(/refusing a path outside/);
+  });
+
+  it("cmdStatus --attempts skips a tampered (unsafe) state.json item key instead of throwing", async () => {
+    const { ctx } = await makeCtx({});
+    ctx.store.data.build.runId = "run-x";
+    ctx.store.data.build.items = { "../../x": { status: "failed", round: 1, pivots: 0, criterionFailStreak: {} } };
+    const orig = process.stdout.write;
+    (process.stdout as unknown as { write: (c: string) => boolean }).write = () => true;
+    try {
+      expect(() => cmdStatus(ctx, { attempts: true })).not.toThrow();
+    } finally {
+      process.stdout.write = orig;
+    }
+  });
+});
+
 // ─────────────────────────── status surfacing (A11) ───────────────────────────
 describe("cmdStatus --attempts", () => {
   it("dumps per-round lines only with --attempts; flagless stays compact", async () => {

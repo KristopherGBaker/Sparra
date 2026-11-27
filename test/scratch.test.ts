@@ -228,6 +228,119 @@ describe("orphan detection — never touches a live run's folder", () => {
   });
 });
 
+describe("sec-c: ownership — a planted sprj-* entry in the shared tmp is foreign, never deleted", () => {
+  const OTHER_UID = 4242;
+  function plantDead(name: string): string {
+    const dir = path.join(base, name);
+    fs.mkdirSync(path.join(dir, "tmp"), { recursive: true });
+    fs.writeFileSync(path.join(dir, SCRATCH_OWNER_FILE), JSON.stringify({ pid: 999_999, host: os.hostname(), createdAt: "x" }));
+    return dir;
+  }
+  /** Real lstat, with the uid of the named paths rewritten (the injectable stat/uid seam). */
+  function lstatWithUids(foreignUid: Set<string>) {
+    return (p: string) => {
+      const st = fs.lstatSync(p);
+      return {
+        uid: foreignUid.has(p) ? OTHER_UID : st.uid,
+        isDirectory: () => st.isDirectory(),
+        isFile: () => st.isFile(),
+        isSymbolicLink: () => st.isSymbolicLink(),
+      };
+    };
+  }
+
+  function fixture() {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-scratch-victim-"));
+    fs.writeFileSync(path.join(outside, "keep.txt"), "victim\n");
+    const otherUidDir = plantDead("sprj-f0000001");
+    const linkedOwner = plantDead("sprj-f0000002");
+    fs.rmSync(path.join(linkedOwner, SCRATCH_OWNER_FILE));
+    const ownerTarget = path.join(outside, "owner.json");
+    fs.writeFileSync(ownerTarget, JSON.stringify({ pid: 999_999, host: os.hostname(), createdAt: "x" }));
+    fs.symlinkSync(ownerTarget, path.join(linkedOwner, SCRATCH_OWNER_FILE));
+    const otherUidOwner = plantDead("sprj-f0000003");
+    const linkDir = path.join(base, "sprj-f0000004");
+    fs.symlinkSync(outside, linkDir);
+    const ownOrphan = plantDead("sprj-f0000005");
+    const live = plantDead("sprj-f0000006");
+    fs.writeFileSync(path.join(live, SCRATCH_OWNER_FILE), JSON.stringify({ pid: process.pid, host: os.hostname(), createdAt: "x" }));
+    const opts = {
+      baseDir: base,
+      uid: process.getuid?.() ?? 0,
+      lstat: lstatWithUids(new Set([otherUidDir, path.join(otherUidOwner, SCRATCH_OWNER_FILE)])),
+    };
+    return { outside, otherUidDir, linkedOwner, otherUidOwner, linkDir, ownOrphan, live, opts };
+  }
+
+  it("scanScratch classifies other-uid dir / symlinked owner file / other-uid owner file / symlinked dir as foreign", () => {
+    const f = fixture();
+    try {
+      const byDir = Object.fromEntries(scanScratch(f.opts).map((e) => [e.dir, e]));
+      expect(byDir[f.otherUidDir]!.state).toBe("foreign");
+      expect(byDir[f.otherUidDir]!.reason).toMatch(/uid 4242/);
+      expect(byDir[f.linkedOwner]!.state).toBe("foreign");
+      expect(byDir[f.linkedOwner]!.reason).toMatch(/owner file is a symlink/);
+      expect(byDir[f.otherUidOwner]!.state).toBe("foreign");
+      expect(byDir[f.otherUidOwner]!.reason).toMatch(/owner file owned by uid 4242/);
+      expect(byDir[f.linkDir]!.state).toBe("foreign");
+      expect(byDir[f.linkDir]!.reason).toMatch(/symlink/);
+      expect(byDir[f.ownOrphan]!.state).toBe("orphan");
+      expect(byDir[f.live]!.state).toBe("live");
+    } finally {
+      fs.rmSync(f.outside, { recursive: true, force: true });
+    }
+  });
+
+  it("sweepOrphanScratch deletes only the real own-uid orphan; foreign entries and their targets survive", async () => {
+    const f = fixture();
+    try {
+      const r = await sweepOrphanScratch(f.opts);
+      expect(r.removed).toEqual([f.ownOrphan]);
+      for (const d of [f.otherUidDir, f.linkedOwner, f.otherUidOwner, f.live]) expect(fs.existsSync(d)).toBe(true);
+      expect(fs.lstatSync(f.linkDir).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(path.join(f.outside, "keep.txt"), "utf8")).toBe("victim\n");
+      expect(fs.existsSync(path.join(f.outside, "owner.json"))).toBe(true);
+    } finally {
+      fs.rmSync(f.outside, { recursive: true, force: true });
+    }
+  });
+
+  it("cmdGc --yes over a real temp base deletes only the own-uid orphan and reports foreign rows", () => {
+    const f = fixture();
+    try {
+      const r = cmdGc(defaultConfig(), { yes: true, json: true }, { scanOpts: f.opts, out: () => {} });
+      expect(r.removed).toEqual([f.ownOrphan]);
+      const states = Object.fromEntries(r.rows.map((x) => [x.dir, x.state]));
+      expect(states[f.otherUidDir]).toBe("foreign");
+      expect(states[f.linkedOwner]).toBe("foreign");
+      expect(states[f.otherUidOwner]).toBe("foreign");
+      expect(states[f.linkDir]).toBe("foreign");
+      expect(states[f.live]).toBe("live");
+      for (const d of [f.otherUidDir, f.linkedOwner, f.otherUidOwner, f.live]) expect(fs.existsSync(d)).toBe(true);
+      expect(fs.lstatSync(f.linkDir).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(path.join(f.outside, "keep.txt"), "utf8")).toBe("victim\n");
+    } finally {
+      fs.rmSync(f.outside, { recursive: true, force: true });
+    }
+  });
+
+  it("without the seam, a real own-uid orphan is still an orphan (the default uid/lstat path)", () => {
+    const dead = plantDead("sprj-f0000007");
+    expect(classifyScratch(dead, { isAlive: () => false }).state).toBe("orphan");
+  });
+
+  it("createScratch makes the root mode 0700, even under a permissive umask", () => {
+    const prior = process.umask(0o000);
+    try {
+      const dir = createScratch(base);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      releaseScratch(dir);
+    } finally {
+      process.umask(prior);
+    }
+  });
+});
+
 describe("sparra gc", () => {
   const rows = [
     { dir: "/t/sprj-aaaaaaaa", state: "orphan" as const, reason: "owner pid 9 is gone", idleMs: 0 },
@@ -359,43 +472,70 @@ describe("disk-space preflight", () => {
 });
 
 describe("worktree prune --merged", () => {
-  function ctxWith(units: Record<string, { dir: string; branch: string; src: string }>) {
-    return { store: { data: { build: { unitWorktrees: units } }, save: async () => {} } } as never;
+  // sec-c: these records used to be arbitrary paths with no ctx.root — prune trusted them as deletion
+  // targets. They are now name-derived records under a root, with git ground truth (listWorktreesFn)
+  // and an identity realpath injected, so they pass the ownership check like a real registry would.
+  function ctxWith(root: string, units: Record<string, { dir: string; branch: string; src: string }>) {
+    return { root, store: { data: { build: { unitWorktrees: units } }, save: async () => {} } } as never;
   }
+  const rec = (root: string, name: string) => ({ dir: `${root}-unit-${name}`, branch: `sparra/${name}`, src: root });
+  const gitTruth = (root: string, names: string[]) => ({
+    realpathFn: (p: string) => p,
+    gitToplevelFn: (p: string) => p,
+    listWorktreesFn: () => [{ path: root, branch: "main" }, ...names.map((n) => ({ path: `${root}-unit-${n}`, branch: `sparra/${n}` }))],
+  });
 
   it("dry-run lists clean merged units and keeps dirty/unmerged ones; --yes removes only the candidates", async () => {
-    const units = {
-      merged: { dir: "/w/merged", branch: "sparra/merged", src: "/w/int" },
-      dirty: { dir: "/w/dirty", branch: "sparra/dirty", src: "/w/int" },
-      open: { dir: "/w/open", branch: "sparra/open", src: "/w/int" },
-    };
+    const units = { merged: rec("/w/int", "merged"), dirty: rec("/w/int", "dirty"), open: rec("/w/int", "open") };
     const removedDirs: string[] = [];
     const deps = {
-      isDirtyFn: (d: string) => d === "/w/dirty",
+      ...gitTruth("/w/int", ["merged", "dirty", "open"]),
+      isDirtyFn: (d: string) => d === "/w/int-unit-dirty",
       defaultBranchFn: () => "main",
       // merged into the integration checkout's HEAD, not into main
       isBranchMergedFn: (_s: string, b: string, t: string) => b === "sparra/merged" && t === "HEAD",
       removeWorktreeFn: (_s: string, d: string) => (removedDirs.push(d), { ok: true, out: "" }),
       deleteBranchFn: () => ({ ok: true, out: "" }),
     } as never;
-    const ctx = ctxWith({ ...units });
+    const ctx = ctxWith("/w/int", { ...units });
     const dry = await pruneMergedUnitWorktrees(ctx, {}, deps);
     expect(dry.candidates).toEqual(["merged"]);
     expect(dry.kept.map((k) => k.name).sort()).toEqual(["dirty", "open"]);
     expect(removedDirs).toEqual([]);
     const done = await pruneMergedUnitWorktrees(ctx, { yes: true }, deps);
     expect(done.removed).toEqual(["merged"]);
-    expect(removedDirs).toEqual(["/w/merged"]);
+    expect(removedDirs).toEqual(["/w/int-unit-merged"]);
   });
 
   it("--into names the merge target explicitly", async () => {
     const targets: string[] = [];
     const deps = {
+      ...gitTruth("/w", ["u"]),
       isDirtyFn: () => false,
       defaultBranchFn: () => "main",
       isBranchMergedFn: (_s: string, _b: string, t: string) => (targets.push(t), false),
     } as never;
-    await pruneMergedUnitWorktrees(ctxWith({ u: { dir: "/w/u", branch: "sparra/u", src: "/w" } }), { into: "integration" }, deps);
+    await pruneMergedUnitWorktrees(ctxWith("/w", { u: rec("/w", "u") }), { into: "integration" }, deps);
     expect(targets).toEqual(["integration"]);
+  });
+
+  it("a record that fails the ownership check is reported failed and never probed or removed (dry-run too)", async () => {
+    const probed: string[] = [];
+    const deps = {
+      ...gitTruth("/w", ["u"]),
+      isDirtyFn: (d: string) => (probed.push(d), false),
+      defaultBranchFn: () => "main",
+      isBranchMergedFn: () => true,
+      removeWorktreeFn: (_s: string, d: string) => (probed.push(`rm ${d}`), { ok: true, out: "" }),
+      deleteBranchFn: (_s: string, b: string) => (probed.push(`del ${b}`), { ok: true, out: "" }),
+    } as never;
+    const ctx = ctxWith("/w", { u: { ...rec("/w", "u"), branch: "victim-merged" } });
+    for (const yes of [false, true]) {
+      const r = await pruneMergedUnitWorktrees(ctx, { yes }, deps);
+      expect(r.candidates).toEqual([]);
+      expect(r.failed.map((f) => f.name)).toEqual(["u"]);
+      expect(r.failed[0]!.message).toMatch(/refusing to remove unit worktree "u".*not the name-derived sparra\/u/);
+    }
+    expect(probed).toEqual([]);
   });
 });

@@ -174,7 +174,11 @@ than silent — see `wipGapWarning` below. The result surfaces `unitWorktree: { 
 so the conductor knows where the WIP lives; tear it down explicitly on accept/abandon with the
 `remove_unit_worktree` MCP tool or `sparra role rm-worktree --name <name> [--force]` (WIP-safe —
 refuses a dirty tree / unmerged branch unless forced; "merged" means into the default branch, the
-source checkout's HEAD, or the `into` / `--into` branch). Do it right after the merge — each unit tree
+source checkout's HEAD, or the `into` / `--into` branch; and it removes nothing — even with `force` —
+unless the registry record re-derives from the name and git: branch exactly `sparra/<name>`, source a
+real git repo's top level (the project root or the `workspace` override), dir that source's
+name-derived sibling, listed by that source's git as a linked worktree on that branch —
+see [phases](phases.md)). Do it right after the merge — each unit tree
 holds a full build — or sweep all of them with `sparra worktree prune --merged [--into <ref>] --yes`.
 Each role session's `sprj-*` scratch (its `TMPDIR`) is deleted when the session ends; see
 [configuration](configuration.md#role-scratch--disk-space-scratch-disk). The envelope's `endReason`

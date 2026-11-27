@@ -30,9 +30,10 @@ export interface RoleConfig {
    * ignores it). Unset → "workspace-write" (the default — writes scoped to the work tree, no
    * network). "danger-full-access" lifts the sandbox so a Codex generator can run native
    * toolchains the default Seatbelt profile blocks (e.g. `xcodebuild`). Read-only roles ignore
-   * this (they are always read-only). "danger-full-access" is honored ONLY when the build runs
-   * on a git worktree/branch boundary; on an in-place/greenfield-no-git run it is downgraded to
-   * "workspace-write" with a loud warning (the worktree is the only safety boundary).
+   * this (they are always read-only). "danger-full-access" is honored ONLY when the writer's own
+   * workspace is a separate git worktree (the build worktree, or a role-run's linked/unit worktree);
+   * otherwise (in-place, main checkout, greenfield-no-git, a stale `build.branch`) it is downgraded
+   * to "workspace-write" with a loud warning (the worktree is the only safety boundary).
    */
   sandbox?: "workspace-write" | "danger-full-access";
   /**
