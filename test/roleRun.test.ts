@@ -12,6 +12,10 @@ import { mergedBuildEnv } from "../src/build/env.ts";
 import { RE_CRITIQUE_INSTRUCTION, ACCEPTED_BLOCKING_INSTRUCTION, RETIRED_HOLDOUT_INSTRUCTION } from "../src/build/contract.ts";
 import { holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "../src/build/holdout.ts";
 import type { Exerciser } from "../src/sdk/exercise.ts";
+import { renderPatchFeedback } from "../src/build/feedback.ts";
+import { buildRunRolePayload } from "../src/mcp/runRoleServer.ts";
+import { assertionKey } from "../src/build/assertionId.ts";
+import { updateAssertionStreaks } from "../src/build/pivot.ts";
 import type { IntegrityDeps } from "../src/build/integrity.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
@@ -4082,5 +4086,191 @@ describe("unitWorktreeWipGap — the generator's tree vs the judge's snapshot", 
       unitWorktreeWipGap({ srcWip: wip, src, worktreeDir: wt, text: "Tests/Fixtures/response.json", existsFn: () => true })
     ).toEqual([]);
     expect(unitWorktreeWipGap({ srcWip: wip, src, worktreeDir: wt, text: "", existsFn: () => false })).toEqual([]);
+  });
+});
+
+// ─────────────── sec-b: bounded/redacted assertion ids, system-prompt wall, per-attempt Codex warning ───────────────
+describe("sec-b holdout wall", () => {
+  const L = HOLDOUT_LINE;
+  const verdictJson = (assertions: unknown[], unrun: unknown[] = []) =>
+    "```json\n" +
+    JSON.stringify({
+      assertions,
+      unrunAssertionIds: unrun,
+      scores: { design: 50, originality: 50, craft: 50, functionality: 50 },
+      verdict: "fail",
+      blocking: [],
+      notes: "n",
+    }) +
+    "\n```";
+  // Every prefix of L from 12 chars up: none may survive anywhere the id is rendered.
+  const noFragment = (text: string) => {
+    for (let k = 12; k <= L.length; k += 4) expect(text).not.toContain(L.slice(0, k));
+  };
+
+  it("a holdout-fragment id never reaches feedback, the persisted verdict or the MCP failedAssertions; it becomes its 1-based index", async () => {
+    const { ctx, dir } = await makeCtx();
+    const badId = "H4 :: " + L.slice(0, 40);
+    const rec = recorder(verdictJson([{ id: 1, pass: true, evidence: "ok" }, { id: badId, pass: false, evidence: "it failed" }]));
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    const failed = r.verdict!.assertions.find((a) => !a.pass)!;
+    expect(failed.id).toBe(2);
+    const feedback = renderPatchFeedback(r.verdict!);
+    expect(feedback).toContain("#2: it failed");
+    noFragment(feedback);
+    noFragment(fs.readFileSync(r.verdictPath!, "utf8"));
+    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold) as { failedAssertions: { id: unknown }[] };
+    expect(payload.failedAssertions.map((a) => a.id)).toEqual([2]);
+    noFragment(JSON.stringify(payload));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("safe ids survive end to end; long / spaced / colon ids fall back to the index (un-run refs follow them)", async () => {
+    const { ctx, dir } = await makeCtx();
+    const long = "x".repeat(33);
+    const rec = recorder(
+      verdictJson(
+        [
+          { id: 3, pass: false, evidence: "e3" },
+          { id: "6b", pass: false, evidence: "e6b" },
+          { id: "H4", pass: false, evidence: "eH4" },
+          { id: "A-12", pass: false, evidence: "eA12" },
+          { id: long, pass: false, evidence: "elong" },
+          { id: "has space", pass: false, evidence: "espace" },
+          { id: "a:b", pass: false, evidence: "ecolon" },
+        ],
+        ["a:b"]
+      )
+    );
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    const v = r.verdict!;
+    expect(v.assertions.map((a) => a.id)).toEqual([3, "6b", "H4", "A-12", 5, 6, 7]);
+    expect(v.unrunAssertionIds).toEqual([7]); // the unsafe un-run ref lands on its assertion's positional id
+    const feedback = renderPatchFeedback(v);
+    expect(feedback).toContain("#6b: e6b");
+    expect(feedback).toContain("#A-12: eA12");
+    expect(feedback).not.toContain(long);
+    expect(feedback).not.toContain("a:b");
+    expect(assertionKey(v.assertions[1]!.id)).toBe(assertionKey("6b"));
+    const streaks = updateAssertionStreaks({ assertionFailStreak: { "6b": 1 } } as any, v);
+    expect(streaks).toMatchObject({ "3": 1, "6b": 2, H4: 1, "A-12": 1, "5": 1, "6": 1 });
+    expect(streaks["7"]).toBeUndefined(); // un-run: no signal
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("fallback ids never collide with real ids: [1,'bad id',2] / ['2','bad id'] / several unsafe ids stay distinct in feedback, MCP and pivot streaks", async () => {
+    const cases: { raw: unknown[]; ids: unknown[] }[] = [
+      { raw: [1, "bad id", 2], ids: [1, 3, 2] },
+      { raw: ["2", "bad id"], ids: [2, 3] },
+      { raw: ["x y", 2, "a:b", 3, "z".repeat(33), "6b"], ids: [1, 2, 4, 3, 5, "6b"] },
+    ];
+    for (const { raw, ids } of cases) {
+      const { ctx, dir } = await makeCtx();
+      const rec = recorder(verdictJson(raw.map((id, i) => ({ id, pass: false, evidence: `ev${i}` }))));
+      const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+      const v = r.verdict!;
+      expect(v.assertions.map((a) => a.id)).toEqual(ids);
+      // Feedback: every failed assertion gets its OWN line under its own id.
+      const feedback = renderPatchFeedback(v);
+      v.assertions.forEach((a, i) => expect(feedback).toContain(`#${a.id}: ev${i}`));
+      // MCP payload: one failedAssertions entry per assertion, distinct ids.
+      const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold) as { failedAssertions: { id: unknown }[] };
+      expect(payload.failedAssertions.map((a) => a.id)).toEqual(ids);
+      // Pivot streaks: one key per assertion (no two collapse into one streak).
+      const streaks = updateAssertionStreaks({} as any, v);
+      expect(Object.keys(streaks).sort()).toEqual(ids.map(String).sort());
+      expect(Object.values(streaks).every((n) => n === 1)).toBe(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  for (const kind of ["generator", "reviewer", "contract-generator", "contract-evaluator"] as const) {
+    it(`role run ${kind}: a holdout-bearing on-disk prompt is refused before any session (sanitized)`, async () => {
+      const { ctx, dir } = await makeCtx();
+      fs.writeFileSync(ctx.paths.promptFile(kind), `You are ${kind}.\n${L}\n`);
+      const rec = recorder();
+      let msg = "";
+      try {
+        await runRole({ ctx, roleKind: kind, brief: "do the work", runSessionFn: rec.fn });
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toMatch(new RegExp(`Holdout content detected in the ${kind} system prompt`));
+      noFragment(msg);
+      expect(rec.calls).toHaveLength(0);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("role run evaluator: its system prompt is exempt (it may see the holdout)", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(ctx.paths.promptFile("evaluator"), `You are the evaluator.\n${L}\n`);
+    const rec = recorder();
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function warnLog(run: () => Promise<unknown>): Promise<string> {
+    const prior = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    let buf = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await run();
+    } finally {
+      spy.mockRestore();
+      if (prior === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+      else process.env.SPARRA_LOG_IN_TESTS = prior;
+    }
+    return buf;
+  }
+  const CODEX_WARNING = /holdout is reachable on disk for this Codex \(hooks-ignoring\) role/;
+  /** Claude attempt hits a limit; every other attempt succeeds. */
+  function limitedClaude() {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      const limited = (p.backend ?? "claude") === "claude";
+      return {
+        ok: !limited, subtype: limited ? "error" : "success", resultText: limited ? "" : "done", sessionId: "s",
+        costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+        ...(limited ? { limitHit: { kind: "usage", raw: "limited" } } : {}),
+      } as RunResult;
+    };
+    return { calls, fn };
+  }
+
+  it("a Claude forbid role that falls back to Codex in place warns for the Codex attempt", async () => {
+    const { ctx, dir } = await makeCtx(); // holdout present; in place (workspace = ctx.root)
+    ctx.config.roles.generator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const rec = limitedClaude();
+    const buf = await warnLog(() => runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn }));
+    expect(rec.calls.map((c) => c.backend ?? "claude")).toEqual(["claude", "codex"]);
+    expect(buf).toMatch(CODEX_WARNING);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the same fallback-configured role that never falls back emits no warning", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.generator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const rec = recorder();
+    const buf = await warnLog(() => runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn }));
+    expect(rec.calls).toHaveLength(1);
+    expect(buf).not.toMatch(/holdout is reachable/i);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a directly requested Codex forbid role still warns exactly once, with the unchanged message", async () => {
+    const { ctx, dir } = await makeCtx();
+    const buf = await warnLog(() => runRole({ ctx, roleKind: "reviewer", brief: "review", backend: "codex", runSessionFn: recorder().fn }));
+    expect(buf.match(/holdout is reachable/g)).toHaveLength(1);
+    expect(buf).toMatch(
+      /holdout is reachable on disk for this Codex \(hooks-ignoring\) role — the \.sparra read-scope exclusion can't cover the cwd-resident holdout, and Codex ignores the deny-hook\. The prompt-wall \(assertNoHoldoutLeak\) \+ verdict redaction are the only guarantees here\./
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

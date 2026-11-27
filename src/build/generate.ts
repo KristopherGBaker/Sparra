@@ -1,5 +1,5 @@
 import type { Ctx } from "../context.ts";
-import { fill, loadPrompt } from "../prompts.ts";
+import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import type { LimitHit } from "../sdk/backend.ts";
@@ -11,7 +11,7 @@ import { extractAllJson, extractJsonWhere } from "../util/extract.ts";
 import { readText } from "../util/io.ts";
 import { info, warn } from "../util/log.ts";
 import { readMemory, memorySection } from "../memory.ts";
-import { readHoldout, assertNoHoldoutLeak, makeHoldoutReadDecider } from "./holdout.ts";
+import { readHoldout, assertNoHoldoutLeak, loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { deviationPolicy, selfVerifyGuidance } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
@@ -89,7 +89,7 @@ export async function generateItem(args: {
   const role = args.role ?? ctx.config.roles.generator;
   const run = args.runSessionFn ?? runSession;
   const listChanges = args.changedFilesFn ?? changedFiles;
-  const system = fill(await loadPrompt(ctx.paths, "generator"), {
+  const system = fill(await loadForbidRolePrompt(ctx, "generator"), {
     MODE: ctx.store.data.mode,
     DEVIATION: ctx.config.deviation.strictness,
     DEVIATION_POLICY: deviationPolicy(ctx),

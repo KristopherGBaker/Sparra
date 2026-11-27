@@ -1,5 +1,5 @@
 import type { Ctx } from "../context.ts";
-import { fill, loadPrompt } from "../prompts.ts";
+import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { contractEvaluatorGuard, readOnlyGuard } from "../sdk/guard.ts";
@@ -7,7 +7,7 @@ import { holdoutFreeCwd } from "./readscope.ts";
 import { appendText, readText, writeText, exists } from "../util/io.ts";
 import { detail, info, ok, warn } from "../util/log.ts";
 import { readMemory, memorySection } from "../memory.ts";
-import { readHoldout, assertNoHoldoutLeak, makeHoldoutReadDecider, redactHoldout } from "./holdout.ts";
+import { readHoldout, assertNoHoldoutLeak, loadForbidRolePrompt, makeHoldoutReadDecider, redactHoldout } from "./holdout.ts";
 import { classifyExec, extractVerifyCommands, renderExecOutcome, runVerifyCommand, type CommandExecutor } from "./exec.ts";
 import { buildDropGuardReport, findUncitedDrops } from "./dropGuard.ts";
 import { contractModeClauses } from "./modeText.ts";
@@ -121,8 +121,8 @@ export async function negotiateContract(
     ASSERTION_MAX: String(ctx.config.contract.assertionMax),
     MODE_CLAUSES: contractModeClauses(ctx),
   };
-  const genSystem = fill(await loadPrompt(ctx.paths, "contract-generator"), vars);
-  const evalSystem = fill(await loadPrompt(ctx.paths, "contract-evaluator"), vars);
+  const genSystem = fill(await loadForbidRolePrompt(ctx, "contract-generator"), vars);
+  const evalSystem = fill(await loadForbidRolePrompt(ctx, "contract-evaluator"), vars);
 
   // KNOWN-limits block for the contract-evaluator. A no-OS-sandbox Claude backend gets no
   // sandbox-policy rows but still receives the KNOWN RUNNER LIMITS note (the vitest worker/reporter-RPC

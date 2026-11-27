@@ -7,6 +7,8 @@ import { parseVerdict, runRole } from "../src/build/roleRun.ts";
 import { renderPatchFeedback } from "../src/build/feedback.ts";
 import {
   redactAssertion,
+  redactAssertionId,
+  redactRawAssertionIds,
   structuredEvidenceFrom,
   structuredEvidenceLines,
   STRUCTURED_FIELD_MAX_CHARS,
@@ -286,5 +288,32 @@ describe("U6 persisted markdown + envelope", () => {
       "  expected: e",
       "  files: a, b",
     ]);
+  });
+});
+
+describe("assertion id redaction (sec-b defense in depth)", () => {
+  const H = "# Holdout\n\n- Exports-must-be-byte-identical-always\n- The second holdout check line is here\n";
+
+  it("redactAssertion replaces a string id that is, or is a ≥8-char fragment of, a holdout line — deterministically", () => {
+    const whole = redactAssertion({ id: "Exports-must-be-byte-identical-always", pass: false, evidence: "e" }, H).id;
+    const frag = redactAssertion({ id: "byte-identical", pass: false, evidence: "e" }, H).id;
+    expect(whole).toMatch(/^redacted-[0-9a-f]{8}$/);
+    expect(frag).toMatch(/^redacted-[0-9a-f]{8}$/);
+    expect(redactAssertionId("byte-identical", H)).toBe(frag); // same key everywhere it is referenced
+    expect(redactAssertion({ id: frag, pass: false, evidence: "e" }, H).id).toBe(frag); // idempotent
+  });
+
+  it("numbers and holdout-free short labels pass through", () => {
+    for (const id of [3, "6b", "H4", "A-12"]) expect(redactAssertion({ id, pass: false, evidence: "e" }, H).id).toBe(id);
+  });
+
+  it("redactRawAssertionIds scrubs every literal of an unsafe raw id (id field + un-run refs), leaving safe ids", () => {
+    const raw = JSON.stringify({ assertions: [{ id: "6b" }, { id: "H4 :: secret words" }, { id: 7 }], unrunAssertionIds: ["H4 :: secret words"] });
+    const out = redactRawAssertionIds(raw);
+    expect(out).not.toContain("secret words");
+    expect(out).toContain('"id":"6b"');
+    expect(out).toContain('"id":7');
+    expect(out.match(/\[redacted: unsafe id\]/g)).toHaveLength(2);
+    expect(redactRawAssertionIds("no json here")).toBe("no json here");
   });
 });

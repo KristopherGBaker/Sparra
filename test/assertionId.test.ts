@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds } from "../src/build/assertionId.ts";
+import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds, verdictAssertionIds } from "../src/build/assertionId.ts";
 import { diffClaims } from "../src/build/claims.ts";
+import type { AssertionId } from "../src/build/types.ts";
 
 describe("normalizeAssertionId", () => {
   it("integers and integer-literal strings → number", () => {
@@ -16,6 +17,53 @@ describe("normalizeAssertionId", () => {
     expect(normalizeAssertionId("9007199254740993")).toBe("9007199254740993");
     expect(normalizeAssertionId(" 9007199254740993 ")).toBe("9007199254740993");
     expect(normalizeAssertionId("-9007199254740993")).toBe("-9007199254740993");
+  });
+
+  it("short safe labels are kept; long / spaced / colon / punctuated ids fall back to the position (sec-b)", () => {
+    for (const ok of ["6b", "H4", "A-12", "R2.1", "x".repeat(32)]) expect(normalizeAssertionId(ok, 9)).toBe(ok);
+    for (const bad of ["x".repeat(33), "has space", "a:b", "H4 :: The export must", "#1", "a/b", "é1"]) {
+      expect(normalizeAssertionId(bad, 9)).toBe(9);
+      expect(normalizeAssertionId(bad)).toBe(0); // no position known → the historical unusable id
+    }
+    expect(normalizeAssertionId(3, 9)).toBe(3); // integers are never replaced
+  });
+
+  it("verdictAssertionIds: positional fallback per assertion, and un-run refs resolve to the same id", () => {
+    const { ids, resolve } = verdictAssertionIds([1, "6b", "bad id: secret text", undefined]);
+    expect(ids).toEqual([1, "6b", 3, 0]);
+    expect(resolve("bad id: secret text")).toBe(3);
+    expect(resolve(" bad id: secret text ")).toBe(3);
+    expect(resolve("6b")).toBe("6b");
+    expect(resolve("other unsafe ref")).toBe(0);
+    expect(normalizeUnrunIds(["bad id: secret text", "6b", "other unsafe ref"], resolve)).toEqual([3, "6b"]);
+  });
+
+  it("a fallback never collides with a kept id or another fallback (index when free, else the next unused integer)", () => {
+    const keys = (ids: AssertionId[]) => ids.map(assertionKey);
+    const distinct = (ids: AssertionId[]) => expect(assertionKeySet(ids).size).toBe(ids.length);
+
+    const a = verdictAssertionIds([1, "bad id", 2]).ids;
+    expect(a).toEqual([1, 3, 2]);
+    distinct(a);
+
+    const b = verdictAssertionIds(["2", "bad id"]).ids;
+    expect(b).toEqual([2, 3]); // "2" normalizes to 2, so index 2 is taken
+    distinct(b);
+
+    const c = verdictAssertionIds(["x y", 2, "a:b", 3, "z".repeat(33), "6b", "q r"]).ids;
+    expect(c).toEqual([1, 2, 4, 3, 5, "6b", 7]);
+    distinct(c);
+
+    const d = verdictAssertionIds(["p q", "r s", 1, 2]).ids; // both indices taken by kept ids
+    expect(d).toEqual([3, 4, 1, 2]);
+    distinct(d);
+    expect(keys(d)).toEqual(["3", "4", "1", "2"]);
+
+    // Deterministic: the same verdict always yields the same ids.
+    expect(verdictAssertionIds([1, "bad id", 2]).ids).toEqual(a);
+    // Un-run refs resolve to the collision-free fallback.
+    const { resolve } = verdictAssertionIds([1, "bad id", 2]);
+    expect(normalizeUnrunIds(["bad id"], resolve)).toEqual([3]);
   });
 
   it("other non-empty strings → trimmed string", () => {

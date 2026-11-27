@@ -16,7 +16,7 @@ import { newRunId, type Ctx } from "../context.ts";
 import type { AssertionId } from "../build/types.ts";
 import { formatRunStartAnnouncement } from "./announce.ts";
 import { makeOnRequestWritten } from "./decisionParked.ts";
-import { loadPrompt } from "../prompts.ts";
+import { loadForbidRolePrompt } from "../build/holdout.ts";
 import { mergedBuildEnv } from "../build/env.ts";
 import { runSession, type RunResult, type RunSessionParams } from "../sdk/session.ts";
 import { pullUpstream } from "../util/git.ts";
@@ -1413,7 +1413,7 @@ export interface UnitResumePlan {
  * policy at every judgment point); a supplied `deps.brain` is used as-is; otherwise one is built from
  * `deps.brainSessionFn` (real `runSession` by default) when `opts.brain` is set.
  */
-async function buildConductBrain(
+export async function buildConductBrain(
   ctx: Ctx,
   opts: ConductOptions,
   deps: ConductDeps,
@@ -1425,7 +1425,7 @@ async function buildConductBrain(
   return makeBrain({
     runSessionFn: deps.brainSessionFn ?? runSession,
     role: ctx.config.roles.conductor,
-    systemPrompt: await loadPrompt(ctx.paths, "conductor"),
+    systemPrompt: await loadForbidRolePrompt(ctx, "conductor"),
     cwd: runDir,
     traceDir: runDir,
     jsonReask: ctx.config.build.jsonReask,

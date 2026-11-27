@@ -602,7 +602,10 @@ as before); you now get **both**.
 - **Only the evaluator** ever sees holdout contents — they're injected into its prompt
   by the runner. Every other ("forbid") role's brief is checked with
   `assertNoHoldoutLeak` **before any backend call** (a leak throws a *sanitized* error —
-  no holdout text), and forbid roles are denied tool-reads of the holdout file **and the
+  no holdout text). So is its **system prompt**: every forbid role loads it through the one shared
+  `loadForbidRolePrompt` (`src/build/holdout.ts`), so an on-disk `.sparra/prompts/<role>.md`
+  carrying a holdout line (e.g. applied by `reflect --apply`) is refused the same way — the
+  evaluator's own prompt is exempt. Forbid roles are denied tool-reads of the holdout file **and the
   whole `.sparra/` dir** (which also holds the frozen holdout, verdicts, and evaluator
   traces) on the Claude backend, **and any holdout-bearing dir is excluded from a forbid
   role's granted read dirs** (`additionalDirectories`) on every backend — that means a
@@ -612,6 +615,14 @@ as before); you now get **both**.
 - **The evaluator may quote holdout** in its evidence/blocking/notes — so the runner
   **redacts** any verbatim holdout line from the verdict before it reaches the conductor
   (the `--out` file and the MCP payload). The conductor never receives holdout text.
+- **Assertion ids are bounded, not trusted.** The evaluator authors each `id`, and it is rendered
+  as `#<id>:` into generator feedback, verdict files, the attempt ledger, stop reports and the MCP
+  `failedAssertions`. Only integers and short labels matching `/^[A-Za-z0-9._-]{1,32}$/` (`6b`, `H4`,
+  `A-12`) are kept; any other id (too long, spaces, `:`…) is replaced at parse time by a
+  **collision-free positional id** — the assertion's 1-based index when no other id in the verdict
+  uses it, else the next unused integer (so `[1, "bad id", 2]` → `[1, 3, 2]`) — un-run references follow it, and the raw output in the persisted verdict
+  has that literal scrubbed. As defense in depth a kept string id that contains or is a fragment of a
+  holdout line is replaced by a deterministic `redacted-<hash>` label (`redactAssertionId`).
 - **Structured evidence in `failedAssertions`.** Each envelope `failedAssertions` element carries
   `id`, `pass`, `evidence` and — when the evaluator supplied them — the optional `expected`,
   `actual`, `repro` (exact command/steps) and `files` (`path:line` strings) fields. Each assertion
@@ -646,7 +657,10 @@ The on-disk read surface is **shrunk**, not eliminated. Stated honestly:
   run is **in-place** (`workspace === ctx.root`) the holdout under `.sparra` sits inside the
   role's own cwd — which can't be excluded (it *is* the cwd) and Codex's sandbox allows
   reading it. Sparra emits a **loud warning** in that case (it does not hard-refuse — that
-  would break legitimate in-place Codex runs); the prompt-wall + verdict redaction remain
+  would break legitimate in-place Codex runs). The warning is judged **per attempt** on the
+  backend that attempt actually runs (`capabilities.hooks === false`), so a Claude forbid role
+  that **falls back** to Codex on a provider limit warns for the Codex attempt exactly like a
+  directly requested Codex role; the prompt-wall + verdict redaction remain
   the guarantee. To fully close it for Codex, keep the holdout outside the workspace, or run
   forbid roles on Claude.
 
@@ -700,9 +714,10 @@ evaluator to the same model family as the generator silently degrades the advers
 - **Codex forbid roles**: Codex ignores Claude hooks, so the on-disk `.sparra/` read-deny
   doesn't apply. The `.sparra` read-scope exclusion (above) now drops the holdout dir from
   its mounted read roots, but an **in-place** run (cwd `=== ctx.root`) leaves the holdout
-  reachable inside the cwd — Sparra **warns loudly** there. The wall's *guaranteed* property
-  — holdout never enters a forbid role's prompt/context, and never reaches the conductor
-  (prompt-leak check + verdict redaction) — holds for all backends. To fully close the
+  reachable inside the cwd — Sparra **warns loudly** there, including when a Claude role
+  *falls back* to Codex (the warning is judged per attempt). The wall's *guaranteed* property
+  — holdout never enters a forbid role's prompt (task **and** system prompt) or context, and never
+  reaches the conductor (prompt-leak check + verdict redaction) — holds for all backends. To fully close the
   on-disk surface for Codex, keep the holdout outside the workspace, or run forbid roles on
   Claude. (See "Holdout wall — residuals" above.)
 - **Evaluator traces** contain the holdout by design (the evaluator may see it); they

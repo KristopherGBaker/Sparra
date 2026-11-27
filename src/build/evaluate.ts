@@ -28,10 +28,10 @@ import {
   renderRetiredHoldouts,
   parseRetiredHoldouts,
 } from "./holdout.ts";
-import { assertionBullet, redactAssertion, structuredEvidenceFrom } from "./structuredEvidence.ts";
+import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { RETIRED_HOLDOUT_INSTRUCTION } from "./contract.ts";
 import { calibrationText, existingTestsText, rubricText } from "./modeText.ts";
-import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds } from "./assertionId.ts";
+import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./envBlockJudge.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict, type WorkItem } from "./types.ts";
 import type { RoleConfig, SparraConfig } from "../config.ts";
@@ -174,10 +174,10 @@ function retirementBlock(records: RetiredHoldout[]): string {
   return `\n${RETIRED_HOLDOUT_INSTRUCTION}\n\nRETIRED HOLDOUTS (settled — do not re-raise):\n${renderRetiredHoldouts(records)}\n`;
 }
 
-function unrunIdsFrom(v: unknown): AssertionId[] {
+function unrunIdsFrom(v: unknown, resolve?: (raw: unknown) => AssertionId): AssertionId[] {
   const raw = v as { unrunAssertionIds?: unknown; unRunAssertionIds?: unknown; unrunAssertions?: unknown };
   const arr = raw?.unrunAssertionIds ?? raw?.unRunAssertionIds ?? raw?.unrunAssertions;
-  return normalizeUnrunIds(arr);
+  return normalizeUnrunIds(arr, resolve);
 }
 
 function runnableAssertions(assertions: Verdict["assertions"], unrunIds: AssertionId[]): Verdict["assertions"] {
@@ -491,9 +491,11 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
       const v = Number(parsed.scores[c] ?? 0);
       parsed.scores[c] = Math.max(0, Math.min(100, isFinite(v) ? v : 0));
     }
+    // Ids are bounded to a short safe label, an unsafe one replaced by a collision-free positional id (holdout wall).
+    const idsOf = verdictAssertionIds(Array.isArray(parsed.assertions) ? parsed.assertions.map((a) => (a as { id?: unknown })?.id) : []);
     const rawAssertions = Array.isArray(parsed.assertions)
-      ? parsed.assertions.map((a) => ({
-          id: normalizeAssertionId((a as { id?: unknown })?.id),
+      ? parsed.assertions.map((a, i) => ({
+          id: idsOf.ids[i]!,
           pass: Boolean((a as { pass?: unknown })?.pass),
           evidence: String((a as { evidence?: unknown })?.evidence ?? ""),
           ...structuredEvidenceFrom(a),
@@ -556,7 +558,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
     // FAILED assertion, functionality is CEILINGED at round(100 × passed/total) — a cap only
     // lowers, never raises, so an already-low score stands. Zero assertions → no cap (nothing
     // to anchor to; also guards the division). Retired-holdout assertions are already excluded above.
-    const unrunAssertionIds = unrunIdsFrom(parsed).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
+    const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
     if (ctx.config.rubric.anchorFunctionality) {
       const runnable = runnableAssertions(assertions, unrunAssertionIds);
       const passed = runnable.filter((a) => a.pass).length;
@@ -642,6 +644,8 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
     verdict.notes = redactHoldout(verdict.notes, holdoutText);
     // Exact-schema rebuild: evidence AND every structured field (expected/actual/repro/files) redacted.
     verdict.assertions = verdict.assertions.map((a) => redactAssertion(a, holdoutText));
+    // The un-run list references assertion ids — redact it identically so the keys still match.
+    if (verdict.unrunAssertionIds) verdict.unrunAssertionIds = verdict.unrunAssertionIds.map((id) => redactAssertionId(id, holdoutText));
     // The retirement records are keyed by holdoutId (no holdout text) but the model-authored reason
     // could quote holdout — redact both the durable record and the returned contradiction entries
     // (whose `holdout` field IS holdout text) so nothing reaches the conductor/generator unredacted.
@@ -658,7 +662,8 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
       }));
     }
   }
-  const safeRaw = holdoutLines(holdoutText).length ? redactHoldout(resultText, holdoutText) : resultText;
+  // Unsafe (index-replaced) ids are scrubbed from the raw output too, not just the parsed verdict.
+  const safeRaw = redactRawAssertionIds(holdoutLines(holdoutText).length ? redactHoldout(resultText, holdoutText) : resultText);
 
   // Opt-in Jev annotation (evaluator.envBlockJudge): runs on the holdout-REDACTED verdict, annotates
   // only, never changes pass/scores/unrun ids, and fails open (a no-op when off / keyless).

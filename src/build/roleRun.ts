@@ -13,8 +13,8 @@ import { gateSandbox } from "./sandbox.ts";
 import { snapshotArtifact, enforceArtifactIntegrity, realIntegrityDeps, type IntegrityDeps } from "./integrity.ts";
 import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
-import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
-import { assertionBullet, redactAssertion, structuredEvidenceFrom } from "./structuredEvidence.ts";
+import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
+import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { runVerifyCommand } from "./exec.ts";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 
@@ -25,7 +25,7 @@ import { contractModeClauses, deviationPolicy, rubricText, calibrationText, exis
 import { RE_CRITIQUE_INSTRUCTION, ACCEPTED_BLOCKING_INSTRUCTION, RETIRED_HOLDOUT_INSTRUCTION } from "./contract.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection } from "../memory.ts";
-import { assertionKey, assertionKeySet, normalizeAssertionId, normalizeUnrunIds } from "./assertionId.ts";
+import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./envBlockJudge.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict } from "./types.ts";
 import { extractJsonWhere } from "../util/extract.ts";
@@ -761,10 +761,10 @@ function parseExerciseStatus(v: unknown): ExerciseStatus {
   return v === "blocked" || v === "mixed" ? v : "ran";
 }
 
-function unrunIdsFrom(v: unknown): AssertionId[] {
+function unrunIdsFrom(v: unknown, resolve?: (raw: unknown) => AssertionId): AssertionId[] {
   const raw = v as { unrunAssertionIds?: unknown; unRunAssertionIds?: unknown; unrunAssertions?: unknown };
   const arr = raw?.unrunAssertionIds ?? raw?.unRunAssertionIds ?? raw?.unrunAssertions;
-  return normalizeUnrunIds(arr);
+  return normalizeUnrunIds(arr, resolve);
 }
 
 /** Parse the raw `holdoutContradictions` off a model verdict into typed entries (defensive: ignores
@@ -798,9 +798,12 @@ async function roleSystemPrompt(
   exerciseGuidance: string,
   allowVerify = false,
   inProcessMcp = true,
-  onWorktreeBoundary = false
+  onWorktreeBoundary = false,
+  holdoutText?: string
 ): Promise<string> {
-  const template = await loadPrompt(ctx.paths, SPECS[kind].promptName);
+  // Every forbid role's template passes the system-prompt wall; only the evaluator may see holdout.
+  const template =
+    kind === "evaluator" ? await loadPrompt(ctx.paths, SPECS[kind].promptName) : await loadForbidRolePrompt(ctx, SPECS[kind].promptName, holdoutText);
   return fill(template, {
     MODE: ctx.store.data.mode,
     DEVIATION: ctx.config.deviation.strictness,
@@ -971,6 +974,8 @@ function redactVerdict(v: Verdict, holdoutText: string): Verdict {
     // Rebuild each assertion to the exact schema (no spread) so no stray field survives; evidence
     // AND every structured field (expected/actual/repro/files) are redacted.
     assertions: v.assertions.map((a) => redactAssertion(a, holdoutText)),
+    // The un-run list references assertion ids — redact it identically so the keys still match.
+    ...(v.unrunAssertionIds ? { unrunAssertionIds: v.unrunAssertionIds.map((id) => redactAssertionId(id, holdoutText)) } : {}),
     // U3: the CONTRACT-CONTRADICTED entries' `holdout` field IS holdout text; redact every field
     // (contractClause/reason too, defensively) so nothing reaches the conductor unredacted.
     ...(v.holdoutContradictions
@@ -1043,15 +1048,17 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
   // BEFORE computeWeighted so the weighted total reflects it; the interactive Verdict has no
   // capNote channel, so the note is appended to `notes` below.
   let capNote = "";
+  // Ids are bounded to a short safe label, an unsafe one replaced by a collision-free positional id (holdout wall).
+  const idsOf = verdictAssertionIds(Array.isArray(parsed.assertions) ? parsed.assertions.map((a) => (a as { id?: unknown })?.id) : []);
   const assertions = Array.isArray(parsed.assertions)
-    ? parsed.assertions.map((a) => ({
-        id: normalizeAssertionId((a as { id?: unknown })?.id),
+    ? parsed.assertions.map((a, i) => ({
+        id: idsOf.ids[i]!,
         pass: Boolean((a as { pass?: unknown })?.pass),
         evidence: String((a as { evidence?: unknown })?.evidence ?? ""),
         ...structuredEvidenceFrom(a),
       }))
     : [];
-  const unrunAssertionIds = unrunIdsFrom(parsed).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
+  const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
   if (ctx.config.rubric.anchorFunctionality) {
     const runnable = runnableAssertions(assertions, unrunAssertionIds);
     const passed = runnable.filter((a) => a.pass).length;
@@ -1709,7 +1716,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // U-2: pass onLinkedWorktree as the boundary signal so the SELF-VERIFY guidance in the
   // generator's system prompt is enabled deterministically on a worktree boundary — same
   // signal as the guard and the warning predicate (3rd / final call site).
-  const system = await roleSystemPrompt(ctx, roleKind, exerciser?.guidance ?? "", req.allowVerify, true, onLinkedWorktree);
+  const system = await roleSystemPrompt(ctx, roleKind, exerciser?.guidance ?? "", req.allowVerify, true, onLinkedWorktree, holdoutText);
 
   // The exercising judges (only) get a relaxed sandbox on an isolated-checkout boundary (a Sparra
   // build branch OR a linked git worktree) so a Codex exercise can write node_modules/.vite-temp etc.;
@@ -1826,7 +1833,11 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // dir) still contains a PRESENT holdout AND it runs on a hooks-ignoring backend (Codex),
   // the on-disk read can't be denied — warn loudly. The prompt-wall + verdict redaction
   // remain the guarantees; we do NOT hard-refuse (that would break legitimate in-place runs).
-  if (!evaluator && (role.backend ?? "claude") === "codex") {
+  // Judged PER ATTEMPT on the attempt's ACTUAL backend (`warnIfHoldoutReachable` in the fallback
+  // loop below): a Claude role that falls back to Codex loses the deny-hook mid-run and must warn
+  // exactly like a directly requested Codex role.
+  const holdoutReachable = (() => {
+    if (evaluator) return false;
     const holdoutFiles = [req.holdoutPath, ctx.paths.holdout, ctx.paths.frozenHoldout]
       .filter((p): p is string => Boolean(p) && exists(p as string))
       .map((p) => path.resolve(p));
@@ -1835,15 +1846,16 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       const rel = path.relative(parent, child);
       return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
     };
-    const reachable = holdoutFiles.some((f) => scopes.some((s) => within(f, s)));
-    if (reachable) {
-      warn(
-        `role-run-${roleKind}: holdout is reachable on disk for this Codex (hooks-ignoring) role — ` +
-          `the .sparra read-scope exclusion can't cover the cwd-resident holdout, and Codex ignores the deny-hook. ` +
-          `The prompt-wall (assertNoHoldoutLeak) + verdict redaction are the only guarantees here.`
-      );
-    }
-  }
+    return holdoutFiles.some((f) => scopes.some((s) => within(f, s)));
+  })();
+  const warnIfHoldoutReachable = (be: string) => {
+    if (!holdoutReachable || getBackend(be).capabilities.hooks) return;
+    warn(
+      `role-run-${roleKind}: holdout is reachable on disk for this ${be === "codex" ? "Codex" : be} (hooks-ignoring) role — ` +
+        `the .sparra read-scope exclusion can't cover the cwd-resident holdout, and ${be === "codex" ? "Codex" : be} ignores the deny-hook. ` +
+        `The prompt-wall (assertNoHoldoutLeak) + verdict redaction are the only guarantees here.`
+    );
+  };
 
   // Unique trace dir so repeated role runs don't overwrite each other. Evaluator traces
   // contain holdout by design (the evaluator is allowed to see it) — they live in a
@@ -1948,6 +1960,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     const be = attempt.backend ?? "claude";
     if (i > 0 && limitedBackends.has(be)) continue; // a fallback on an already-limited backend can't help
     ranRole = attempt;
+    warnIfHoldoutReachable(be);
     if (isSandboxedJudge(roleKind) && !appleWarned) {
       const appleWarning = appleSandboxWarning({
         hasOsSandbox: getBackend(be).capabilities.sandbox,
@@ -1975,7 +1988,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           attemptInProcessMcp ? exerciser.guidance : nativeRunnerGuidance(exerciser.guidance),
           req.allowVerify,
           attemptInProcessMcp,
-          onLinkedWorktree // U-2: same boundary signal for per-attempt re-assembly
+          onLinkedWorktree, // U-2: same boundary signal for per-attempt re-assembly
+          holdoutText
         )
       : system;
     // KNOWN-limits block for a JUDGE on THIS attempt's backend (skipped for non-judge roles). A
@@ -2329,7 +2343,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // creates the dir lazily, so a config-less run (no .sparra/config.yaml) doesn't break.
     const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
     const verdictPath = ctx.paths.roleRunVerdictFile(roleKind, token);
-    const safeRaw = holdoutLines(holdoutText).length ? redactHoldout(result.resultText, holdoutText) : result.resultText;
+    // Unsafe (index-replaced) ids are scrubbed from the raw output too, not just the parsed verdict.
+    const safeRaw = redactRawAssertionIds(holdoutLines(holdoutText).length ? redactHoldout(result.resultText, holdoutText) : result.resultText);
     await writeText(verdictPath, `${header}\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`);
     result.verdictPath = verdictPath;
     if (req.out) {

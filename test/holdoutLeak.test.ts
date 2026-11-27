@@ -1,9 +1,16 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { generateItem } from "../src/build/generate.ts";
 import { reviewItem } from "../src/build/review.ts";
+import { negotiateContract } from "../src/build/contract.ts";
+import { decompose } from "../src/build/decompose.ts";
+import { decomposeConduct } from "../src/conduct/decompose.ts";
+import { reconcilePlan } from "../src/build/reconcile.ts";
+import { commitItem } from "../src/build/commit.ts";
+import { commitUnit } from "../src/conduct/commit.ts";
+import { buildConductBrain } from "../src/conduct/run.ts";
 import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
 import { readOnlyGuard } from "../src/sdk/guard.ts";
 import { plannerWriteScope } from "../src/sdk/permissions.ts";
@@ -111,6 +118,131 @@ describe("Item C — the guard/permission mechanisms the contract/decompose/reco
     expect(readHoldout?.behavior).toBe("deny");
     const readSrc = await canUse("Read", { file_path: path.join(dir, "src/a.ts") } as any, {} as any);
     expect(readSrc?.behavior).toBe("allow");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ─────────────── sec-b: the SYSTEM-prompt wall (`loadForbidRolePrompt`) on every forbid role ───────────────
+describe("forbid-role system prompts pass the holdout wall (loadForbidRolePrompt)", () => {
+  // The dummy holdout line `makeCtx` writes; an on-disk role prompt carrying it (e.g. from a
+  // reflected candidate) must be refused before any backend call, with a sanitized message.
+  const L = "The output must be byte-identical to the source.";
+  const poison = (ctx: Ctx, promptName: string) =>
+    fs.writeFileSync(ctx.paths.promptFile(promptName), `You are the ${promptName}.\n\n${L}\n`);
+  const counter = () => {
+    const calls: RunSessionParams[] = [];
+    return { calls, fn: fakeRun((p) => calls.push(p)) };
+  };
+  async function refused(promise: Promise<unknown>, promptName: string): Promise<void> {
+    let msg = "";
+    try {
+      await promise;
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toMatch(new RegExp(`Holdout content detected in the ${promptName} system prompt`));
+    expect(msg).not.toContain("byte-identical"); // sanitized: no holdout fragment quoted
+  }
+
+  it("generator (build loop) is refused before any session", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "generator");
+    const rec = counter();
+    await refused(generateItem({ ctx, item, contractText: "1. ok", workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: rec.fn } as any), "generator");
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reviewer (build loop) is refused before any session", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "reviewer");
+    const rec = counter();
+    await refused(reviewItem({ ctx, item, workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: rec.fn } as any), "reviewer");
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const role of ["contract-generator", "contract-evaluator"]) {
+    it(`${role} (contract negotiation) is refused before any session`, async () => {
+      const { ctx, dir } = await makeCtx();
+      poison(ctx, role);
+      const rec = counter();
+      await refused(negotiateContract(ctx, item as any, dir, 1, "", dir, rec.fn), role);
+      expect(rec.calls).toHaveLength(0);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("decomposer (build loop + conduct) is refused before any session", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "decomposer");
+    const rec = counter();
+    await refused(decompose(ctx, dir, true, dir, rec.fn), "decomposer");
+    await refused(decomposeConduct(ctx, { prompt: "build a thing", maxUnits: 3 } as any, rec.fn), "decomposer");
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reconciler is refused before any session", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "reconciler");
+    const rec = counter();
+    await refused(reconcilePlan(ctx, item as any, [{ summary: "s", rationale: "r", scope: "in-scope" }], dir, 1, { runSessionFn: rec.fn }), "reconciler");
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("conductor brain is refused before any session", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "conductor");
+    const rec = counter();
+    await refused(buildConductBrain(ctx, { brain: "llm" } as any, { brainSessionFn: rec.fn } as any, dir), "conductor");
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("committer (build loop + conduct): refused before any session, falls back to the template commit, logs a sanitized error", async () => {
+    const { ctx, dir } = await makeCtx();
+    poison(ctx, "committer");
+    ctx.config.git.agentCommits = "agent";
+    const rec = counter();
+    const committed: string[] = [];
+    const git = {
+      changedFiles: () => [path.join(dir, "src/a.ts")],
+      workingDiff: () => "diff",
+      commitPaths: (_w: string, _f: string[], msg: string) => (committed.push(msg), { ok: true, out: "" }),
+      revParse: () => "abc123",
+    };
+    const prior = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    let buf = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      const a = await commitItem(ctx, { item: item as any, deviations: [], runId: "r1", workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: rec.fn, git: git as any });
+      const b = await commitUnit(ctx, { unit: { id: "u1", title: "t" } as any, runId: "r1", worktreeDir: dir, agentCommits: "agent", traceDir: dir, runSessionFn: rec.fn, git: git as any });
+      expect(a.commits).toBe(1);
+      expect(b.commits).toBe(1);
+    } finally {
+      spy.mockRestore();
+      if (prior === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+      else process.env.SPARRA_LOG_IN_TESTS = prior;
+    }
+    expect(rec.calls).toHaveLength(0);
+    expect(committed).toHaveLength(2);
+    expect(buf).toMatch(/Holdout content detected in the committer system prompt/);
+    expect(buf).not.toContain("byte-identical");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a clean on-disk prompt still runs (no false refusal)", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(ctx.paths.promptFile("reviewer"), "You are the reviewer. Review carefully.\n");
+    const rec = counter();
+    await reviewItem({ ctx, item, workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: rec.fn } as any);
+    expect(rec.calls).toHaveLength(1);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -1,6 +1,5 @@
 import type { Ctx } from "../context.ts";
 import type { RefuteConfig, RoleConfig } from "../config.ts";
-import { loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
@@ -11,7 +10,7 @@ import { assertionKey, assertionKeySet, normalizeAssertionId } from "./assertion
 import { costUsdOrZero } from "./budget.ts";
 import { autoEnvBlockedKeys } from "./envBlockJudge.ts";
 import { mergedBuildEnv } from "./env.ts";
-import { assertNoHoldoutLeak, makeHoldoutReadDecider, readHoldout, redactHoldout } from "./holdout.ts";
+import { assertNoHoldoutLeak, loadForbidRolePrompt, makeHoldoutReadDecider, readHoldout, redactHoldout } from "./holdout.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { assertionBullet, redactAssertion } from "./structuredEvidence.ts";
 import type { AssertionId, Verdict, WorkItem } from "./types.ts";
@@ -152,7 +151,7 @@ Check each id above per your instructions and emit the JSON refutations block.`;
     res = await run({
       role: `refuter-${item.id}-r${round}`,
       prompt: task,
-      systemPrompt: await loadPrompt(ctx.paths, "refuter"),
+      systemPrompt: await loadForbidRolePrompt(ctx, "refuter", holdoutText),
       backend: role.backend,
       model: role.model,
       effort: role.effort,

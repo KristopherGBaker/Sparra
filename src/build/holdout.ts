@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { Ctx } from "../context.ts";
 import type { RetiredHoldout } from "./types.ts";
 import { readText } from "../util/io.ts";
+import { loadPrompt, promptRolePath } from "../prompts.ts";
 import { holdoutPresent } from "./readscope.ts";
 import { warn } from "../util/log.ts";
 import { realpathDeep } from "../sdk/scoping.ts";
@@ -103,6 +104,28 @@ export function assertNoHoldoutLeak(role: string, prompt: string, holdoutText: s
       );
     }
   }
+}
+
+/**
+ * The SYSTEM-prompt half of the prompt wall — the ONE load path for every forbid role's system
+ * prompt (generator, reviewer, contract-generator/-evaluator, decomposer, reconciler, committer,
+ * refuter, conductor brain; never the evaluator, which may see the holdout). `assertNoHoldoutLeak`
+ * on the task alone misses the system prompt, yet `loadPrompt` returns `.sparra/prompts/<role>.md`
+ * verbatim when present — a file `reflect --apply` writes from candidates reflected on evaluator
+ * traces. Loads the prompt and throws BEFORE any backend call if it carries a holdout line, with a
+ * SANITIZED message (the raw assertion quotes a holdout snippet; it must not surface). `holdoutText`
+ * defaults to `readHoldout(ctx)`; pass it when the caller already resolved one (e.g. `--holdout`).
+ */
+export async function loadForbidRolePrompt(ctx: Ctx, role: string, holdoutText?: string): Promise<string> {
+  const system = await loadPrompt(ctx.paths, role);
+  try {
+    assertNoHoldoutLeak(role, system, holdoutText ?? (await readHoldout(ctx)));
+  } catch {
+    throw new Error(
+      `Holdout content detected in the ${role} system prompt (${promptRolePath(ctx.paths, role)}) — remove it (or re-sync it: \`sparra prompts sync --role ${role}\`); holdout is evaluator-only.`
+    );
+  }
+  return system;
 }
 
 /** A PreToolUse decider that denies a forbid role from reading the holdout file(s) — and the whole

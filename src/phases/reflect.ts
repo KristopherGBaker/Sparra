@@ -12,7 +12,7 @@ import { banner, color, detail, info, ok, raw, warn } from "../util/log.ts";
 import { ensureDir, exists, moveFile, readText, writeText } from "../util/io.ts";
 import { loadInbox, triageUpstream, parseInbox, incrementFinding, type InboxFinding } from "./upstreamTriage.ts";
 import { appendLearning } from "../memory.ts";
-import { readHoldout, redactHoldout } from "../build/holdout.ts";
+import { assertNoHoldoutLeak, readHoldout, redactHoldout } from "../build/holdout.ts";
 import type { ReflectDedupeConfig } from "../config.ts";
 import {
   createJevJudge,
@@ -654,6 +654,16 @@ Write ONLY inside ${path.relative(ctx.root, outDir)}/.`;
     traceSeq: 1,
   });
 
+  // The reflector may have read holdout-bearing evaluator traces of a build run: SUMMARY.md (the
+  // rationale a human/conductor reads) is holdout-redacted in place, exactly like upstream.md below.
+  // Candidate prompts are NOT rewritten here — `applyReflection` refuses a holdout-bearing one.
+  const summaryFile = path.join(outDir, "SUMMARY.md");
+  if (exists(summaryFile)) {
+    const content = (await readText(summaryFile)) ?? "";
+    const redacted = redactHoldout(content, await readHoldout(ctx));
+    if (redacted !== content) await writeText(summaryFile, redacted);
+  }
+
   // Route any harness-level findings to the shared user-level inbox BEFORE the candidates check, so a
   // harness-only reflection (no prompt edits) still carries upstream.
   const upstreamFile = path.join(outDir, "upstream.md");
@@ -711,7 +721,24 @@ export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & R
   const candidatesDir = path.join(latest, "candidates");
   const backupDir = path.join(latest, "backup");
   await ensureDir(backupDir);
-  const candidates = fs.readdirSync(candidatesDir).filter((f) => f.endsWith(".md"));
+  // Holdout wall: a candidate becomes `.sparra/prompts/<role>.md`, the SYSTEM prompt `loadPrompt`
+  // hands that role — and the reflector may have read holdout-bearing evaluator traces. A candidate
+  // for any role but the evaluator (the one role allowed to see holdout) that carries a holdout line is
+  // REFUSED before the gate or any write; the other candidates still apply, then the refusal throws.
+  const holdoutText = await readHoldout(ctx);
+  const refused: string[] = [];
+  const candidates = fs.readdirSync(candidatesDir).filter((f) => {
+    if (!f.endsWith(".md")) return false;
+    const role = f.replace(/\.md$/, "");
+    if (role === "evaluator") return true;
+    try {
+      assertNoHoldoutLeak(role, fs.readFileSync(path.join(candidatesDir, f), "utf8"), holdoutText);
+      return true;
+    } catch {
+      refused.push(role);
+      return false;
+    }
+  });
   const ratchet = normalizeRatchetConfig(ctx.config.reflect?.ratchet);
   const allowed = ratchet.enabled
     ? await gateCandidates(ctx, {
@@ -734,4 +761,10 @@ export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & R
     applied++;
   }
   ok(`Applied ${applied} prompt update(s) from ${path.relative(ctx.root, latest)}.`);
+  if (refused.length) {
+    throw new Error(
+      `Refused to apply the reflected ${refused.join(", ")} prompt candidate(s): holdout content detected — holdout is evaluator-only and a forbid role's system prompt must never carry it. ` +
+        `Nothing was written for ${refused.length === 1 ? "that role" : "those roles"}; edit the candidate(s) under ${path.relative(ctx.root, candidatesDir)} (remove the holdout text) and re-run \`sparra reflect --apply\`.`
+    );
+  }
 }

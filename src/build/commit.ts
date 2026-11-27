@@ -4,7 +4,8 @@ import type { WorkItem } from "./types.ts";
 import type { Deviation } from "./generate.ts";
 import { runSession, type RunSessionParams } from "../sdk/session.ts";
 import type { RunResult } from "../sdk/session.ts";
-import { loadPrompt } from "../prompts.ts";
+import { loadForbidRolePrompt } from "./holdout.ts";
+import { warn } from "../util/log.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
 import { extractJsonWhere } from "../util/extract.ts";
 import { changedFiles, workingDiff, commitPaths } from "../util/git.ts";
@@ -113,7 +114,7 @@ export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: 
       `Changed files (${changed.length}):\n${changed.map((f) => `- ${f}`).join("\n")}\n\nDIFF:\n${gi.workingDiff(workspaceDir, 12000, holdoutRel)}\n\nProduce the commit plan now.`;
     const res = await run({
       role: "committer",
-      systemPrompt: await loadPrompt(ctx.paths, "committer"),
+      systemPrompt: await loadForbidRolePrompt(ctx, "committer"),
       prompt: task,
       backend: role.backend,
       model: role.model,
@@ -133,7 +134,9 @@ export async function commitItem(ctx: Ctx, args: CommitItemArgs): Promise<{ ok: 
       traceSeq,
     });
     plan = extractJsonWhere(res.resultText, (v) => v && Array.isArray((v as { commits?: unknown }).commits));
-  } catch {
+  } catch (e) {
+    // Surfaced, not swallowed: a holdout-bearing committer prompt is refused here (sanitized message).
+    warn(`committer: ${(e as Error).message} — falling back to a single template commit.`);
     plan = null;
   }
 

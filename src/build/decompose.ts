@@ -1,9 +1,8 @@
 import type { Ctx } from "../context.ts";
-import { loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
-import { makeHoldoutReadDecider } from "./holdout.ts";
+import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { holdoutFreeCwd } from "./readscope.ts";
 import { extractJson } from "../util/extract.ts";
 import { readJson, readText, writeJson, exists } from "../util/io.ts";
@@ -69,7 +68,7 @@ Order matters: earlier items should not depend on later ones.`;
     role: "decomposer",
     prompt: task,
     // Seeded/editable/reflectable like every other role prompt (.sparra/prompts/decomposer.md).
-    systemPrompt: await loadPrompt(ctx.paths, "decomposer"),
+    systemPrompt: await loadForbidRolePrompt(ctx, "decomposer"),
     backend: role.backend,
     model: role.model,
     effort: role.effort,

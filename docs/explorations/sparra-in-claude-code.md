@@ -17,7 +17,8 @@ keeping the ability to use **non-Claude backends (Codex/others)** for roles?
 ## The headline conclusion (after adversarial review)
 **Don't reimplement Sparra's engine as a markdown skill.** Sparra's guarantees live in *code*, not in
 prose: the `runSession` choke point (`src/sdk/session.ts`), the **code-enforced holdout wall**
-(`assertNoHoldoutLeak` in `src/build/holdout.ts`, applied in `generate.ts`/`contract.ts`, injected
+(`assertNoHoldoutLeak` in `src/build/holdout.ts`, applied to every forbid role's task and — via
+`loadForbidRolePrompt` — its system prompt, injected
 only in `evaluate.ts`), guard construction (`settingSources:[]`, scoped-write hooks, Codex sandbox),
 and persisted `.sparra/` state. A skill that *tells* the main Claude session to "act like Sparra" is
 weaker, harder to resume, and trivially bypassed.

@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { truncateEvidence } from "./feedback.ts";
+import { normalizeAssertionId } from "./assertionId.ts";
 import { holdoutLines, redactHoldout } from "./holdout.ts";
-import type { Verdict } from "./types.ts";
+import type { AssertionId, Verdict } from "./types.ts";
 
 /**
  * Structured evidence on verdict assertions (U6) — the single choke point both verdict paths
@@ -62,16 +64,50 @@ function redactCappedTail(value: string, wasCapped: boolean, holdoutText: string
   return value;
 }
 
+/** Ids are already bounded to a short safe label at parse time (`normalizeAssertionId`); this is the
+ *  defense in depth. A STRING id that contains a holdout line, or (≥ 8 chars) is a fragment of one,
+ *  is replaced by a deterministic, holdout-safe `redacted-<hash>` label — deterministic so every list
+ *  that references the id (un-run ids, refute/env-block keys) redacts to the SAME key, and itself a
+ *  safe label so re-normalizing it is a no-op. Numbers and holdout-free strings pass through. */
+export function redactAssertionId(id: AssertionId, holdoutText: string): AssertionId {
+  if (typeof id !== "string") return id;
+  const leaks = redactHoldout(id, holdoutText) !== id || (id.length >= 8 && holdoutLines(holdoutText).some((l) => l.includes(id)));
+  return leaks ? `redacted-${createHash("sha256").update(id).digest("hex").slice(0, 8)}` : id;
+}
+
+const RAW_ID_RE = /"id"\s*:\s*("(?:[^"\\]|\\.)*")/g;
+
+/** The persisted verdict embeds the RAW evaluator output, where an unsafe id (one `normalizeAssertionId`
+ *  replaced by a positional id) still sits verbatim. Replace every occurrence of each such JSON string
+ *  literal — in its `"id"` field AND anywhere else it is referenced (an un-run id list) — with a
+ *  placeholder. Safe ids and all other text are untouched. */
+export function redactRawAssertionIds(text: string): string {
+  const unsafe = new Set<string>();
+  for (const m of text.matchAll(RAW_ID_RE)) {
+    let value: unknown;
+    try {
+      value = JSON.parse(m[1]!);
+    } catch {
+      continue;
+    }
+    // NaN as the positional fallback is the "was replaced" sentinel (no real id normalizes to NaN).
+    if (typeof value === "string" && Number.isNaN(normalizeAssertionId(value, NaN))) unsafe.add(m[1]!);
+  }
+  let out = text;
+  for (const literal of unsafe) out = out.split(literal).join('"[redacted: unsafe id]"');
+  return out;
+}
+
 /** Rebuild an assertion to the EXACT schema (id, pass, evidence + the structured fields actually
- *  present — no spread, so no stray model-authored key survives), holdout-redacting evidence and
- *  every structured field, including each `files` entry. Each field's redaction sits on its own
+ *  present — no spread, so no stray model-authored key survives), holdout-redacting the id
+ *  (`redactAssertionId`), evidence and every structured field, including each `files` entry. Each field's redaction sits on its own
  *  tagged line so a mutation test can knock out exactly one field's redaction. */
 export function redactAssertion(a: VerdictAssertion, holdoutText: string): VerdictAssertion {
   const h = holdoutText;
   const S = STRUCTURED_FIELD_MAX_CHARS;
   const F = STRUCTURED_FILE_MAX_CHARS;
   return {
-    id: a.id,
+    id: redactAssertionId(a.id, h), // redact:id
     pass: a.pass,
     evidence: redactHoldout(String(a.evidence ?? ""), h), // redact:evidence
     ...(a.expected !== undefined ? { expected: redactCappedTail(redactHoldout(a.expected, h), a.expected.length >= S, h) } : {}), // redact:expected

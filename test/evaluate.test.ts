@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { evaluateItem } from "../src/build/evaluate.ts";
+import { renderPatchFeedback } from "../src/build/feedback.ts";
 import { holdoutId, RETIRED_HOLDOUT_MARKER } from "../src/build/holdout.ts";
 import { RETIRED_HOLDOUT_INSTRUCTION } from "../src/build/contract.ts";
 import type { Exerciser } from "../src/sdk/exercise.ts";
@@ -194,6 +195,54 @@ describe("evaluateItem — exercising evaluator scratch + integrity guard", () =
     expect(out.raw).not.toContain(secret); // returned raw is redacted too
     const written = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
     expect(written).not.toContain(secret); // verdict file (incl. raw <details>) is clean
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an unsafe (holdout-fragment) assertion id becomes its 1-based index in the verdict, raw output, file and generator feedback", async () => {
+    const { ctx, dir } = await makeCtx();
+    const secret = "The widget must persist across app restarts reliably";
+    fs.writeFileSync(ctx.paths.holdout, `# HOLDOUT\n\n- ${secret}\n`);
+    const badId = "H4 :: " + secret.slice(0, 40);
+    const failJson =
+      "```json\n" +
+      JSON.stringify({
+        assertions: [{ id: "6b", pass: true, evidence: "ok" }, { id: badId, pass: false, evidence: "broke" }],
+        unrunAssertionIds: [],
+        scores: { design: 40, originality: 40, craft: 40, functionality: 40 },
+        verdict: "fail",
+        blocking: [],
+        notes: "n",
+      }) +
+      "\n```";
+    const out = await run(ctx, dir, recorder(failJson), cleanIntegrityDeps);
+    expect(out.verdict.assertions.map((a) => a.id)).toEqual(["6b", 2]);
+    const written = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
+    const feedback = renderPatchFeedback(out.verdict);
+    expect(feedback).toContain("#2: broke");
+    for (const text of [out.raw, written, feedback]) {
+      for (let k = 12; k <= 40; k += 4) expect(text).not.toContain(secret.slice(0, k));
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("build-loop verdict: a fallback id never collides with a real id ([1,'bad id',2] → [1,3,2])", async () => {
+    const { ctx, dir } = await makeCtx();
+    const json =
+      "```json\n" +
+      JSON.stringify({
+        assertions: [1, "bad id", 2].map((id, i) => ({ id, pass: false, evidence: `ev${i}` })),
+        unrunAssertionIds: [],
+        scores: { design: 40, originality: 40, craft: 40, functionality: 40 },
+        verdict: "fail",
+        blocking: [],
+        notes: "n",
+      }) +
+      "\n```";
+    const out = await run(ctx, dir, recorder(json), cleanIntegrityDeps);
+    expect(out.verdict.assertions.map((a) => a.id)).toEqual([1, 3, 2]);
+    const feedback = renderPatchFeedback(out.verdict);
+    for (const line of ["#1: ev0", "#3: ev1", "#2: ev2"]) expect(feedback).toContain(line);
+    expect(fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8")).toContain("## Failed assertions (3/3 runnable)");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

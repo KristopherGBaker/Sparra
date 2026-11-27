@@ -1,5 +1,4 @@
 import type { Ctx } from "../context.ts";
-import { loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
@@ -8,7 +7,7 @@ import { extractJsonWhere } from "../util/extract.ts";
 import { readText, writeText } from "../util/io.ts";
 import { info, ok, warn } from "../util/log.ts";
 import { buildReadDirs } from "./readscope.ts";
-import { makeHoldoutReadDecider } from "./holdout.ts";
+import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { costUsdOrZero } from "./budget.ts";
 import { mergedBuildEnv } from "./env.ts";
@@ -67,7 +66,7 @@ export async function reviewItem(args: {
   const { ctx, item, contractText, workspaceDir, round } = args;
   const role = ctx.config.roles.reviewer;
   const run = args.runSessionFn ?? runSession;
-  const system = await loadPrompt(ctx.paths, "reviewer");
+  const system = await loadForbidRolePrompt(ctx, "reviewer");
   const map = await readText(ctx.paths.frozenMap);
 
   const conventions =

@@ -1,9 +1,8 @@
 import type { Ctx } from "../context.ts";
-import { loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
-import { makeHoldoutReadDecider } from "../build/holdout.ts";
+import { loadForbidRolePrompt, makeHoldoutReadDecider } from "../build/holdout.ts";
 import { holdoutFreeCwd } from "../build/readscope.ts";
 import { mergedBuildEnv } from "../build/env.ts";
 import { extractJson } from "../util/extract.ts";
@@ -72,7 +71,7 @@ every edge serializes the run. List a unit after the units it depends on. Do NOT
   const res = await run({
     role: "decomposer",
     prompt: task,
-    systemPrompt: await loadPrompt(ctx.paths, "decomposer"),
+    systemPrompt: await loadForbidRolePrompt(ctx, "decomposer"),
     backend: role.backend,
     model: role.model,
     effort: role.effort,
