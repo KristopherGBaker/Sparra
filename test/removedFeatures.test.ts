@@ -1,0 +1,380 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+
+import { Paths } from "../src/paths.ts";
+import { StateStore } from "../src/state.ts";
+import { defaultConfig, loadConfig, readConfigSource, REMOVED_CONFIG_KEYS } from "../src/config.ts";
+import { loadCtx, loadCtxForRole, type Ctx } from "../src/context.ts";
+import { commandBearingSubset, configTrustHash, recordTrust } from "../src/trust.ts";
+import { dispatchPhase, runCli } from "../src/cli.ts";
+import { cmdStatus } from "../src/phases/status.ts";
+import { cmdConductList, cmdConductStatus } from "../src/phases/conduct.ts";
+import type { ConductRunState } from "../src/conduct/types.ts";
+import { resolveDecision } from "../src/conduct/decisionEngine.ts";
+import { buildDecisionRequest } from "../src/conduct/decision.ts";
+import { runConduct, type ConductOptions } from "../src/conduct/run.ts";
+import { buildAttemptLedgerPath, readAttemptLedger } from "../src/build/attemptLedger.ts";
+import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
+import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
+
+/**
+ * simp-e1: five off-by-default mechanisms were deleted (conduct.shadowJudge, reflect --check-shipped,
+ * build.refute + roles.refuter, build.preflightVerify, the reflect prompt ratchet + gold cases). These
+ * tests pin the compatibility shim: old configs still load with ONE removed-keys warning, the removed
+ * keys never reach the trust hash, removed reflect flags fail before any work, and old state/ledger/
+ * run.json files written by those features still parse and render. Offline: temp dirs, no model calls.
+ */
+
+/** Today's project configs: every removed block present and disabled. */
+const ALL_REMOVED_YAML = `conduct:
+  shadowJudge: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY, timeoutMs: 5000 }
+reflect:
+  shippedCheck: { commits: 30, threshold: 0.8, concurrency: 8 }
+  ratchet: { enabled: false, roles: [evaluator], maxBudgetUsd: 10, maxCases: 10 }
+build:
+  refute: { enabled: false, maxBudgetUsd: 1, maxAssertions: 8 }
+  preflightVerify: false
+roles:
+  refuter: { backend: codex, model: gpt-5.5 }
+`;
+const ALL_REMOVED_KEYS = [
+  "conduct.shadowJudge",
+  "reflect.shippedCheck",
+  "reflect.ratchet",
+  "build.refute",
+  "build.preflightVerify",
+  "roles.refuter",
+];
+
+let out: string[] = [];
+let savedLog: string | undefined;
+beforeEach(() => {
+  out = [];
+  savedLog = process.env.SPARRA_LOG_IN_TESTS;
+  process.env.SPARRA_LOG_IN_TESTS = "1";
+  const capture = (chunk: unknown) => {
+    out.push(String(chunk));
+    return true;
+  };
+  vi.spyOn(process.stdout, "write").mockImplementation(capture as typeof process.stdout.write);
+  vi.spyOn(process.stderr, "write").mockImplementation(capture as typeof process.stderr.write);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (savedLog === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+  else process.env.SPARRA_LOG_IN_TESTS = savedLog;
+  process.exitCode = 0;
+});
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "sparra-removed-"));
+const removedWarnings = () => out.join("").split("\n").filter((l) => l.includes("removed config keys ignored"));
+
+async function projectWith(yaml: string): Promise<{ dir: string; paths: Paths }> {
+  const dir = tmp();
+  const paths = new Paths(dir);
+  await paths.ensureScaffold();
+  fs.writeFileSync(paths.config, yaml);
+  await StateStore.create(paths, "existing").save();
+  return { dir, paths };
+}
+
+describe("defaultConfig and SparraConfig no longer carry the removed knobs", () => {
+  it("none of the six removed keys is in defaultConfig()", () => {
+    const def = defaultConfig() as unknown as Record<string, Record<string, unknown>>;
+    for (const [section, key] of REMOVED_CONFIG_KEYS) expect(def[section]).not.toHaveProperty(key);
+    expect(REMOVED_CONFIG_KEYS.map(([s, k]) => `${s}.${k}`).sort()).toEqual([...ALL_REMOVED_KEYS].sort());
+  });
+});
+
+describe("a config carrying removed keys loads with ONE warning", () => {
+  it("all six keys: loadConfig + loadCtx succeed, each load warns once naming every key, the keys are dropped", async () => {
+    const { dir, paths } = await projectWith(ALL_REMOVED_YAML);
+    try {
+      const cfg = await loadConfig(paths);
+      expect(removedWarnings()).toHaveLength(1);
+      for (const k of ALL_REMOVED_KEYS) expect(removedWarnings()[0]).toContain(k);
+      for (const [section, key] of REMOVED_CONFIG_KEYS) {
+        expect((cfg as unknown as Record<string, Record<string, unknown>>)[section]).not.toHaveProperty(key);
+      }
+      // Surviving siblings in the same blocks are untouched.
+      expect(cfg.roles.evaluator).toEqual(defaultConfig().roles.evaluator);
+      expect(cfg.build.maxRoundsPerItem).toBe(defaultConfig().build.maxRoundsPerItem);
+
+      out = [];
+      const ctx = await loadCtx(dir);
+      expect(ctx.config.build).not.toHaveProperty("refute");
+      expect(removedWarnings()).toHaveLength(1);
+      for (const k of ALL_REMOVED_KEYS) expect(removedWarnings()[0]).toContain(k);
+
+      out = [];
+      await loadCtxForRole(dir, { deferAutoProbe: true });
+      expect(removedWarnings()).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("contrast: a config with none of the keys logs no removed-keys warning", async () => {
+    const { dir, paths } = await projectWith("build:\n  maxRoundsPerItem: 3\nreflect:\n  dedupe: { enabled: false }\n");
+    try {
+      const cfg = await loadConfig(paths);
+      expect(cfg.build.maxRoundsPerItem).toBe(3);
+      expect(removedWarnings()).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("only build.refute + roles.refuter → the warning names exactly those two", async () => {
+    const { dir, paths } = await projectWith("build:\n  refute: { enabled: false }\nroles:\n  refuter: { model: sonnet }\n");
+    try {
+      await loadConfig(paths);
+      const lines = removedWarnings();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("build.refute");
+      expect(lines[0]).toContain("roles.refuter");
+      for (const k of ALL_REMOVED_KEYS.filter((k) => k !== "build.refute" && k !== "roles.refuter")) {
+        expect(lines[0]).not.toContain(k);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a malformed removed block logs ONLY the removed-keys warning (no per-block validation warning)", async () => {
+    const { dir, paths } = await projectWith('build:\n  refute: { enabled: "yes" }\n');
+    try {
+      await loadConfig(paths);
+      expect(removedWarnings()).toHaveLength(1);
+      const text = out.join("");
+      expect(text).not.toMatch(/build\.refute: invalid/);
+      expect(text.split("\n").filter((l) => l.trim().startsWith("!") || l.includes("build.refute"))).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("removed keys never reach the trust gate's command-bearing hash", () => {
+  const COMMANDS = "build:\n  verifyCommands: [npm test]\n";
+
+  it("hash with the removed keys === hash without them (and is non-null)", async () => {
+    const withKeys = YAML.parse(ALL_REMOVED_YAML.replace("build:\n", COMMANDS));
+    const withoutKeys = YAML.parse(COMMANDS);
+    const a = configTrustHash(commandBearingSubset(withKeys));
+    const b = configTrustHash(commandBearingSubset(withoutKeys));
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
+  });
+
+  it("trusting the key-free config's hash makes loadCtx accept the config that also carries removed keys", async () => {
+    const { dir, paths } = await projectWith(ALL_REMOVED_YAML.replace("build:\n", COMMANDS));
+    try {
+      await expect(loadCtx(dir)).rejects.toThrow(/trust/i);
+      recordTrust(configTrustHash(commandBearingSubset(YAML.parse(COMMANDS)))!);
+      const ctx = await loadCtx(dir);
+      expect(ctx.config.build.verifyCommands).toEqual(["npm test"]);
+      // The trust store input is the bytes as written; the removed keys are still in them.
+      expect(JSON.stringify(await readConfigSource(paths))).toContain("refuter");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("removed reflect flags fail before any hook, write, or session", () => {
+  for (const flag of ["check-shipped", "gold-add", "skip-gate", "commits"]) {
+    it(`--${flag} → exit 1 naming the removed flag; no phase hook runs, nothing written`, async () => {
+      const { dir } = await projectWith("");
+      try {
+        const ctx = await loadCtx(dir);
+        const hooks = vi.fn(async () => ({ ok: true }));
+        const before = fs.readdirSync(ctx.paths.dir, { recursive: true }).map(String).sort();
+        await dispatchPhase("reflect", ctx, ["reflect"], { [flag]: flag === "gold-add" ? "case-1" : true }, {
+          runScriptHooksFn: hooks as never,
+        });
+        expect(process.exitCode).toBe(1);
+        expect(out.join("")).toContain(`--${flag} was removed`);
+        expect(hooks).not.toHaveBeenCalled();
+        expect(fs.readdirSync(ctx.paths.dir, { recursive: true }).map(String).sort()).toEqual(before);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("through the real CLI entry (in-process): `reflect --apply --skip-gate` exits 1 and applies nothing", async () => {
+    const { dir, paths } = await projectWith("");
+    try {
+      const cand = path.join(paths.reflect, "stamp-1", "candidates");
+      fs.mkdirSync(cand, { recursive: true });
+      fs.writeFileSync(path.join(cand, "evaluator.md"), "NEW EVALUATOR PROMPT");
+      await runCli(["reflect", "--apply", "--skip-gate", "--root", dir]);
+      expect(process.exitCode).toBe(1);
+      expect(fs.existsSync(paths.promptFile("evaluator")) && fs.readFileSync(paths.promptFile("evaluator"), "utf8")).not.toBe("NEW EVALUATOR PROMPT");
+      expect(fs.existsSync(path.join(paths.reflect, "stamp-1", "backup"))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("contrast: plain `reflect --apply` through the real CLI applies a clean candidate directly (no gate)", async () => {
+    const { dir, paths } = await projectWith("reflect:\n  ratchet: { enabled: true, roles: [evaluator] }\n");
+    try {
+      const cand = path.join(paths.reflect, "stamp-1", "candidates");
+      fs.mkdirSync(cand, { recursive: true });
+      fs.writeFileSync(path.join(cand, "evaluator.md"), "NEW EVALUATOR PROMPT");
+      await runCli(["reflect", "--apply", "--root", dir]);
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(fs.readFileSync(paths.promptFile("evaluator"), "utf8")).toBe("NEW EVALUATOR PROMPT");
+      expect(fs.existsSync(path.join(paths.reflect, "stamp-1", "ratchet"))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the help text no longer advertises the removed flags or knobs", async () => {
+    await runCli(["help"]);
+    const help = out.join("");
+    expect(help).toContain("reflect [--apply]");
+    expect(help).not.toMatch(/--check-shipped|--commits|--gold-add|--skip-gate|ratchet|shippedCheck/);
+  });
+});
+
+describe("old state.json / attempt ledger / run.json written by removed features still load and render", () => {
+  it("a state.json with preflightBounces + a ledger with a preflight-bounce entry: status and --attempts render", async () => {
+    const { dir, paths } = await projectWith("");
+    try {
+      const runId = "build-old";
+      const state = JSON.parse(fs.readFileSync(paths.state, "utf8"));
+      state.phase = "build";
+      state.build.runId = runId;
+      state.build.items = {
+        "item-001": { status: "passed", round: 2, pivots: 0, criterionFailStreak: {}, costUsd: 0.1, tokensUsed: 10, preflightBounces: 1, lastScore: 88 },
+      };
+      fs.writeFileSync(paths.state, JSON.stringify(state));
+      const ledger = buildAttemptLedgerPath(paths, runId, "item-001");
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      const at = "2026-10-01T00:00:00.000Z";
+      fs.writeFileSync(
+        ledger,
+        [
+          { attemptId: "a1", parentAttemptId: null, lineage: 0, round: 1, kind: "initial", decision: "continue-patch", score: null, verdict: null, verdictPath: null, reason: "preflight bounce: npm test exit 1", cost: 0.05, at },
+          { attemptId: "a2", parentAttemptId: "a1", lineage: 0, round: 2, kind: "patch", decision: "accept", score: 88, verdict: "pass", verdictPath: ".sparra/verdicts/x.md", reason: "patch (pivot averted by refuter): ok", cost: 0.1, at },
+        ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+      );
+
+      const ctx = await loadCtx(dir, { allowUntrusted: true });
+      expect(ctx.store.data.build.items["item-001"]!.status).toBe("passed");
+      expect(readAttemptLedger(ledger)).toHaveLength(2);
+      out = [];
+      expect(() => cmdStatus(ctx, { attempts: true })).not.toThrow();
+      const text = out.join("");
+      expect(text).toContain("item-001 — passed");
+      expect(text).toContain("continue-patch");
+      expect(text).toContain("accept");
+      expect(text).not.toContain("preflightBounces");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a conduct run.json whose decision records carry `shadow` parses and renders (status + --attempts) without it", async () => {
+    const dir = tmp();
+    try {
+      const runDir = path.join(dir, ".sparra", "conduct", "run-old");
+      fs.mkdirSync(path.join(runDir, "unit-001"), { recursive: true });
+      const shadow = { model: "jev-1.13.0", choice: "abandon", probabilities: { abandon: 0.9, pivot: 0.1 }, confidence: 0.9, agreed: true };
+      const decision = {
+        seq: 1, unit: "unit-001", kind: "unit-exhausted", question: "q", options: ["abandon", "pivot"], default: "abandon",
+        status: "resolved", requestedAt: "2026-10-01T00:00:00.000Z", chosen: "abandon", source: "brain", via: "auto",
+        resolvedAt: "2026-10-01T00:00:01.000Z", shadow,
+      };
+      fs.writeFileSync(
+        path.join(runDir, "run.json"),
+        JSON.stringify({
+          runId: "run-old", prompt: "p", status: "completed", createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-01T00:00:02.000Z",
+          maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", decisionSurface: "auto",
+          units: [{ id: "unit-001", title: "One", outcome: "abandoned", briefPath: ".sparra/conduct/run-old/unit-001/brief.md", decisions: [decision] }],
+          landDecisions: [{ ...decision, seq: 2, unit: "", kind: "land-blocked" }],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(runDir, "unit-001", "attempts.jsonl"),
+        JSON.stringify({ attemptId: "a1", parentAttemptId: null, lineage: 0, round: 1, kind: "initial", decision: "abandon", score: 40, verdict: "fail", verdictPath: null, reason: "abandoned", cost: null, at: "2026-10-01T00:00:00.000Z" }) + "\n",
+      );
+      const ctx = await loadCtxForRole(dir, { deferAutoProbe: true });
+      out = [];
+      await cmdConductStatus(ctx, "run-old", { attempts: true });
+      expect(process.exitCode ?? 0).toBe(0);
+      const text = out.join("");
+      expect(text).toContain("run run-old [completed]");
+      expect(text).toContain("unit-001 [abandoned]");
+      expect(text).toContain("abandon");
+      expect(text).not.toMatch(/shadow|jev-1\.13\.0/);
+
+      out = [];
+      await cmdConductList(ctx, {});
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(out.join("")).toContain("run-old");
+      expect(out.join("")).not.toMatch(/shadow/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a new conduct decision record carries no `shadow` key (default config)", () => {
+  it("resolveDecision (auto) returns a resolution with no shadow", async () => {
+    const dir = tmp();
+    try {
+      const req = buildDecisionRequest({ seq: 1, unit: "u", kind: "unit-exhausted", nowMs: 0, timeoutSec: 1 });
+      const res = await resolveDecision(req, { surface: "auto", runDir: dir, nowMs: () => 0, sleep: async () => {} });
+      expect(res).not.toHaveProperty("shadow");
+      expect(req.options).toContain(res.answer);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a real runConduct decision written to run.json has no shadow key and is otherwise the usual record", async () => {
+    const dir = tmp();
+    try {
+      const ctx = await loadCtxForRole(dir, { probeAuto: async () => {} });
+      ctx.config.build.maxRoundsPerItem = 2;
+      const summary = (o: Partial<ParentSummary>): ParentSummary => ({ roleKind: "generator", backend: "stub", model: "stub-1", ok: true, errors: [], tokens: 0, costUsd: 0, ...o });
+      const argVal = (args: string[], flag: string) => args[args.indexOf(flag) + 1];
+      const runRole = async (spec: RunRoleSpec): Promise<ParentSummary> => {
+        const i = spec.args.indexOf("--kind");
+        const kind = i >= 0 ? spec.args[i + 1]! : spec.args[0] === "eval" ? "evaluator" : "?";
+        if (kind === "contract-generator") {
+          fs.writeFileSync(argVal(spec.args, "--contract")!, "C");
+          return summary({ roleKind: "contract-generator", outPath: argVal(spec.args, "--contract") });
+        }
+        if (kind === "contract-evaluator") return summary({ roleKind: "contract-evaluator", contractAgreed: true });
+        if (kind === "generator") return summary({ roleKind: "generator", filesChanged: 1 });
+        return summary({ roleKind: "evaluator", verdict: "fail", sameModelGrade: false });
+      };
+      const decomposer = async (_p: RunSessionParams): Promise<RunResult> => ({
+        ok: true, subtype: "success", sessionId: "d", costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+        resultText: "```json\n" + JSON.stringify([{ id: "unit-001", title: "Unit 1", summary: "Do it.", rationale: "because" }]) + "\n```",
+      });
+      const opts: ConductOptions = { prompt: "build a thing", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto", timeoutSec: 1800 };
+      const res = await runConduct(ctx, opts, { runRole, runSessionFn: decomposer, brain: null, now: () => 0, sleep: async () => {}, pollMs: 0 });
+      const onDisk = JSON.parse(fs.readFileSync(path.join(res.runDir, "run.json"), "utf8")) as ConductRunState;
+      const decisions = onDisk.units[0]!.decisions ?? [];
+      expect(decisions.length).toBeGreaterThan(0);
+      for (const d of decisions) {
+        expect(d).not.toHaveProperty("shadow");
+        expect(d.status).toBe("resolved");
+        expect(d.options).toContain(d.chosen);
+      }
+      expect(fs.readFileSync(path.join(res.runDir, "run.json"), "utf8")).not.toContain('"shadow"');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

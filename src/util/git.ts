@@ -36,8 +36,8 @@ function hooklessGit(root: string, args: string[]): { ok: boolean; out: string }
 /**
  * The ONE harness `git commit`: `git -c core.hooksPath=/dev/null [-c <config>…] commit --no-verify
  * <args>`, so no pre-commit / prepare-commit-msg / commit-msg / post-commit hook ever runs. Every
- * Sparra-initiated commit (`commitPaths`, `commitAll`, the prompt-ratchet replay repo) goes through
- * here. `config` adds further `-c key=value` pairs; `input` is fed on stdin (for `-F -`).
+ * Sparra-initiated commit (`commitPaths`, `commitAll`) goes through here. `config` adds further
+ * `-c key=value` pairs; `input` is fed on stdin (for `-F -`).
  */
 export function hooklessCommit(
   root: string,

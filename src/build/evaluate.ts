@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
@@ -36,66 +34,6 @@ import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./en
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict, type WorkItem } from "./types.ts";
 import type { RoleConfig, SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
-
-/** `evaluateItem`'s prompt-ratchet replay mode: an explicit evaluator template, graded inside `cwd`
- *  (a sanitized standalone replay repo), with its verdict record written under `outDir`. */
-export interface EvalReplay {
-  template: string;
-  outDir: string;
-  cwd: string;
-}
-
-/** Is `child` at or under `parent` (both absolute)? */
-function within(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function realpathOr(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
-/**
- * The replay evaluator's extra deny decider (defense-in-depth on hook-honoring backends; the
- * authoritative barrier is the sanitized standalone replay repo). Refuses any Read/Glob/Grep target or
- * Bash command that reaches into the project root, names a `HOLDOUT.md` basename (case-insensitive),
- * or reaches the replay repo's `.sparra/calibration/gold`.
- */
-export function replayDenyDecider(root: string, replayDir: string): (tool: string, input: unknown) => string | null {
-  const roots = [...new Set([path.resolve(root), realpathOr(path.resolve(root))])];
-  const goldDirs = [...new Set([replayDir, realpathOr(replayDir)])].map((d) => path.join(d, ".sparra", "calibration", "gold"));
-  const escape = (s: string) => s.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&");
-  // A root path mentioned in a command, bounded so `/tmp/abc` never matches `/tmp/abcd`.
-  const rootRx = roots.map((r) => new RegExp(`${escape(r)}(?=$|[/\\s'"\`;|&)])`));
-  const holdoutRx = /holdout\.md/i;
-  const goldRx = /\.sparra\/calibration\/gold/;
-  const deny = "Prompt-ratchet replay: only the replay repo is readable (no project root, holdout, or gold set).";
-  const badPath = (raw: string): boolean => {
-    const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(replayDir, raw);
-    if (roots.some((r) => within(abs, r) || within(realpathOr(abs), r))) return true;
-    if (path.basename(abs).toLowerCase() === "holdout.md") return true;
-    return goldDirs.some((g) => within(abs, g) || within(realpathOr(abs), g));
-  };
-  return (tool, input) => {
-    const i = input as { file_path?: string; path?: string; pattern?: string; glob?: string; command?: string } | undefined;
-    if (tool === "Read" || tool === "Glob" || tool === "Grep") {
-      const target = i?.file_path ?? i?.path;
-      if (target && badPath(target)) return deny;
-      for (const pat of [i?.pattern, i?.glob]) {
-        if (pat && (holdoutRx.test(pat) || goldRx.test(pat) || rootRx.some((rx) => rx.test(pat)))) return deny;
-      }
-    }
-    if (tool === "Bash") {
-      const cmd = i?.command ?? "";
-      if (holdoutRx.test(cmd) || goldRx.test(cmd) || rootRx.some((rx) => rx.test(cmd))) return deny;
-    }
-    return null;
-  };
-}
 
 export interface EvalOutput {
   verdict: Verdict;
@@ -260,13 +198,8 @@ export async function evaluateItem(args: {
   priorRetirements?: RetiredHoldout[];
   /** Injectable for tests: the Jev client factory + timeout clock behind `evaluator.envBlockJudge`. */
   envBlockDeps?: EnvBlockDeps;
-  /** Prompt-ratchet replay (`src/phases/reflectRatchet.ts`): grade a gold case with an EXPLICIT
-   *  evaluator template (never read from `.sparra/prompts/`) inside an isolated replay repo. */
-  replay?: EvalReplay;
 }): Promise<EvalOutput> {
-  const { ctx, item, contractText, round, replay } = args;
-  // A replay grades the replay repo, never the project's own workspace.
-  const workspaceDir = replay ? replay.cwd : args.workspaceDir;
+  const { ctx, item, contractText, workspaceDir, round } = args;
   const role = args.role ?? ctx.config.roles.evaluator;
   const run = args.runSessionFn ?? runSession;
   // Capability-driven exercise wiring: only a backend that can HOST the in-process exercise MCP
@@ -284,8 +217,7 @@ export async function evaluateItem(args: {
     judge: true,
     sandbox: ctx.config.exercise.sandbox,
     hasBranch: !!ctx.store.data.build.branch,
-    // A replay repo is a throwaway standalone checkout — an isolation boundary like a worktree.
-    isWorktree: () => !!replay || isLinkedWorktree(workspaceDir),
+    isWorktree: () => isLinkedWorktree(workspaceDir),
   });
   const exerciseScratch = exerciseMode !== "read-only";
   const refusal = fullAccessRefusalWarning({
@@ -305,22 +237,21 @@ export async function evaluateItem(args: {
   if (appleWarning) warn(appleWarning);
   const integrityDeps = args.integrityDeps ?? realIntegrityDeps();
 
-  const system = fill(replay ? replay.template : await loadPrompt(ctx.paths, "evaluator"), {
+  const system = fill(await loadPrompt(ctx.paths, "evaluator"), {
     EXERCISE_GUIDANCE: exerciser.guidance,
     // Backend-aware PROCESS-step run-instruction: a no-inProcessMcp evaluator's STATIC template must
     // carry NO `mcp__exercise__` mandate (it has no such tool) — same `inProcessMcp` flag threaded above.
     EXERCISE_RUN_INSTRUCTION: exerciseRunInstruction(inProcessMcp),
     EXISTING_TESTS: existingTestsText(ctx),
     RUBRIC: rubricText(ctx),
-    CALIBRATION: replay ? "" : calibrationText(ctx),
+    CALIBRATION: calibrationText(ctx),
   });
-  // A replay carries no project memory, holdout, or prior retirements — it grades the gold case alone.
-  const memory = replay ? "" : memorySection(args.priorLearnings ?? (await readMemory(ctx.paths)));
-  const holdoutText = replay ? "" : await readHoldout(ctx);
+  const memory = memorySection(args.priorLearnings ?? (await readMemory(ctx.paths)));
+  const holdoutText = await readHoldout(ctx);
   const holdout = holdoutSection(holdoutText);
   // RETIRED-HOLDOUT threading: later rounds inject the settled retirements (no whipsaw). Read from
   // the durable verdict channel on disk when the build loop didn't pass them (resume-safe).
-  const priorRetirements = replay ? [] : args.priorRetirements ?? (await readPriorRetirements(ctx, item.id, round, args.runId));
+  const priorRetirements = args.priorRetirements ?? (await readPriorRetirements(ctx, item.id, round, args.runId));
   const retirement = retirementBlock(priorRetirements);
 
   // KNOWN-limits block for THIS judge. A no-OS-sandbox Claude backend gets no sandbox-policy rows but
@@ -357,8 +288,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
     model: role.model,
     effort: role.effort,
     cwd: workspaceDir,
-    // A replay reaches only its own repo — never the project root or extra read dirs.
-    additionalDirectories: replay ? undefined : buildReadDirs(ctx, workspaceDir),
+    additionalDirectories: buildReadDirs(ctx, workspaceDir),
     tools: ["Read", "Glob", "Grep", "Bash"],
     // Writable-scratch session env: redirect TMPDIR / clang cache into a per-run scratch dir so a
     // read-only Codex sandbox / unwritable $HOME doesn't EPERM Vitest's temp writes, the tsx IPC
@@ -370,7 +300,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
     // EXCEPT the runner worker/reporter-RPC-timeout signature (whole-file aborts on onTaskUpdate with
     // zero failing assertions = CPU saturation → UN-RUN), which the injected KNOWN RUNNER LIMITS carves out.
     env: withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspaceDir)),
-    skills: replay ? [] : skillsForRole(ctx, "evaluator"),
+    skills: skillsForRole(ctx, "evaluator"),
     // Attach the in-process exercise server ONLY to a backend that can host it; a Codex evaluator
     // would silently drop it, so it exercises via its native runner (see guidance) instead.
     ...(inProcessMcp ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers } : {}),
@@ -379,7 +309,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
     // Picks WHICH relaxed mode the scratch carve-out grants (see `codexSandboxMode`); omitted for
     // workspace-write so the default request shape is byte-identical to before the knob existed.
     ...(exerciseMode === "danger-full-access" ? { sandbox: "danger-full-access" as const } : {}),
-    ...(replay ? evaluatorGuard(ctx, { extraDeny: [replayDenyDecider(ctx.root, replay.cwd)] }) : evaluatorGuard(ctx)),
+    ...evaluatorGuard(ctx),
     maxTurns: ctx.config.build.maxTurnsPerSession,
     maxBudgetUsd: args.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem,
     traceDir: args.traceDir,
@@ -678,9 +608,8 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
   // Durable, holdout-SAFE retirement section (keyed by holdoutId, names the cited clause) — the
   // channel later rounds thread from (`readPriorRetirements`), mirroring the ACCEPTED-BLOCKING file.
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
-  // A replay never touches the durable verdict channel: its record lands under the replay's outDir.
   await writeText(
-    replay ? path.join(replay.outDir, "verdict.md") : ctx.paths.verdictFile(item.id, round, args.runId),
+    ctx.paths.verdictFile(item.id, round, args.runId),
     `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}${renderEnvBlockSection(verdict.envBlock)}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
   );
 

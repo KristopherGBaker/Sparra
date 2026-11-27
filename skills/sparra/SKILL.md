@@ -79,7 +79,7 @@ sparra freeze          # the human gate — locks PLAN.md (+ CODEBASE_MAP/HOLDOU
 sparra build           # the autonomous generator↔evaluator loop
 sparra measure [dir]   # run measure.command → parse JSON metrics → diff vs baseline (compare-only; --set-baseline; --worktree)
 sparra reflect [--traces <glob-or-dir>] # propose prompt edits from build or role-run traces (--apply to accept)
-sparra reflect --upstream [--done <ids>] [--wontdo <ids>] [--reason "…"] [--clear] [--check-shipped [--commits <n>]]  # list/triage harness reflections in ~/.sparra/reflections (SPARRA_HOME), ranked by recurrence ×N DESC; --clear archives ALL; --check-shipped prints (never applies) a --done line for findings a recent commit already fixed
+sparra reflect --upstream [--done <ids>] [--wontdo <ids>] [--reason "…"] [--clear]  # list/triage harness reflections in ~/.sparra/reflections (SPARRA_HOME), ranked by recurrence ×N DESC; --clear archives ALL
 sparra prompts status  # 3-way drift vs defaults: same/stale(newer default)/local(your edit)/conflict/drifted/missing
 sparra prompts sync    # adopt STALE only (safe); --role <r> or --all force-overwrite (discards edits); --dry-run
 # A `stale` (newer-default) prompt is surfaced once on the build AND `sparra eval`/`role run`/`sparra-loop` paths.
@@ -119,9 +119,7 @@ successful land — never fatal on failure). **Resume** a crashed/interrupted ru
 `sparra conduct --resume <runId> [--commit|--merge|--land|--push] [--auto]`. **Inspect with zero
 spend**: `--status <runId> [--attempts]` / `--list`. A decision engine parks judgment points
 (park / park-timeout / `--auto`), answerable via file, TTY, `--decide <runId> <seq> <answer>`, or
-the HTTP bridge. Opt-in `conduct.shadowJudge.enabled` (sends the holdout-safe decision request to
-TypeSafe) records Jev's answer beside each decision as `shadow` in `run.json` — informational, never
-decides. Cross-unit learning appends holdout-safe outcome lines to `.sparra/memory.md` (and structured records to `.sparra/memory.jsonl`).
+the HTTP bridge. Cross-unit learning appends holdout-safe outcome lines to `.sparra/memory.md` (and structured records to `.sparra/memory.jsonl`).
 Full flag-by-flag reference (brain modes, resume semantics, bridge parity, multi-round re-grades,
 push/land gating details): **[subskills/configure.md](subskills/configure.md)** and
 **[docs/conduct.md](../../docs/conduct.md)**.
@@ -181,22 +179,23 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   gate, and cross-model re-grade gate (all off by default; see subskill for semantics).
 - **`evaluator.envBlockJudge`** — opt-in Jev annotation of failed assertions that likely couldn't
   run in the grader's sandbox; freezes their pivot streaks, never changes the verdict (off by default).
-- **`build.refute`** + **`roles.refuter`** — opt-in refute-the-fail: only when a failed round would
-  pivot/escalate, one read-only different-model session tries to refute each failing assertion;
-  refuted ids freeze their streaks, the verdict is unchanged (off by default; same-model → skipped).
-- **TypeSafe Jev knobs** (`envBlockJudge`, `reflect.dedupe`, `--check-shipped`, `conduct.shadowJudge`)
+- **Removed knobs (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
+  `build.refute`, `build.preflightVerify`, `roles.refuter`: a config still carrying them loads with ONE
+  `removed config keys ignored: …` warning (safe to delete them); the reflect flags `--check-shipped`,
+  `--commits`, `--gold-add`, `--skip-gate` now exit 1 naming the removal.
+- **TypeSafe Jev knobs** (`envBlockJudge`, `reflect.dedupe`)
   all need `$TYPESAFE_API_KEY` (never in config), are fail-open, and only annotate/suggest — never grade.
   Before proposing a NEW Jev use, read **[docs/jev.md](../../docs/jev.md)**: its design rules, and the
   candidates already tested and rejected (contract overreach, rubber-stamp passes).
 - **`git.autoCommit` / `pullBeforeWork`**, **`build.skills` / `extraReadDirs`**, **`scriptHooks`** —
   per-item conventional commits, pre-build ff-only sync, agent skills per role, extra read-only
   dirs, and external lifecycle hooks. Harness commits run no repo git hook and never include a
-  `.sparra/` control file (left uncommitted with a warning); a skill/gold-case symlink resolving
+  `.sparra/` control file (left uncommitted with a warning); a skill symlink resolving
   outside its dir is rejected.
 - **Eval integrity & reliability** — provenance guards (`expectedHead`/`evalBaseRef`), a verified
   baseline (`baselineCommand`), fallback/`sameModelGrade` signaling, `build.autoRestart` (provider
   limits) and `build.escalateAfterRounds`/`assertionEscalateAfter` (quality escalation),
-  `build.preflightVerify` and `build.distillTechnique` — all detailed in the subskill.
+  and `build.distillTechnique` — all detailed in the subskill.
 
 See **[subskills/configure.md](subskills/configure.md)** for the exact semantics of every knob
 above (plus `build.env`, `exercise.sandbox`, and the default writable-scratch env layer — see
@@ -313,9 +312,7 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   could not execute a gate; `exerciseStatus: mixed` means some gates ran and some were env-blocked,
   while `blocked` means nothing ran. Treat UN-RUN as no signal, not a product failure. With the
   opt-in `evaluator.envBlockJudge`, a FAILED assertion Jev judges env-blocked (`envBlock`, `auto`
-  band) likewise doesn't advance pivot streaks — but it stays a failure in the verdict. Likewise,
-  with opt-in `build.refute`, a failure the different-model refuter refutes just before a
-  pivot/escalation would fire is no-signal for the streaks (see the verdict's `## Refutation` section).
+  band) likewise doesn't advance pivot streaks — but it stays a failure in the verdict.
 - **Never commits to your main branch.** Existing repos build on a worktree/branch; opt into
   per-item conventional commits *on that branch* with `git.autoCommit` (never main/in-place).
 - **Skills are declared, not ambient.** List them in `build.skills` / `roles.*.skills`;
@@ -339,11 +336,5 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   From the Sparra repo, `sparra reflect --upstream` lists every finding ranked by recurrence `×N` DESC with a
   global 1-based index; `--done <ids>` / `--wontdo <ids>` (comma-separated, optional `--reason "<text>"`) triage
   individual findings into `archive/` and leave the un-triaged ones to resurface next run, while `--clear`
-  archives ALL files at once. `--upstream --check-shipped [--commits <n>]` (alone; sends finding + commit text to
-  TypeSafe, key from `reflect.dedupe.apiKeyEnv`) judges each finding against the last `n` non-merge commits and
-  prints a ready-to-run `--done … --reason "shipped (Jev check): <shas>"` — it never triages. Nothing is applied automatically.
-  Opt-in **`reflect.ratchet.enabled`** gates `reflect --apply`: an `evaluator` candidate is replayed vs the live prompt
-  over the gold set `.sparra/calibration/gold/<id>/` (capture: `reflect --gold-add <id> --contract <p> --ref <rev>
-  --expect pass|fail [--failed <ids>]`, zero-spend; a case whose `case.json`/`contract.md` is a symlink or
-  realpaths outside its dir is rejected unread) and promoted only if it regresses no case; fails closed on zero
-  cases / cost cap / session error; `--apply --skip-gate` bypasses with a warning. Report: `reflect/<stamp>/ratchet/<role>.json`.
+  archives ALL files at once. Nothing is applied automatically. `reflect --apply` applies clean candidates
+  directly (no gate) and still refuses a holdout-bearing non-evaluator candidate.

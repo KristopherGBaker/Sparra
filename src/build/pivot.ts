@@ -14,17 +14,8 @@ export interface PivotDecision {
  * GAN-style pivot: update per-criterion fail streaks from this round's verdict.
  * If any single criterion has stayed below the threshold for N consecutive rounds,
  * signal a pivot (discard & restart the item from scratch rather than patching).
- *
- * `refuted` (optional): assertion keys an independent refuter showed the artifact actually satisfies
- * (`src/build/refute.ts`). They join the SAME no-signal set as Jev auto-band env-blocked ids — omitted
- * or empty is exactly today's behavior.
  */
-export function updateStreaksAndDecide(
-  item: ItemState,
-  verdict: Verdict,
-  config: SparraConfig,
-  refuted?: ReadonlySet<string>,
-): PivotDecision {
+export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config: SparraConfig): PivotDecision {
   // A BLOCKED exercise is inconclusive (environment, not the artifact) — it must not move the
   // GAN-pivot machinery at all: don't advance any streak, never pivot. Keeps correct work from
   // being discarded just because the exercise couldn't run.
@@ -36,13 +27,11 @@ export function updateStreaksAndDecide(
   if (allAssertionsUnrun) {
     return { pivot: false, criterion: undefined, streaks: { ...item.criterionFailStreak } };
   }
-  // Every failed runnable assertion is one Jev judged environment-blocked (`envBlock`, auto band) or
-  // the refuter refuted: the round carries no artifact signal, so — exactly like a blocked exercise —
-  // freeze the streaks.
-  const noSignal = autoEnvBlockedKeys(verdict);
-  for (const key of refuted ?? []) noSignal.add(key);
+  // Every failed runnable assertion is one Jev judged environment-blocked (`envBlock`, auto band):
+  // the round carries no artifact signal, so — exactly like a blocked exercise — freeze the streaks.
+  const envBlocked = autoEnvBlockedKeys(verdict);
   const failedRunnable = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
-  if (failedRunnable.length > 0 && failedRunnable.every((a) => noSignal.has(assertionKey(a.id)))) {
+  if (failedRunnable.length > 0 && failedRunnable.every((a) => envBlocked.has(assertionKey(a.id)))) {
     return { pivot: false, criterion: undefined, streaks: { ...item.criterionFailStreak } };
   }
   const streaks = { ...item.criterionFailStreak };
@@ -76,19 +65,15 @@ export function updateStreaksAndDecide(
  * `updateStreaksAndDecide` zeroes a criterion whose score is at/above threshold, so a fixed
  * assertion can't keep a stale streak and spuriously escalate. Un-run ids carry no signal and are
  * left untouched. An id Jev judged environment-blocked (`envBlock`, auto band) is treated exactly
- * like an un-run id. A `refuted` id (see `updateStreaksAndDecide`) is no-signal for ITS OWN streak
- * too — left untouched — but, unlike a verdict where nothing could run, a round whose failures were
- * refuted still carries signal for every other id (a previously-tracked absent id still resets).
- * Returns a fresh map (never mutates `item`).
+ * like an un-run id. Returns a fresh map (never mutates `item`).
  */
-export function updateAssertionStreaks(item: ItemState, verdict: Verdict, refuted?: ReadonlySet<string>): Record<string, number> {
+export function updateAssertionStreaks(item: ItemState, verdict: Verdict): Record<string, number> {
   const streaks = { ...(item.assertionFailStreak ?? {}) };
   if (verdict.exerciseStatus === "blocked") return streaks;
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   for (const key of autoEnvBlockedKeys(verdict)) unrun.add(key);
   const allAssertionsUnrun = verdict.assertions.length > 0 && verdict.assertions.every((a) => unrun.has(assertionKey(a.id)));
   if (allAssertionsUnrun) return streaks;
-  for (const key of refuted ?? []) unrun.add(key);
   // Keys of the ids that FAILED with a live signal this round (un-run ids are no-signal, excluded).
   const failing = new Set(verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id))).map((a) => assertionKey(a.id)));
   // Reset every previously-tracked id that is NOT failing this round and still carries a signal
@@ -103,18 +88,12 @@ export function updateAssertionStreaks(item: ItemState, verdict: Verdict, refute
 }
 
 /** Failed assertion ids whose streak has reached the escalation threshold (`>= after`, `after > 0`).
- *  Un-run ids, Jev-judged environment-blocked (auto band) ids and `refuted` ids never qualify. Empty
- *  when escalation is disabled (`after <= 0`) or nothing is at streak. */
-export function assertionsToEscalate(
-  streaks: Record<string, number>,
-  verdict: Verdict,
-  after: number,
-  refuted?: ReadonlySet<string>,
-): AssertionId[] {
+ *  Un-run ids and Jev-judged environment-blocked (auto band) ids never qualify. Empty when escalation
+ *  is disabled (`after <= 0`) or nothing is at streak. */
+export function assertionsToEscalate(streaks: Record<string, number>, verdict: Verdict, after: number): AssertionId[] {
   if (after <= 0) return [];
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   for (const key of autoEnvBlockedKeys(verdict)) unrun.add(key);
-  for (const key of refuted ?? []) unrun.add(key);
   return verdict.assertions
     .filter((a) => !a.pass && !unrun.has(assertionKey(a.id)) && (streaks[assertionKey(a.id)] ?? 0) >= after)
     .map((a) => a.id);

@@ -147,7 +147,7 @@ const OPTS = (o: Partial<ConductOptions> = {}): ConductOptions => ({
 /** The two paths every scheduling assertion runs against. */
 const PATHS: Array<{ name: string; opts: Partial<ConductOptions>; deps: Partial<ConductDeps> }> = [
   { name: "deterministic", opts: {}, deps: {} },
-  { name: "brain (hybrid)", opts: { brain: "hybrid", surface: "auto" }, deps: { brain: null, shadowJudge: null } },
+  { name: "brain (hybrid)", opts: { brain: "hybrid", surface: "auto" }, deps: { brain: null } },
 ];
 
 function readState(ctx: Ctx, runId: string): ConductRunState {
@@ -520,7 +520,6 @@ describe("conduct --status / --dry-run render dependencies (assertions 7–8)", 
         runRole: runner.runRole,
         ensureUnitWorktreeFn: fakeWorktreeFn(),
         brain: null,
-        shadowJudge: null,
       });
       expect(res.status).toBe("resumed");
       if (res.status !== "resumed") return;
@@ -567,7 +566,6 @@ describe("conduct --resume with dependencies (assertion 13)", () => {
         runRole: runner.runRole,
         ensureUnitWorktreeFn: fakeWorktreeFn(),
         brain: null,
-        shadowJudge: null,
       });
       expect(res.status).toBe("resumed");
       const rj = readState(ctx, "conduct-R1");
@@ -596,7 +594,6 @@ describe("conduct --resume with dependencies (assertion 13)", () => {
         runRole: runner.runRole,
         ensureUnitWorktreeFn: fakeWorktreeFn(),
         brain: null,
-        shadowJudge: null,
       });
       const rj = readState(ctx, "conduct-R2");
       expect(rj.units.find((u) => u.id === "u1")!.outcome).toBe("exhausted");
@@ -622,7 +619,6 @@ describe("conduct --resume with dependencies (assertion 13)", () => {
         runRole: runner.runRole,
         ensureUnitWorktreeFn: fakeWorktreeFn(),
         brain: null,
-        shadowJudge: null,
       });
       const rj = readState(ctx, "conduct-R3");
       expect(rj.units.find((u) => u.id === "u2")!.outcome).toBe("blocked");

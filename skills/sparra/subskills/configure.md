@@ -170,12 +170,6 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   the core is re-validated by the full safety rules; **(b)** a trailing output-shaping filter pipe
   (e.g. `npm test 2>&1 | tail -20`). Both compose freely. The harness executor (`build.verifyCommands`
   as config entries) still runs each entry as a single shell-less argv — no pipe/chain/env-prefix.
-- **`build.preflightVerify`** — off by default. When on, after each generation and **before** the
-  evaluator, the harness runs the contract's own *"I will verify by"* commands via the safe
-  executor; a deterministic **behavioral** failure **skips the evaluator that round** and bounces
-  back to the generator with the (holdout-redacted) output — so a generation that fails its own
-  gates never costs a full evaluator session. usage/unsafe/all-green fall through to the evaluator;
-  capped at one bounce before an evaluator round must run.
 - **`build.distillTechnique`** — off by default. When on, at each item terminal (pass **or** fail)
   the harness distills **one** 1–2 line transferable **technique** (what FIXED / was tried on the
   item) from the item's durable round history (last report + attempt ledger) and appends it to
@@ -292,24 +286,16 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`build.extraReadDirs`** — extra dirs the build (generator + evaluator) may READ (added to
   `additionalDirectories`). For big assets you don't want in git (e.g. a model): pre-stage once,
   list the dir, no commit/network. Absolute, `~`, or repo-relative.
-- **`conduct.shadowJudge`** — opt-in (`enabled: false`) SHADOW-MODE Jev judgment on `sparra conduct`
-  decisions. **Enabling sends the holdout-safe decision request (kind, question, scalar context) to
-  TypeSafe.** Jev's `choice`/`probabilities`/`confidence` are recorded as `shadow` beside each real
-  resolution in `run.json` and never change or fail it. `model` pinned (`jev-1.13.0`), `apiKeyEnv` NAMES
-  the env var (default `TYPESAFE_API_KEY`; never put the key in config), `timeoutMs` (5000) = max wait
-  AFTER the real answer. Unset key → one `warn`, no shadow; bad value → default + one `warn`.
 - **`reflect.dedupe`** — opt-in (`enabled: false`) semantic recurrence matching for the upstream
   inbox via TypeSafe Jev. **Enabling sends holdout-redacted finding text to TypeSafe.** `model` is a
   pinned ID (`jev-1.13.0`), `apiKeyEnv` NAMES the env var holding the key (default `TYPESAFE_API_KEY`;
   never put the key in config). `same ≥ autoThreshold` (0.9) + `same_defect` auto-merges; `≥
   suggestThreshold` (0.5) adds up to `maxSuggestions` (3) `POSSIBLE-RECURRENCE-OF:` lines;
   `concurrency` (8) bounds requests. Unset key / judge failure / bad value → exact-only routing.
-- **`reflect.shippedCheck`** — knobs for `sparra reflect --upstream --check-shipped [--commits <n>]`, which
-  judges each live inbox finding against the last `commits` (30) non-merge commits of the current repo and
-  PRINTS a `--done` suggestion (never triages). Reuses `reflect.dedupe.model`/`apiKeyEnv` but needs no
-  `dedupe.enabled` (the flag is the consent; **sends finding + commit text to TypeSafe**). A pair suggests
-  only at Noul `≥ threshold` (0.8) AND choice `fixes`; `concurrency` (8) bounds requests. Unset key → warn,
-  listing only; bad value → default with one warn.
+- **Removed keys (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
+  `build.refute`, `build.preflightVerify`, `roles.refuter`. A config still carrying them loads; the keys
+  are dropped with ONE `removed config keys ignored: …` warning naming them (never part of the trust
+  hash). Suggest deleting them; nothing else to migrate.
 - **`scriptHooks`** — user-configurable **external scripts** at harness lifecycle points
   (`onRunStart`/`onRunComplete`/`onPhaseStart`/`onPhaseEnd`/`onUnitStart`/`onUnitComplete`/
   `onDecisionParked`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks

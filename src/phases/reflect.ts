@@ -22,15 +22,6 @@ import {
   type JevClientFactory,
   type PairJudge,
 } from "./reflectDedupe.ts";
-import {
-  runShippedCheck,
-  validateShippedFlags,
-  type CommitSource,
-  type ShippedCheckOptions,
-  type ShippedClientFactory,
-  type ShippedJudge,
-} from "./reflectShipped.ts";
-import { addGoldCase, gateCandidates, normalizeRatchetConfig, type RatchetSeams } from "./reflectRatchet.ts";
 
 /** Optional semantic-dedupe inputs for `routeUpstreamFinding`; absent → exact-only routing. */
 export interface RouteOptions {
@@ -42,14 +33,16 @@ export interface RouteOptions {
   clientFactory?: JevClientFactory;
 }
 
-/** Test seams for `--check-shipped`; production leaves all unset (real Jev judge + real `git log`). */
-export interface ShippedSeams {
-  /** Injected (finding, commit) judge. */
-  shippedJudge?: ShippedJudge;
-  /** Injected SDK-client factory for the real judge. */
-  shippedClientFactory?: ShippedClientFactory;
-  /** Injected commit reader. */
-  commitSource?: CommitSource;
+/** `reflect` flags whose features were removed (2026-11-27): `--check-shipped`/`--commits` (the
+ *  shipped check) and `--gold-add`/`--skip-gate` (the prompt ratchet). */
+const REMOVED_REFLECT_FLAGS = ["check-shipped", "commits", "gold-add", "skip-gate"] as const;
+
+/** The error for a removed `reflect` flag, or null. Checked before any hook, write, or session. */
+export function removedReflectFlagError(flags: Record<string, unknown>): string | null {
+  const present = REMOVED_REFLECT_FLAGS.filter((f) => flags[f] !== undefined);
+  if (present.length === 0) return null;
+  const list = present.map((f) => `--${f}`).join(", ");
+  return `reflect: ${list} ${present.length === 1 ? "was" : "were"} removed (2026-11-27) and ${present.length === 1 ? "is" : "are"} no longer supported.`;
 }
 
 /** The user-level Sparra home (cross-project), overridable via SPARRA_HOME (mirrors SPARRA_DEBUG). */
@@ -226,8 +219,6 @@ async function showUpstream(opts: {
   wontdo?: string | boolean;
   reason?: string;
   now?: () => Date;
-  /** `--check-shipped`: after the listing, print `--done` suggestions for findings a recent commit fixed. */
-  shipped?: { ctx: Ctx } & ShippedCheckOptions;
 }): Promise<void> {
   banner("REFLECT · UPSTREAM");
   const dir = upstreamInboxDir();
@@ -265,7 +256,6 @@ async function showUpstream(opts: {
         `or ${color.bold("--clear")} to archive all.`
     );
   }
-  if (opts.shipped) await runShippedCheck(opts.shipped.ctx, findings, opts.shipped);
 }
 
 function listReflectDirs(reflectRoot: string): string[] {
@@ -472,44 +462,11 @@ export async function cmdReflect(
     dedupeJudge?: PairJudge;
     /** Test seam: injected SDK-client factory for the real Jev judge. */
     dedupeClientFactory?: JevClientFactory;
-    /** `--check-shipped` (with `--upstream`): flag inbox findings a recent commit already fixed. */
-    checkShipped?: boolean | string;
-    /** `--commits <n>`: how many recent commits `--check-shipped` compares against (needs `--check-shipped`). */
-    commits?: string | number | boolean;
-    /** `--gold-add <case-id>` (+ `contract`/`ref`/`expect`/`failed`): capture one prompt-ratchet gold case. Zero-spend. */
-    goldAdd?: string;
-    contract?: string;
-    ref?: string;
-    expect?: string;
-    failed?: string;
-    /** `--apply --skip-gate`: bypass the prompt-ratchet gate (applies with a loud warning). */
-    skipGate?: boolean;
-  } & ShippedSeams &
-    RatchetSeams = {}
+  } = {}
 ): Promise<void> {
-  // Validate FIRST: a bad flag combination must reach no judge, client, or model session.
-  const shipped = validateShippedFlags(opts);
-  if (opts.goldAdd !== undefined) {
-    if (opts.apply || opts.upstream) throw new Error("--gold-add cannot be combined with --apply or --upstream");
-    await addGoldCase(
-      ctx,
-      { id: opts.goldAdd, contract: opts.contract ?? "", ref: opts.ref ?? "", expect: opts.expect ?? "", failed: opts.failed },
-      opts,
-    );
-    return;
-  }
   if (opts.upstream)
-    return showUpstream({
-      clear: opts.clear,
-      done: opts.done,
-      wontdo: opts.wontdo,
-      reason: opts.reason,
-      now: opts.now,
-      shipped: shipped.check
-        ? { ctx, commits: shipped.commits, judge: opts.shippedJudge, clientFactory: opts.shippedClientFactory, commitSource: opts.commitSource }
-        : undefined,
-    });
-  if (opts.apply) return applyReflection(ctx, opts);
+    return showUpstream({ clear: opts.clear, done: opts.done, wontdo: opts.wontdo, reason: opts.reason, now: opts.now });
+  if (opts.apply) return applyReflection(ctx);
   const run = opts.runSessionFn ?? runSession;
 
   banner("SELF-IMPROVEMENT · REFLECT");
@@ -707,10 +664,8 @@ Write ONLY inside ${path.relative(ctx.root, outDir)}/.`;
   info(`Apply with: ${color.bold("sparra reflect --apply")}  (backs up current prompts first)`);
 }
 
-/** Apply the most recent reflection's candidate prompts, backing up the current ones. With
- *  `reflect.ratchet.enabled`, each gated role's candidate is promoted only through the gold-set replay
- *  gate (`reflectRatchet.ts`); off, this is byte-identical to the ungated apply. */
-export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & RatchetSeams = {}): Promise<void> {
+/** Apply the most recent reflection's candidate prompts, backing up the current ones. */
+export async function applyReflection(ctx: Ctx): Promise<void> {
   banner("REFLECT · APPLY");
   const dirs = listReflectDirs(ctx.paths.reflect).filter((d) => exists(path.join(d, "candidates")));
   const latest = dirs[dirs.length - 1];
@@ -724,7 +679,7 @@ export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & R
   // Holdout wall: a candidate becomes `.sparra/prompts/<role>.md`, the SYSTEM prompt `loadPrompt`
   // hands that role — and the reflector may have read holdout-bearing evaluator traces. A candidate
   // for any role but the evaluator (the one role allowed to see holdout) that carries a holdout line is
-  // REFUSED before the gate or any write; the other candidates still apply, then the refusal throws.
+  // REFUSED before any write; the other candidates still apply, then the refusal throws.
   const holdoutText = await readHoldout(ctx);
   const refused: string[] = [];
   const candidates = fs.readdirSync(candidatesDir).filter((f) => {
@@ -739,20 +694,9 @@ export async function applyReflection(ctx: Ctx, opts: { skipGate?: boolean } & R
       return false;
     }
   });
-  const ratchet = normalizeRatchetConfig(ctx.config.reflect?.ratchet);
-  const allowed = ratchet.enabled
-    ? await gateCandidates(ctx, {
-        stampDir: latest,
-        candidates: candidates.map((f) => ({ role: f.replace(/\.md$/, ""), text: fs.readFileSync(path.join(candidatesDir, f), "utf8") })),
-        cfg: ratchet,
-        skipGate: opts.skipGate,
-        seams: opts,
-      })
-    : null;
   let applied = 0;
   for (const f of candidates) {
     const role = f.replace(/\.md$/, "");
-    if (allowed && !allowed.has(role)) continue; // gated and not promoted: the live prompt stays as-is
     const live = ctx.paths.promptFile(role);
     const cur = exists(live) ? fs.readFileSync(live, "utf8") : "";
     await writeText(path.join(backupDir, f), cur);

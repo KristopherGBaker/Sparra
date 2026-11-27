@@ -229,7 +229,7 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     const roles = Object.keys(DEFAULT_PROMPTS).filter((r) => r !== "reflector").sort();
     const h = createHash("sha256");
     for (const r of roles) h.update(r + " " + DEFAULT_PROMPTS[r]! + " ");
-    expect(roles).toHaveLength(15);
+    expect(roles).toHaveLength(14);
     // Regenerated 2026-07-06 (capability-gap cycle): prompt-auditor now audits for READABILITY
     // (not just terseness); contract-generator gained the mandated-side-effects, monotonic-floor,
     // and reset/clear degenerate-test clauses; the generator gained the monotonic-floor + reset/clear
@@ -352,7 +352,9 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // Regenerated 2026-10-05 (U7 refute-the-fail): a NEW non-reflector prompt — `refuter` — was added
     // (the opt-in `build.refute` different-model refutation before a pivot/escalation), so the sorted
     // non-reflector set grew from 14 to 15 and this digest changed. No existing prompt was edited.
-    expect(h.digest("hex")).toBe("58bc1b82dc888903ca2174e7cb0dd2d360b9ea53d369212ce011fd8523dd32d2");
+    // Regenerated 2026-11-27 (simp-e1): `build.refute` was removed with its `refuter` prompt, so the set
+    // is back to 14 and the digest is the pre-refuter one again. No existing prompt was edited.
+    expect(h.digest("hex")).toBe("d967530ffe1be51b330a44dcae609c0226979951cb5a34b0ad40fc2098859d77");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

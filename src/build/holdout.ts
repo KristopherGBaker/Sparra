@@ -109,7 +109,7 @@ export function assertNoHoldoutLeak(role: string, prompt: string, holdoutText: s
 /**
  * The SYSTEM-prompt half of the prompt wall — the ONE load path for every forbid role's system
  * prompt (generator, reviewer, contract-generator/-evaluator, decomposer, reconciler, committer,
- * refuter, conductor brain; never the evaluator, which may see the holdout). `assertNoHoldoutLeak`
+ * conductor brain; never the evaluator, which may see the holdout). `assertNoHoldoutLeak`
  * on the task alone misses the system prompt, yet `loadPrompt` returns `.sparra/prompts/<role>.md`
  * verbatim when present — a file `reflect --apply` writes from candidates reflected on evaluator
  * traces. Loads the prompt and throws BEFORE any backend call if it carries a holdout line, with a

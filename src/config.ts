@@ -127,10 +127,6 @@ export interface SparraConfig {
     evaluatorSecond?: RoleConfig;
     /** Independent code review of the generated diff/source (opt-in via `review`). */
     reviewer: RoleConfig;
-    /** Tries to refute a failed round's failing assertions before a pivot/escalation (opt-in via
-     *  `build.refute`). Read-only and holdout-forbid; must differ (backend+model) from the
-     *  evaluator that graded the round, else refutation is skipped. */
-    refuter: RoleConfig;
     /** Authors the conventional commit(s) for an accepted item (when `git.agentCommits`).
      *  A small, well-bounded task — defaults to a cheap model. Read-only: it emits a commit
      *  PLAN; the harness executes it. */
@@ -414,18 +410,6 @@ export interface SparraConfig {
      */
     flakinessLoadRerun: boolean;
     /**
-     * Pre-evaluator PREFLIGHT gate (no model): after each generation and BEFORE the adversarial
-     * evaluator, run the contract's OWN "I will verify by" commands once via the safe executor.
-     * On a deterministic BEHAVIORAL failure (a command ran, exited nonzero, and is not a broken/
-     * usage or unsafe command) the round SKIPS the evaluator and bounces straight back to the
-     * generator with the (holdout-redacted) command output — so a generation that fails its own
-     * gates never costs a full evaluator session. Capped at ONE bounce before an evaluator round
-     * must run (so preflight can never loop the item without the evaluator weighing in). usage/
-     * unsafe/all-green outcomes fall through to the evaluator unchanged. Off by default — with the
-     * knob unset a round makes zero preflight executor calls and evaluates exactly as today.
-     */
-    preflightVerify: boolean;
-    /**
      * On item terminal (pass or fail) distill ONE transferable TECHNIQUE — what FIXED (or was tried
      * on) the item — from the item's durable round history and append it to memory.md as a marked,
      * holdout-redacted `note` learning, within the existing memory caps. Deterministic (no model
@@ -443,13 +427,6 @@ export interface SparraConfig {
      * disables it entirely (no snapshots, no refs, no restore). See docs/build-loop.md.
      */
     roundSnapshots: boolean;
-    /**
-     * Refute-the-fail (`src/build/refute.ts`): before a failed round's evaluator verdict moves the
-     * GAN pivot or the assertion-escalation register, a DIFFERENT-model, read-only `roles.refuter`
-     * session tries to refute each failing assertion. A refuted id is no-signal for the streaks only
-     * — the verdict, scores and the generator's feedback are unchanged. Off by default.
-     */
-    refute: RefuteConfig;
   };
 
   format: {
@@ -646,8 +623,6 @@ export interface SparraConfig {
      * stops at a local fast-forward) is unchanged unless you opt in HERE **and** pass `--push`.
      */
     push: boolean;
-    /** Opt-in SHADOW-MODE Jev judgment recorded next to each decision (never decides anything). */
-    shadowJudge: ShadowJudgeConfig;
   };
   /**
    * Subfolder (relative to the project root) for the human-facing docs Sparra
@@ -691,42 +666,7 @@ export interface SparraConfig {
   reflect: {
     /** Opt-in semantic recurrence matching for the upstream (harness-level) inbox. */
     dedupe: ReflectDedupeConfig;
-    /** `sparra reflect --upstream --check-shipped`: flag inbox findings a recent commit already fixed. */
-    shippedCheck: ReflectShippedCheckConfig;
-    /** Prompt ratchet: gate `reflect --apply` on a gold-set replay (`src/phases/reflectRatchet.ts`). */
-    ratchet: ReflectRatchetConfig;
   };
-}
-
-/**
- * Prompt ratchet (`src/phases/reflectRatchet.ts`): when enabled, `sparra reflect --apply` replays each
- * gated role's candidate AND current prompt over the committed gold set (`calibration/gold/<case-id>/`
- * under the project's Sparra dir) and promotes the candidate only when it regresses no case.
- * Off → `reflect --apply` is byte-identical to before.
- */
-export interface ReflectRatchetConfig {
-  /** Opt-in. Off → candidates apply unconditionally (with a backup), exactly as before. */
-  enabled: boolean;
-  /** Roles whose candidates are gated. Only `evaluator` is replay-supported; others fail closed. */
-  roles: string[];
-  /** Total USD cap across every replay session of one gate run; hitting it promotes nothing. */
-  maxBudgetUsd: number;
-  /** Max gold cases replayed per gated role (lowest ids first). */
-  maxCases: number;
-}
-
-/**
- * Knobs for the explicit `--check-shipped` check (`src/phases/reflectShipped.ts`). The model and API
- * key come from `reflect.dedupe`; the flag itself is the consent to send inbox finding text and
- * commit messages to TypeSafe, so `reflect.dedupe.enabled` is NOT required.
- */
-export interface ReflectShippedCheckConfig {
-  /** Most recent non-merge commits of the repo sparra runs in that each live finding is judged against. */
-  commits: number;
-  /** Noul score ≥ this (and choice `fixes`) makes a "likely shipped" suggestion. */
-  threshold: number;
-  /** Max concurrent pair-judge requests. */
-  concurrency: number;
 }
 
 /**
@@ -748,23 +688,6 @@ export interface ReflectDedupeConfig {
   maxSuggestions: number;
   /** Max concurrent pair-judge requests. */
   concurrency: number;
-}
-
-/**
- * Shadow-mode TypeSafe Jev judgment on `sparra conduct` decisions (`src/conduct/shadowJudge.ts`).
- * At every judgment point Jev is also asked, and its answer is RECORDED beside the real resolution in
- * `run.json` (`shadow`) — it never changes or fails a decision. Enabling it SENDS the holdout-safe
- * `DecisionRequest` (kind, question, scalar context) to TypeSafe.
- */
-export interface ShadowJudgeConfig {
-  /** Opt-in. Off → no client is built and `run.json` carries no `shadow` key. */
-  enabled: boolean;
-  /** Pinned Jev version ID (not the moving `jev-latest` alias). */
-  model: string;
-  /** NAME of the env var holding the TypeSafe API key — never the key itself. */
-  apiKeyEnv: string;
-  /** How long (ms) to wait for the shadow AFTER the real resolution is known. */
-  timeoutMs: number;
 }
 
 /**
@@ -824,41 +747,6 @@ export function normalizeMemoryConfig(cfg: Partial<MemoryConfig> | null | undefi
   return out;
 }
 
-/** `build.refute` — see `src/build/refute.ts`. */
-export interface RefuteConfig {
-  /** Opt-in. Off → no refuter session ever starts and every artifact is byte-identical. */
-  enabled: boolean;
-  /** USD cap for ONE refuter session (also bounded by what the item's budget has left). */
-  maxBudgetUsd: number;
-  /** At most this many failing assertions are sent to one refutation; the rest stay upheld. */
-  maxAssertions: number;
-}
-
-/**
- * Sanitize a possibly-hand-edited `build.refute` block: every bad value falls back to its default
- * and ONE `warn` names them all. Never throws.
- */
-export function normalizeRefuteConfig(cfg: Partial<RefuteConfig> | null | undefined): RefuteConfig {
-  const def = defaultConfig().build.refute;
-  const src = (cfg && typeof cfg === "object" ? cfg : {}) as Record<string, unknown>;
-  const out: RefuteConfig = { ...def };
-  const bad: string[] = [];
-  if (src.enabled !== undefined) {
-    if (typeof src.enabled === "boolean") out.enabled = src.enabled;
-    else bad.push("enabled");
-  }
-  if (src.maxBudgetUsd !== undefined) {
-    if (typeof src.maxBudgetUsd === "number" && Number.isFinite(src.maxBudgetUsd) && src.maxBudgetUsd >= 0) out.maxBudgetUsd = src.maxBudgetUsd;
-    else bad.push("maxBudgetUsd");
-  }
-  if (src.maxAssertions !== undefined) {
-    if (Number.isInteger(src.maxAssertions) && (src.maxAssertions as number) > 0) out.maxAssertions = src.maxAssertions as number;
-    else bad.push("maxAssertions");
-  }
-  if (bad.length > 0) warn(`build.refute: invalid ${bad.join(", ")} — using defaults for ${bad.length === 1 ? "it" : "them"}.`);
-  return out;
-}
-
 function role(model: ModelRef, effort?: RoleConfig["effort"]): RoleConfig {
   return effort ? { model, effort } : { model };
 }
@@ -876,8 +764,6 @@ export function defaultConfig(): SparraConfig {
       generator: role("sonnet", "high"),
       evaluator: role("opus", "high"),
       reviewer: role("opus", "high"),
-      // A different model from the default evaluator (opus) — refutation never runs same-model.
-      refuter: role("sonnet", "high"),
       committer: role("haiku", "low"),
       reflector: role("opus", "high"),
       conductor: role("sonnet", "medium"),
@@ -945,15 +831,10 @@ export function defaultConfig(): SparraConfig {
       // Off by default so Sparra's own CI is unaffected; opting in adds a concurrent-CPU-load
       // rerun so a suite that only times out under machine load is caught deterministically.
       flakinessLoadRerun: false,
-      // Off by default: opting in bounces a generation that fails its own verify commands
-      // straight back to the generator, skipping (and saving) an evaluator session that round.
-      preflightVerify: false,
       // Off by default: opting in appends one distilled, transferable technique note per item terminal.
       distillTechnique: false,
       // On by default: a failed/over-budget item ends holding its BEST round's code, not its last.
       roundSnapshots: true,
-      // Off by default: opting in runs a different-model refuter before a pivot/escalation fires.
-      refute: { enabled: false, maxBudgetUsd: 1, maxAssertions: 8 },
     },
     format: { enabled: true, command: "", autodetect: true },
     // Off by default: measure runs the project's OWN QA harness after accept (signal, non-blocking).
@@ -991,7 +872,6 @@ export function defaultConfig(): SparraConfig {
       decisions: { surface: "park-timeout", timeoutSec: 1800 },
       landToDefault: false,
       push: false,
-      shadowJudge: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY", timeoutMs: 5000 },
     },
     docsDir: "",
     scriptHooks: {},
@@ -1009,8 +889,6 @@ export function defaultConfig(): SparraConfig {
         maxSuggestions: 3,
         concurrency: 8,
       },
-      shippedCheck: { commits: 30, threshold: 0.8, concurrency: 8 },
-      ratchet: { enabled: false, roles: ["evaluator"], maxBudgetUsd: 10, maxCases: 10 },
     },
   };
 }
@@ -1057,7 +935,37 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   if (parsed === undefined) return def;
   validateBuildEnv(parsed, configPath);
   validateScriptHooks(parsed, configPath);
-  return deepMerge(def, parsed);
+  return deepMerge(def, withoutRemovedKeys(parsed, configPath));
+}
+
+/**
+ * Config keys whose features were removed (2026-11-27). Existing project configs still carry them
+ * (each `enabled: false`), so they load, are dropped before the merge, and ONE warning names the ones
+ * present. None is command-bearing, so the trust hash (`src/trust.ts`) never sees them.
+ */
+export const REMOVED_CONFIG_KEYS: readonly (readonly [section: string, key: string])[] = [
+  ["conduct", "shadowJudge"],
+  ["reflect", "shippedCheck"],
+  ["reflect", "ratchet"],
+  ["build", "refute"],
+  ["build", "preflightVerify"],
+  ["roles", "refuter"],
+];
+
+/** A shallow copy of `parsed` without any {@link REMOVED_CONFIG_KEYS}; warns once when any was present. */
+function withoutRemovedKeys(parsed: unknown, configPath: string): unknown {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return parsed;
+  const out: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+  const found: string[] = [];
+  for (const [section, key] of REMOVED_CONFIG_KEYS) {
+    const block = out[section];
+    if (!block || typeof block !== "object" || Array.isArray(block) || !(key in block)) continue;
+    const { [key]: _removed, ...rest } = block as Record<string, unknown>;
+    out[section] = rest;
+    found.push(`${section}.${key}`);
+  }
+  if (found.length > 0) warn(`${configPath}: removed config keys ignored: ${found.join(", ")} — delete them from the config.`);
+  return out;
 }
 
 function validateBuildEnv(parsed: unknown, configPath: string): void {

@@ -11,9 +11,17 @@ exactly as it would without Jev. Jev **never grades an artifact** and never deci
 | Knob | Where it asks | What Jev's answer does | Sent to TypeSafe |
 |---|---|---|---|
 | [`reflect.dedupe`](configuration.md) | each finding routed to the upstream reflect inbox, paired with each live entry | top band (≥ `autoThreshold`, 0.9) auto-merges as a recurrence; the middle band is printed as a suggestion | holdout-redacted finding text |
-| [`reflect.shippedCheck`](configuration.md) (`reflect --upstream --check-shipped`) | each live inbox finding × each recent non-merge commit | prints ready-to-run `--done` suggestions; never triages | finding text + commit subject/body |
+| `reflect.shippedCheck` (`reflect --upstream --check-shipped`) — **removed 2026-11-27** | each live inbox finding × each recent non-merge commit | printed ready-to-run `--done` suggestions; never triaged | finding text + commit subject/body |
 | [`evaluator.envBlockJudge`](configuration.md) | each FAILED runnable assertion in a verdict | the strict `auto` band freezes pivot / per-assertion streaks and surfaces `envBlockedAssertionIds` to the conductor; the verdict is **never** changed | redacted evidence for that one assertion (holdout-marked evidence is skipped) |
-| [`conduct.shadowJudge`](conduct.md#shadow-mode-jev-judgment) | every `sparra conduct` judgment point | recorded as `shadow` beside the real resolution in `run.json` — calibration data only, never obeyed | the decision's holdout-safe question + scalar context |
+| `conduct.shadowJudge` — **removed 2026-11-27** | every `sparra conduct` judgment point | recorded as `shadow` beside the real resolution in `run.json` — calibration data only, never obeyed | the decision's holdout-safe question + scalar context |
+
+**Removed 2026-11-27** (rows kept above as the record of the experiment):
+
+- `reflect.shippedCheck` — removed: an explicit, off-by-default check with no recorded evidence of value.
+- `conduct.shadowJudge` — removed: never obeyed, its offline experiment (the conductor next-action
+  study below) underperformed the majority-class baseline, and no `shadow` records were ever collected.
+
+A config that still carries either key loads with one removed-keys warning.
 
 Full knob semantics are in [configuration.md](configuration.md); failure signatures are in the skill's
 `subskills/diagnose.md`.
@@ -98,7 +106,7 @@ Run the offline experiment above before building any of these.
   materiality filter for reflect findings.
 - **A confidence-gated Jev conduct strategy** — a `JudgmentStrategy` that lets Jev resolve headless
   `sparra conduct` decisions directly, falling back to the brain or a park below a confidence gate.
-  The interactive next-action experiment above argues against it; only revisit if `shadow` records in
-  `.sparra/conduct/*/run.json` (none on 2026-10-01) show high agreement on the narrow decision kinds.
+  The interactive next-action experiment above argues against it, and the shadow mode that would have
+  collected agreement data (`conduct.shadowJudge`) was removed on 2026-11-27 with zero records.
 - **Real-world check of `envBlockJudge`** — once new verdicts carry `envBlock` annotations, measure the
   strict band outside the original sample.

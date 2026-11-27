@@ -67,7 +67,7 @@ function redactCappedTail(value: string, wasCapped: boolean, holdoutText: string
 /** Ids are already bounded to a short safe label at parse time (`normalizeAssertionId`); this is the
  *  defense in depth. A STRING id that contains a holdout line, or (≥ 8 chars) is a fragment of one,
  *  is replaced by a deterministic, holdout-safe `redacted-<hash>` label — deterministic so every list
- *  that references the id (un-run ids, refute/env-block keys) redacts to the SAME key, and itself a
+ *  that references the id (un-run ids, env-block keys) redacts to the SAME key, and itself a
  *  safe label so re-normalizing it is a no-op. Numbers and holdout-free strings pass through. */
 export function redactAssertionId(id: AssertionId, holdoutText: string): AssertionId {
   if (typeof id !== "string") return id;

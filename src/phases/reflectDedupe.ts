@@ -28,7 +28,7 @@ export type PairJudge = (findingA: string, findingB: string) => Promise<PairVerd
 
 /**
  * The slice of `TypeSafeClient` a judge uses — small so tests inject a fake. State/questions are
- * generic so `reflectShipped.ts` reuses the seam with its own (finding, commit) request shape.
+ * generic (the removed `--check-shipped` check once reused the seam with its own request shape).
  */
 export interface JevClient<State = { finding_a: string; finding_b: string }, Questions = JevQuestions> {
   systemOne(request: { state: State; questions: Questions; model: string }): PromiseLike<unknown>;

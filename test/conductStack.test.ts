@@ -355,7 +355,6 @@ describe("conduct --resume stacks a formerly-blocked unit (assertion 13, real gi
       const res = await resumeConduct(ctx, first.runId, { surface: "auto" }, {
         runRole: fakeRunner({ u1: { "a.txt": "A\n" }, u2: { "b.txt": "B\n" } }, seen, []),
         brain: null,
-        shadowJudge: null,
       });
       expect(res.status).toBe("resumed");
       if (res.status !== "resumed") return;

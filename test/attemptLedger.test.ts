@@ -276,40 +276,6 @@ describe("cmdBuild — attempt ledger", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("preflight bounce → continue-patch with null eval, evaluator not called, next round descends (A17)", async () => {
-    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 3, preflightVerify: true, verifyCommands: ["npm"] });
-    const evalRounds: number[] = [];
-    let execCalls = 0;
-    const deps: Partial<BuildDeps> = {
-      ...baseDeps(),
-      decompose: async () => oneItem,
-      negotiateContract: async () => ({ text: "## I will verify by\n1. `npm test`\n", agreed: true, tracesUsed: 0 }),
-      generateItem: async () => genOut(),
-      evaluateItem: async (args) => { evalRounds.push(args.round); return evalOut(makeVerdict(true)); },
-      // deterministic behavioral failure on the FIRST preflight run only; the recovered round passes.
-      execVerifyCommand: async () => {
-        execCalls += 1;
-        return execCalls === 1
-          ? { ran: true, command: "npm test", exitCode: 1, stdout: "PREFLIGHTTOKEN failed", stderr: "", timedOut: false }
-          : { ran: true, command: "npm test", exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
-      },
-    };
-    const res = await cmdBuild(ctx, { workspaceOverride: dir }, deps);
-    const records = readAttemptLedger(buildAttemptLedgerPath(ctx.paths, res.runId, "item-001"));
-    const preflight = records.find((r) => r.round === 1)!;
-    expect(preflight.decision).toBe("continue-patch");
-    expect(preflight.score).toBeNull();
-    expect(preflight.verdict).toBeNull();
-    expect(preflight.reason).toContain("PREFLIGHTTOKEN");
-    // The evaluator was NOT invoked for round 1 (the preflight bounce short-circuited it).
-    expect(evalRounds).not.toContain(1);
-    // the recovered round descends from the preflight round, same lineage
-    const next = records.find((r) => r.round === 2)!;
-    expect(next.parentAttemptId).toBe(preflight.attemptId);
-    expect(next.lineage).toBe(preflight.lineage);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it("redaction: a sentinel in the RAW evaluator output never lands in the ledger (A7)", async () => {
     const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 3, flakinessReruns: 0 });
     // The distinctive sentinels live ONLY in raw evaluator/session output and in HOLDOUT.md — NOT in

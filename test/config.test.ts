@@ -72,7 +72,6 @@ describe("build.distillTechnique knob", () => {
     expect(merged.build.distillTechnique).toBe(true);
     // Sibling build.* knobs survive the partial merge.
     expect(merged.build.maxRoundsPerItem).toBe(defaultConfig().build.maxRoundsPerItem);
-    expect(merged.build.preflightVerify).toBe(false);
   });
 
   it("is loaded from a YAML config file (loadConfig parses + respects the override)", async () => {
@@ -250,32 +249,6 @@ describe("build.assertionEscalateAfter knob (U2)", () => {
     const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { assertionEscalateAfter: 4 } });
     expect(merged.build.assertionEscalateAfter).toBe(4);
     expect(merged.build.escalateAfterRounds).toBe(defaultConfig().build.escalateAfterRounds);
-    expect(merged.build.verifyCommands).toEqual(defaultConfig().build.verifyCommands);
-  });
-});
-
-describe("build.preflightVerify knob", () => {
-  it("defaults to false (off)", () => {
-    expect(defaultConfig().build.preflightVerify).toBe(false);
-  });
-
-  it("a YAML config with preflightVerify: true is parsed and respected, siblings preserved", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
-    const paths = new Paths(dir);
-    await paths.ensureScaffold();
-    fs.writeFileSync(paths.config, "build:\n  preflightVerify: true\n");
-    const cfg = await loadConfig(paths);
-    expect(cfg.build.preflightVerify).toBe(true);
-    // A partial override must not clobber unrelated build knobs.
-    expect(cfg.build.maxRoundsPerItem).toBe(defaultConfig().build.maxRoundsPerItem);
-    expect(cfg.build.flakinessReruns).toBe(defaultConfig().build.flakinessReruns);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("a partial YAML override preserves sibling build knobs (deepMerge)", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { preflightVerify: true } });
-    expect(merged.build.preflightVerify).toBe(true);
-    expect(merged.build.maxTokensPerItem).toBe(defaultConfig().build.maxTokensPerItem);
     expect(merged.build.verifyCommands).toEqual(defaultConfig().build.verifyCommands);
   });
 });

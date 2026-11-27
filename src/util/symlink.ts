@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Symlink containment for repo-sourced content Sparra reads or copies (skill dirs, prompt-ratchet
- * gold cases, the ratchet's replay repo). A repo can carry a symlink pointing anywhere on the
- * operator's machine, so these surfaces never follow one out of the directory they trust.
+ * Symlink containment for repo-sourced content Sparra reads or copies (skill dirs). A repo can carry
+ * a symlink pointing anywhere on the operator's machine, so these surfaces never follow one out of
+ * the directory they trust.
  */
 
 /** Is `child` lexically `parent` or inside it? (Callers pass realpaths for a containment check.) */
@@ -14,7 +14,7 @@ export function within(child: string, parent: string): boolean {
 }
 
 /** Every entry under `dir` (lstat — links are never followed), excluding `.git` at the top. */
-export function walkEntries(dir: string, visit: (abs: string, entry: fs.Dirent) => void): void {
+function walkEntries(dir: string, visit: (abs: string, entry: fs.Dirent) => void): void {
   const step = (d: string) => {
     let entries: fs.Dirent[];
     try {
