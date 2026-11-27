@@ -1,16 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { ParentSummary } from "../conductors/core/index.ts";
 import {
   negotiateContract,
   runUnit,
   type ContractNegotiationConfig,
   type ContractRoundContext,
-  type ParentSummary,
   type RunUnitConfig,
-} from "./index.ts";
+} from "../src/conduct/cycle.ts";
 
 /** Minimal required fields for a well-formed ParentSummary, so hand-built fixtures below don't need
- *  risky `as ParentSummary` casts over partial objects. Mirrors the pattern in `loop.test.ts`. */
+ *  risky `as ParentSummary` casts over partial objects. Mirrors the pattern in `conductCycle.test.ts`. */
 function baseSummary(overrides: Partial<ParentSummary>): ParentSummary {
   return {
     roleKind: "contract-evaluator",
@@ -180,7 +180,7 @@ describe("runUnit", () => {
   });
 
   it("holdout-safety: JSON.stringify(result) never contains resultText/resultDigest/traceDir", async () => {
-    // blocking/outPath are allowlisted control fields (like loop.test.ts's equivalent), so a canary
+    // blocking/outPath are allowlisted control fields (like conductCycle.test.ts's equivalent), so a canary
     // embedded there is expected to flow through untouched — this test asserts the actual
     // holdout-BEARING field names (which toParentSummary strips before a summary ever reaches this
     // module) never appear, not that all evaluator text is opaque.

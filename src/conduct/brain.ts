@@ -1,45 +1,21 @@
-import type { ParentSummary } from "../../conductors/core/index.ts";
 import type { RoleConfig } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { extractJson } from "../util/extract.ts";
 import type { BrainDecision, DecisionRequest } from "./decision.ts";
 
 /**
- * `src/conduct/brain.ts` — the LLM CONDUCTOR brain for `sparra conduct`.
+ * `src/conduct/brain.ts` — the conductor brain for `sparra conduct`'s `hybrid` mode.
  *
- * The brain replicates an experienced human conducting /sparra-loop: at a judgment point (hybrid
- * mode) it picks one offered option; in `llm` mode it drives turn-by-turn by choosing the next
- * action. It runs IN-PROCESS via an injectable `runSessionFn` (real {@link runSession} in
- * production, a scripted fake in tests) and answers with STRICT JSON, re-asking ONCE on malformed
+ * The brain replicates an experienced human conducting /sparra-loop: at a judgment point it picks
+ * one offered option. It runs IN-PROCESS via an injectable `runSessionFn` (real {@link runSession}
+ * in production, a scripted fake in tests) and answers with STRICT JSON, re-asking ONCE on malformed
  * output (the `build.jsonReask` pattern) before giving up (→ the caller's deterministic fallback).
+ * (The turn-by-turn `llm` drive mode was removed 2026-11-27; `hybrid` is the only brain.)
  *
- * HOLDOUT WALL: the brain sees ONLY holdout-safe material — the `DecisionRequest`/`DriveContext`
- * this module builds carry `ParentSummary`-derived scalars, the brief/contract it authored, and run
- * state. It never receives holdout text, an evaluator trace, or a raw verdict.
+ * HOLDOUT WALL: the brain sees ONLY holdout-safe material — the `DecisionRequest` it is handed
+ * carries `ParentSummary`-derived scalars, the brief/contract it authored, and run state. It never
+ * receives holdout text, an evaluator trace, or a raw verdict.
  */
-
-/** The set of llm-drive actions the brain may choose from turn-to-turn. */
-export const DRIVE_ACTIONS = [
-  "run",
-  "revise",
-  "pivot",
-  "escalate",
-  "finalize",
-  "accept",
-  "abandon",
-  "surface",
-] as const;
-export type DriveAction = (typeof DRIVE_ACTIONS)[number];
-
-/** A holdout-safe snapshot of the run the brain reasons over in llm-drive mode. */
-export interface DriveContext {
-  unit: string;
-  round: number;
-  maxRounds: number;
-  contractAgreed: boolean;
-  /** The latest evaluator summary (holdout-safe), if any round has run. */
-  last?: ParentSummary;
-}
 
 export interface BrainDeps {
   runSessionFn: (p: RunSessionParams) => Promise<RunResult>;
@@ -62,14 +38,12 @@ const ANSWER_SCHEMA: Record<string, unknown> = {
   properties: {
     answer: { type: "string" },
     rationale: { type: "string" },
-    feedback: { type: "string" },
   },
 };
 
-/** The conductor brain: `judge` a judgment point, or `drive` the next llm turn. */
+/** The conductor brain: `judge` a judgment point. */
 export interface Brain {
   judge(req: DecisionRequest): Promise<BrainDecision | undefined>;
-  drive(ctx: DriveContext): Promise<BrainDecision | undefined>;
 }
 
 /** Build a brain over an injectable `runSessionFn`. */
@@ -117,10 +91,6 @@ export function makeBrain(deps: BrainDeps): Brain {
     async judge(req: DecisionRequest): Promise<BrainDecision | undefined> {
       return ask(buildJudgePrompt(req), (a) => req.options.includes(a));
     },
-    async drive(ctx: DriveContext): Promise<BrainDecision | undefined> {
-      const d = await ask(buildDrivePrompt(ctx), (a) => (DRIVE_ACTIONS as readonly string[]).includes(a));
-      return d;
-    },
   };
 }
 
@@ -131,7 +101,6 @@ function parse(res: RunResult): BrainDecision | undefined {
   if (!raw || typeof raw.answer !== "string") return undefined;
   const out: BrainDecision = { answer: raw.answer };
   if (typeof raw.rationale === "string") out.rationale = raw.rationale;
-  if (typeof raw.feedback === "string") out.feedback = raw.feedback;
   return out;
 }
 
@@ -147,21 +116,4 @@ export function buildJudgePrompt(req: DecisionRequest): string {
     ...(ctxLines.length > 0 ? ["Signals:", ...ctxLines] : []),
     `Answer JSON: { "answer": "<option>", "rationale": "<one sentence>" }.`,
   ].join("\n");
-}
-
-/** A holdout-safe prompt for an llm-drive turn. */
-export function buildDrivePrompt(ctx: DriveContext): string {
-  const lines = [
-    `Drive unit ${ctx.unit}. Round ${ctx.round} of ${ctx.maxRounds}. Contract agreed: ${ctx.contractAgreed}.`,
-  ];
-  if (ctx.last) {
-    if (ctx.last.verdict !== undefined) lines.push(`Last verdict: ${ctx.last.verdict}.`);
-    if (ctx.last.weightedTotal !== undefined) lines.push(`Last score: ${ctx.last.weightedTotal}.`);
-    if (ctx.last.blocking && ctx.last.blocking.length > 0) {
-      lines.push(`Open blocking: ${ctx.last.blocking.join("; ")}.`);
-    }
-  }
-  lines.push(`Choose the NEXT action: ${DRIVE_ACTIONS.join(", ")}.`);
-  lines.push(`Answer JSON: { "answer": "<action>", "feedback": "<one line, only for revise>" }.`);
-  return lines.join("\n");
 }

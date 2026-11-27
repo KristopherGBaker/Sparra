@@ -43,12 +43,10 @@ import {
   setConsoleMode,
   setPromptDraft,
   showRoleResult,
-  showUnitResult,
   submitDecision,
   triggerConduct,
   triggerPhase,
   triggerRole,
-  triggerUnit,
 } from "./dashboard.client.js";
 import type { JobRowView, StageSnapshot } from "./dashboard.client.js";
 import { CLIENT_SCRIPT_MARKER, createDashboardRoutes } from "./handlers/dashboard.ts";
@@ -77,7 +75,6 @@ function fakeView() {
     rehydrateJobs: vi.fn(),
     renderJob: vi.fn(),
     renderRoleSummary: vi.fn(),
-    renderUnitSummary: vi.fn(),
     setAuthorized: vi.fn(),
     showReauth: vi.fn(),
     showLockToast: vi.fn(),
@@ -158,7 +155,6 @@ describe("API_ENDPOINTS / buildRequest / apiCall — the allowlist choke-point",
         "POST /jobs/:id/cancel",
         "POST /jobs/:id/decision",
         "POST /role",
-        "POST /unit",
       ].sort(),
     );
   });
@@ -318,24 +314,23 @@ describe("triggerPhase — request schema pinned per phase, Bearer on every call
     expect(view.renderJob).toHaveBeenCalledTimes(2);
   });
 
-  it("POST /role and POST /unit — exact bodies, Bearer present", async () => {
+  it("POST /role — exact body, Bearer present", async () => {
     const seen: Array<{ url: string; init: RequestInit }> = [];
     const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
       seen.push({ url, init });
-      if (url === "/role") return jsonResponse(200, { roleKind: "evaluator", ok: true, verdict: "PASS" });
-      return jsonResponse(200, { outcome: "accepted", contract: { agreed: true, rounds: 1 } });
+      return jsonResponse(200, { roleKind: "evaluator", ok: true, verdict: "PASS" });
     });
     const storage = fakeStorage(TOKEN);
     const view = fakeView();
     await triggerRole({ fetchImpl, storage, view }, { root: "/a", kind: "evaluator", backend: "claude" });
-    await triggerUnit({ fetchImpl, storage, view }, { root: "/a", generatorModel: "sonnet", budget: 5 });
 
     expect(seen[0]).toMatchObject({ url: "/role" });
     expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", kind: "evaluator", backend: "claude" });
-    expect(seen[1]).toMatchObject({ url: "/unit" });
-    expect(JSON.parse(seen[1]!.init.body as string)).toEqual({ root: "/a", generatorModel: "sonnet", budget: 5 });
     expect(view.renderRoleSummary).toHaveBeenCalled();
-    expect(view.renderUnitSummary).toHaveBeenCalled();
+  });
+
+  it("the removed POST /unit is NOT an allowlisted client endpoint (buildRequest refuses it)", () => {
+    expect(() => buildRequest("POST", "/unit", { token: TOKEN })).toThrow();
   });
 
   it("a missing token never sends 'Bearer undefined' (surfaces auth state instead of crashing)", async () => {
@@ -362,11 +357,11 @@ describe("triggerConduct — body built only from schema fields; records job", (
     const storage = fakeStorage(TOKEN);
     const view = fakeView();
     // Include an UNKNOWN extra field — it must NOT be forwarded (body built from schema fields only).
-    await triggerConduct({ fetchImpl, storage, view }, { root: "/a", prompt: "build X", auto: true, mode: "llm", maxUnits: 3, budget: 5, evil: "x" });
+    await triggerConduct({ fetchImpl, storage, view }, { root: "/a", prompt: "build X", auto: true, mode: "hybrid", maxUnits: 3, budget: 5, evil: "x" });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.url).toBe("/conduct");
     expect((seen[0]!.init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", prompt: "build X", auto: true, mode: "llm", maxUnits: 3, budget: 5 });
+    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", prompt: "build X", auto: true, mode: "hybrid", maxUnits: 3, budget: 5 });
     expect(view.recordJob).toHaveBeenCalledWith({ phase: "conduct", root: "/a", jobId: "cjob-1" });
   });
 
@@ -612,8 +607,8 @@ describe("POST /conduct body — full-control + minimal deep-equal fixtures (A3,
 
   it("full-control (non-default brain) → body DEEP-EQUALS exactly the fixture, no extra keys", async () => {
     expect(
-      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "llm", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 }),
-    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "llm", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 });
+      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 }),
+    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 });
   });
 
   it("minimal request → body deep-equals {root, prompt} only", async () => {
@@ -626,8 +621,8 @@ describe("POST /conduct body — full-control + minimal deep-equal fixtures (A3,
 
   it("full-control WITH land+push → body deep-equals the fixture including land:true, push:true", async () => {
     expect(
-      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "llm", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 }),
-    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "llm", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 });
+      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 }),
+    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 });
   });
 
   it("resume WITH push → body deep-equals {root, resume, auto, commit:true, merge:true, land:true, push:true} (chain implied)", async () => {
@@ -912,51 +907,9 @@ describe("projectSummary — holdout-safe projection", () => {
     expect(projected).not.toHaveProperty("traceDir");
   });
 
-  it("/unit payload: flattens to ONLY outcome/contractAgreed/contractRounds/cycleOutcome/cycleRounds/finalVerdict, and re-projects finalVerdict too (adversarial)", () => {
-    const payload = {
-      outcome: "accepted",
-      contract: { agreed: true, rounds: 2, rawCritiques: ["holdout-bearing critique text"] },
-      cycle: {
-        outcome: "accept",
-        rounds: 3,
-        finalVerdict: {
-          roleKind: "evaluator",
-          ok: true,
-          verdict: "PASS",
-          weightedTotal: 90,
-          passThreshold: 85,
-          blocking: [],
-          backend: "claude",
-          model: "opus",
-          tokens: 500,
-          costUsd: 0.2,
-          sameModelGrade: false,
-          resultText: "leaked transcript inside finalVerdict",
-          holdoutCanary: "CANARY-INSIDE-FINALVERDICT",
-        },
-      },
-      // top-level adversarial extras:
-      resultText: "top-level raw transcript",
-      traceDir: "/secret/trace2",
-      holdoutCanary: "TOP-LEVEL-CANARY",
-    };
-    const projected = projectSummary(payload) as Record<string, unknown>;
-    expect(Object.keys(projected).sort()).toEqual(
-      ["outcome", "contractAgreed", "contractRounds", "cycleOutcome", "cycleRounds", "finalVerdict"].sort(),
-    );
-    expect(projected.outcome).toBe("accepted");
-    expect(projected.contractAgreed).toBe(true);
-    expect(projected.contractRounds).toBe(2);
-    expect(projected.cycleOutcome).toBe("accept");
-    expect(projected.cycleRounds).toBe(3);
-    const finalVerdict = projected.finalVerdict as Record<string, unknown>;
-    expect(finalVerdict).not.toHaveProperty("resultText");
-    expect(finalVerdict).not.toHaveProperty("holdoutCanary");
-    const dump = JSON.stringify(projected);
-    expect(dump).not.toContain("CANARY");
-    expect(dump).not.toContain("leaked transcript");
-    expect(dump).not.toContain("raw transcript");
-    expect(dump).not.toContain("rawCritiques");
+  it("a former /unit-shaped payload (outcome, no roleKind) projects to {} — the /unit projection was removed", () => {
+    const payload = { outcome: "accepted", contract: { agreed: true, rounds: 2 }, resultText: "LEAK", holdoutCanary: "CANARY" };
+    expect(projectSummary(payload)).toEqual({});
   });
 
   it("a pass-through mutation (spread payload) would fail this test — sanity check the fixture is non-vacuous", () => {
@@ -973,19 +926,12 @@ describe("projectSummary — holdout-safe projection", () => {
   });
 });
 
-describe("showRoleResult / showUnitResult — only projected fields ever reach the view", () => {
+describe("showRoleResult — only projected fields ever reach the view", () => {
   it("showRoleResult renders the projection, not the raw payload", () => {
     const view = fakeView();
     const payload = { roleKind: "generator", ok: true, verdict: "PASS", resultText: "LEAK" };
     showRoleResult({ view }, payload);
     expect(view.renderRoleSummary).toHaveBeenCalledWith({ roleKind: "generator", ok: true, verdict: "PASS" });
-  });
-
-  it("showUnitResult renders the projection, not the raw payload", () => {
-    const view = fakeView();
-    const payload = { outcome: "accepted", contract: { agreed: true, rounds: 1 }, resultText: "LEAK" };
-    showUnitResult({ view }, payload);
-    expect(view.renderUnitSummary).toHaveBeenCalledWith({ outcome: "accepted", contractAgreed: true, contractRounds: 1 });
   });
 });
 
@@ -1126,10 +1072,10 @@ describe("the real served page (real dashboard.html + dashboard.client.js, real 
     expect(body).not.toMatch(/\son(?:click|change|dblclick|input|submit)\s*=/i);
   });
 
-  it("exposes a live /role control (run-role data-action) wired the same way as /unit", () => {
+  it("exposes a live /role control (run-role data-action); the removed /unit control is gone", () => {
     const body = servedBody();
     expect(body).toMatch(/data-action=["']run-role["']/);
-    expect(body).toMatch(/data-action=["']run-unit["']/);
+    expect(body).not.toMatch(/data-action=["']run-unit["']/);
     expect(body).toContain("role-kind-select");
     // The controller's real triggerRole (not a bespoke fetch) is what the page's own run-role wiring
     // calls — proven by the exported name appearing in the inlined client source.
@@ -1233,10 +1179,9 @@ describe("the real served page (real dashboard.html + dashboard.client.js, real 
     // the phase-action block is emitted by a dedicated helper, only when full cycle is active.
     expect(body).toMatch(/function targetActions\(/);
     expect(body).toMatch(/fullCycle\s*\?\s*targetActions\(t\)\s*:\s*''/);
-    // full-cycle actions still exist in the source (build/reflect/…/role/unit + fresh toggle).
+    // full-cycle actions still exist in the source (build/reflect/…/role + fresh toggle).
     expect(body).toMatch(/data-action=["']trigger["'][^>]*data-phase=["']build["']/);
     expect(body).toMatch(/data-action=["']run-role["']/);
-    expect(body).toMatch(/data-action=["']run-unit["']/);
     expect(body).toMatch(/data-action=["']toggle-fresh["']/);
     // conduct-mode cards slim down via the data-mode selector (no visible actions).
     expect(body).toMatch(/\[data-mode=["']conduct["']\]\s*\.target\s*\.actions\s*\{[^}]*display:\s*none/);

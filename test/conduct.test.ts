@@ -459,11 +459,13 @@ function u2GateCollapseRunner(): { runRole: (s: RunRoleSpec) => Promise<ParentSu
 }
 
 describe("parseConductFlags — --brain / --auto validation (assertion 14, verify 5)", () => {
-  it("accepts --brain hybrid and --brain llm", () => {
-    expect(parseConductFlags("x", { brain: "hybrid" })).toMatchObject({ ok: true });
+  it("accepts --brain hybrid; the removed --brain llm is rejected", () => {
+    const h = parseConductFlags("x", { brain: "hybrid" });
+    expect(h).toMatchObject({ ok: true });
+    if (h.ok) expect(h.opts.brain).toBe("hybrid");
     const r = parseConductFlags("x", { brain: "llm" });
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.opts.brain).toBe("llm");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/--brain llm was removed/);
   });
   it("rejects --brain bogus naming the flag, zero side effects", () => {
     const r = parseConductFlags("x", { brain: "bogus" });

@@ -53,12 +53,12 @@ the `sparra` and `sparra-run-mcp` package bins on `PATH`.
   `sparra@sparra-skills`. Start a fresh thread in the target project and ask it to use
   `sparra-loop`. Whenever the `.codex-plugin/plugin.json` cachebuster changes, run
   `make update-codex-plugin` and start another fresh thread.
-- **Remote (HTTP bridge):** trigger `sparra` phases/role-runs on another Mac over Tailscale via
+- **Remote (HTTP bridge):** trigger `sparra` phases/role-runs/`conduct` runs on another Mac over Tailscale via
   `conductors/http` (Bearer token, path allowlist, holdout wall preserved) — see `docs/http-bridge.md`.
 - **Pi:** `make setup-pi` (= `pi install ./conductors/pi`, loads live from the checkout) — the
   package ships the Pi-native
-  `sparra-loop` conductor skill + `sparra_role` tool + `/sparra-loop` command, and references this
-  `sparra` skill. Then say "conduct a Sparra loop …" or `/skill:sparra-loop`.
+  `sparra-loop` conductor skill + `sparra_role` tool (the Pi `/sparra-loop` command was removed), and
+  references this `sparra` skill. Then say "conduct a Sparra loop …" or `/skill:sparra-loop`.
 
 On Codex, prefer background CLI calls: `sparra role run … --json --out <file>` and
 `sparra eval … --json`, with each stdout envelope redirected to its own file. Resume with

@@ -38,8 +38,9 @@ for every requested-push path, including "no land happened this run". Writes `.s
 (`run.json` + per-unit `brief.md`/`contract.md`), generating each unit on its own `sparra/<name>`
 worktree — by default (no `--commit`/`--merge`/`--land`/`--push`) nothing is committed, merged, landed,
 or pushed, and the default branch and its remote are never touched; `run.json` reports each accepted
-unit's branch/worktree. Two brain modes: `--brain hybrid` (default — deterministic loop + an LLM
-conductor consulted at the five judgment points) and `--brain llm` (the brain drives turn-by-turn); a
+unit's branch/worktree. One brain mode, `--brain hybrid` (the default — deterministic loop + an LLM
+conductor consulted at the five judgment points; the turn-by-turn `--brain llm` was removed: it exits 1
+before any work, and a config's `conduct.brain: llm` loads as hybrid with one removed-config warning); a
 decision engine surfaces important decisions (park / park-timeout / `--auto`), answerable from the file,
 an inline TTY prompt, `sparra conduct --decide <runId> <seq> <answer>` in another terminal, or the HTTP
 bridge (`POST /jobs/:id/decision`). The bridge's `POST /conduct` has full parity: a fresh run

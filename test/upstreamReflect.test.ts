@@ -354,7 +354,9 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // non-reflector set grew from 14 to 15 and this digest changed. No existing prompt was edited.
     // Regenerated 2026-11-27 (simp-e1): `build.refute` was removed with its `refuter` prompt, so the set
     // is back to 14 and the digest is the pre-refuter one again. No existing prompt was edited.
-    expect(h.digest("hex")).toBe("d967530ffe1be51b330a44dcae609c0226979951cb5a34b0ad40fc2098859d77");
+    // Regenerated 2026-11-27 (simp-e2): `conduct --brain llm` was removed, so the CONDUCTOR prompt's
+    // closing llm-drive paragraph went with it. One existing prompt edited; no new prompt.
+    expect(h.digest("hex")).toBe("b74f484188598a0cbd98d6825dc45662a3ccecb953ce49ced260fec8b33f0826");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

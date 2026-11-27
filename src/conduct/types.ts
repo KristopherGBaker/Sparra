@@ -1,4 +1,4 @@
-import type { RunUnitResult } from "../../conductors/core/index.ts";
+import type { RunUnitResult } from "./cycle.ts";
 import type { DecisionRecord } from "./decision.ts";
 
 /**
@@ -24,7 +24,7 @@ export interface ConductUnit {
   dependsOn: string[];
 }
 
-/** Terminal-or-pending outcome recorded for one unit. Mirrors the core `RunUnitResult["outcome"]`
+/** Terminal-or-pending outcome recorded for one unit. Mirrors `RunUnitResult["outcome"]` (`./cycle.ts`)
  *  plus the conduct-only lifecycle markers. */
 export type UnitOutcome =
   | RunUnitResult["outcome"]
@@ -110,9 +110,10 @@ export interface ConductRunState {
   maxUnits: number;
   concurrency: number;
   dryRun: boolean;
-  /** The conductor brain mode for this run (`hybrid`/`llm`), or absent for the plain deterministic
-   *  path (no brain). */
-  brain?: "hybrid" | "llm";
+  /** The conductor brain mode for this run (`hybrid`), or absent for the plain deterministic path
+   *  (no brain). A run.json written before 2026-11-27 may carry the removed `"llm"`; resume treats
+   *  it as `hybrid`. */
+  brain?: "hybrid";
   /** How decisions surfaced for this run (`park`/`park-timeout`/`auto`). */
   decisionSurface?: "park" | "park-timeout" | "auto";
   units: UnitStateEntry[];

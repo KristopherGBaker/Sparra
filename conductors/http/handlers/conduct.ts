@@ -82,7 +82,8 @@ const conductSchema = z
     merge: z.boolean().optional(),
     land: z.boolean().optional(),
     push: z.boolean().optional(),
-    mode: z.enum(["hybrid", "llm"]).optional(),
+    // `hybrid` is the only conductor brain; the removed `llm` mode is a 400 (invalid body, no spawn).
+    mode: z.enum(["hybrid"]).optional(),
     maxUnits: positiveInt.optional(),
     concurrency: positiveInt.optional(),
     budget: nonNegativeNumber.optional(),

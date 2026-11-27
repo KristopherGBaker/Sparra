@@ -57,8 +57,8 @@ bridge() {
     # plan: bridge plan <root> <plan-md-text>
     plan)     _bridge_need || return 1
               _bridge_post /plan "$(jq -cn --arg r "$1" --arg c "$2" '{root:$r,content:$c}')" ;;
-    # conductor endpoints (sync -> summary): pass a full JSON body
-    role|unit) _bridge_post "/$cmd" "$1" ;;
+    # role-run endpoint (sync -> summary): pass a full JSON body
+    role)     _bridge_post "/$cmd" "$1" ;;
     # conduct: bridge conduct <root> <prompt> [--commit] [--merge] [--land] [--push] [extra-json] -> {jobId}.
     # Merges {root,prompt} with the optional self-landing flags (forwarded verbatim; the CLI owns
     # --push => --land => --merge => --commit) and any extra-json. The extra-json arg is OPTIONAL
@@ -155,7 +155,6 @@ bridge <command>
   resume <root> <runId> [--commit] [--merge] [--land] [--push] [--auto]         POST /conduct (continue a parked run) -> {jobId}
   decide <jobId> <seq> <answer> [note]   POST /jobs/:id/decision (answer a parked decision)
   role <json>                    POST /role  -> ParentSummary
-  unit <json>                    POST /unit  -> UnitProjection
   jobs                           GET /jobs  (tracked jobs since bridge boot, newest-first, no log)
   job <jobId>                    GET /jobs/:id  (conduct jobs carry pendingDecisions)
   events [cursor=0]              GET /events?since=<cursor>  (job_started/job_done feed, ALL jobs)

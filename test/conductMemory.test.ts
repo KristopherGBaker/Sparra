@@ -24,7 +24,7 @@ import {
 } from "../src/memory.ts";
 import { runRole } from "../src/build/roleRun.ts";
 import { conductRunDir, runStatePath } from "../src/conduct/runState.ts";
-import { type Brain, type DriveContext } from "../src/conduct/brain.ts";
+import { type Brain } from "../src/conduct/brain.ts";
 import { type BrainDecision, type DecisionRequest, type DecisionRecord } from "../src/conduct/decision.ts";
 import { toParentSummary, type ParentSummary, type RunRoleSpec } from "../conductors/core/index.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
@@ -108,27 +108,6 @@ function hybridRunner(
     return evalFn(unit!, er);
   });
 }
-function fakeBrain(
-  judgeFn: (r: DecisionRequest) => BrainDecision | undefined,
-  driveFn?: (c: DriveContext) => BrainDecision | undefined,
-): { brain: Brain; judgeCalls: DecisionRequest[]; driveCalls: DriveContext[] } {
-  const judgeCalls: DecisionRequest[] = [];
-  const driveCalls: DriveContext[] = [];
-  return {
-    judgeCalls,
-    driveCalls,
-    brain: {
-      async judge(r) {
-        judgeCalls.push(r);
-        return judgeFn(r);
-      },
-      async drive(c) {
-        driveCalls.push(c);
-        return driveFn ? driveFn(c) : undefined;
-      },
-    },
-  };
-}
 const OPTS = (o: Partial<ConductOptions> = {}): ConductOptions => ({ prompt: "build a thing", maxUnits: 4, concurrency: 2, dryRun: false, ...o });
 const AUTO = (o: Partial<ConductOptions> = {}): ConductOptions => OPTS({ brain: "hybrid", surface: "auto", timeoutSec: 1800, ...o });
 
@@ -151,7 +130,7 @@ function memEntries(ctx: Ctx): string[] {
 }
 
 /** Seed a persisted conduct run (mirrors conductResume.test.ts). */
-function seedRun(ctx: Ctx, runId: string, opts: { status: ConductRunState["status"]; brain?: "hybrid" | "llm"; units: Array<{ id: string; title?: string; outcome: UnitOutcome; contract?: string; contractAgreed?: boolean; decisions?: DecisionRecord[] }> }): { runDir: string } {
+function seedRun(ctx: Ctx, runId: string, opts: { status: ConductRunState["status"]; brain?: "hybrid"; units: Array<{ id: string; title?: string; outcome: UnitOutcome; contract?: string; contractAgreed?: boolean; decisions?: DecisionRecord[] }> }): { runDir: string } {
   const runDir = conductRunDir(ctx.paths.dir, runId);
   const units: UnitStateEntry[] = opts.units.map((u) => {
     const unitDir = path.join(runDir, u.id);
@@ -460,8 +439,7 @@ describe("route coverage — every completion route emits its terminal line (ass
     }
   });
 
-  it("(b) hybrid brain: accepted → PASSED; (c) llm brain: accepted → PASSED score n/a", async () => {
-    // (b) hybrid.
+  it("(b) hybrid brain: accepted → PASSED", async () => {
     const dirH = tmpdir();
     try {
       const ctx = await makeCtx(dirH);
@@ -471,19 +449,6 @@ describe("route coverage — every completion route emits its terminal line (ass
       expect(line).toContain("· PASSED:");
     } finally {
       fs.rmSync(dirH, { recursive: true, force: true });
-    }
-    // (c) llm: the brain accepts on turn 1 before any evaluator round → score n/a.
-    const dirL = tmpdir();
-    try {
-      const ctx = await makeCtx(dirL);
-      const runner = hybridRunner(() => summary({ roleKind: "evaluator", verdict: "pass", sameModelGrade: false, weightedTotal: 80 }));
-      const fb = fakeBrain(() => undefined, () => ({ answer: "accept" }));
-      const res = await runConduct(ctx, AUTO({ brain: "llm", concurrency: 1 }), { runRole: runner.runRole, runSessionFn: decomposerFn(1), brain: fb.brain });
-      const line = memEntries(ctx).find((e) => e.includes(res.runId));
-      expect(line).toContain("· PASSED:");
-      expect(line).toContain("score n/a");
-    } finally {
-      fs.rmSync(dirL, { recursive: true, force: true });
     }
   });
 
@@ -546,9 +511,6 @@ describe("contrast, decisions, noise (assertions 3, 4, 5)", () => {
 
   // HYBRID decision call site (`src/conduct/unitRunner.ts` runUnitHybrid): the ACTUAL deterministic
   // pivot + 2nd-pivot generalize-spec branches, driven through the real unit runner (not the composer).
-  // NOTE: the llm brain's DRIVE_ACTIONS exposes NO generalize-spec action — generalize-spec can only
-  // genuinely occur on the hybrid path (the 2nd-pivot deterministic branch), so this hybrid case is the
-  // COMPLETE real-call-site coverage for generalize-spec. (The llm pivot call site is covered below.)
   it("HYBRID pivot decision → PIVOT line; generalize-spec decision → NOTE line with `generalize-spec` marker (assertion 4)", async () => {
     const dir = tmpdir();
     try {
@@ -564,27 +526,6 @@ describe("contrast, decisions, noise (assertions 3, 4, 5)", () => {
       const genLine = entries.find((e) => e.includes(res.runId) && e.includes("generalize-spec"));
       expect(genLine).toBeDefined();
       expect(genLine).toContain("· NOTE:");
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  // LLM decision call site (`src/conduct/unitRunner.ts` runUnitLlm): the ACTUAL `action === "pivot"`
-  // branch, exercised by driving the real llm brain through the real unit runner + decision path (not
-  // the composer). The brain drives `pivot` every turn; llm mode never auto-accepts a passing verdict,
-  // so it pivots each round until the round budget exhausts → each pivot emits a PIVOT line.
-  it("LLM pivot decision (real brain-driven llm path) → PIVOT line (assertion 4)", async () => {
-    const dir = tmpdir();
-    try {
-      const ctx = await makeCtx(dir);
-      ctx.config.build.maxRoundsPerItem = 2;
-      const runner = hybridRunner(() => summary({ roleKind: "evaluator", verdict: "pass", sameModelGrade: false, weightedTotal: 90 }));
-      const fb = fakeBrain(() => undefined, () => ({ answer: "pivot" }));
-      const res = await runConduct(ctx, AUTO({ brain: "llm", concurrency: 1 }), { runRole: runner.runRole, runSessionFn: decomposerFn(1), brain: fb.brain });
-      // The brain's drive was actually consulted (real llm path), and a PIVOT learning was emitted.
-      expect(fb.driveCalls.map((c) => c.round)).toContain(1);
-      const pivotLine = memEntries(ctx).find((e) => e.includes(res.runId) && e.includes("· PIVOT:"));
-      expect(pivotLine).toBeDefined();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

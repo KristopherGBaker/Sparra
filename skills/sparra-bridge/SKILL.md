@@ -5,7 +5,7 @@ description: >-
   Tailscale-only service that lets you trigger `sparra` phases and role-runs on a Mac
   you don't have a shell on. Use whenever you need to hit the bridge's endpoints:
   check a remote build's status, list allowlisted projects, kick off / resume / reflect
-  a build, run one cross-model role or a full contract→generate→evaluate unit, poll a
+  a build, run one cross-model role or a whole `sparra conduct` loop, poll a
   job's log, or cancel one — with the holdout wall preserved across the network. Trigger
   on "the Sparra bridge", "trigger a build on the other Mac", "GET /projects", a
   `SPARRA_BRIDGE_TOKEN`/`bridge.yaml`, a `100.x`/tailnet Sparra endpoint, or a `{jobId}`
@@ -45,10 +45,10 @@ poll-until-done). Source it or crib from it: `source skills/sparra-bridge/script
    its `log`/`pendingDecisions`. A `/conduct` job may PARK a decision: while
    `status` stays `running`, `GET /jobs/:id` carries `pendingDecisions:[{seq,…}]` — answer one with
    `POST /jobs/:id/decision {seq, answer}` (`bridge decide <jobId> <seq> <answer>`) and it unparks.
-   `/plan`, `/conduct`'s decision route, `/role`, `/unit`, and the `GET`s are synchronous (they return
-   the result directly).
-2. **The holdout wall holds over HTTP.** `/role` returns a redacted `ParentSummary` and `/unit` a
-   holdout-safe projection — never a raw transcript, verdict dump, trace dir, or holdout text. There
+   `/plan`, `/conduct`'s decision route, `/role`, and the `GET`s are synchronous (they return
+   the result directly). (The full-unit `/unit` endpoint was removed — it 404s; use `/conduct`.)
+2. **The holdout wall holds over HTTP.** `/role` returns a redacted `ParentSummary` — never a raw
+   transcript, verdict dump, trace dir, or holdout text. There
    is **no file-read endpoint**. Do not try to fetch raw artifacts; there is no HTTP way to, by design.
 
 ## Auth + errors (every non-`/health`, non-`GET /` route)
@@ -93,16 +93,12 @@ curl -s -X POST -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" -H "Content-Type
 #   pendingDecisions on GET /jobs/:id — answer via POST /jobs/:id/decision {seq,answer,note?}
 ```
 
-**Run one role / a full unit (sync → summary; holdout-safe)**:
+**Run one role (sync → summary; holdout-safe)**:
 ```bash
 # one cross-model role-run (e.g. an evaluator second opinion). holdoutPath is forwarded, never read.
 curl -s -X POST -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" -H "Content-Type: application/json" \
   -d '{"workspace":"/Users/me/proj","kind":"evaluator","contractPath":"…","holdoutPath":"…","backend":"codex","model":"gpt-5.6-sol","worktree":true}' \
   "$SPARRA_BRIDGE_URL/role"          # 200 ParentSummary {verdict, weightedTotal, blocking, …}
-# a full contract→generate→evaluate→decide unit:
-curl -s -X POST -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" -H "Content-Type: application/json" \
-  -d '{"root":"/Users/me/proj","briefPath":"…","contractPath":"…","generatorModel":"sonnet","evaluatorModel":"gpt-5.6-sol"}' \
-  "$SPARRA_BRIDGE_URL/unit"          # 200 {outcome, contract:{agreed,rounds}, cycle?}
 ```
 
 **Job control**:
@@ -139,8 +135,8 @@ with Sparra's own already-redacted phase log.
 - **Trigger + watch a build:** `POST /build` → `bridge watch <jobId>` → on `failed`, read `.log`.
 - **Cross-model second opinion:** `POST /role kind:evaluator` with a `contractPath` (+ `holdoutPath`,
   `worktree:true`) on a backend/model different from whoever generated → read the `ParentSummary`.
-- **Full remote unit:** `POST /unit` with `briefPath`+`contractPath` and distinct `generatorModel`/
-  `evaluatorModel` → inspect `outcome` + `contract.agreed` + `cycle.finalVerdict`.
+- **Full remote loop:** `POST /conduct {root, prompt}` → `bridge watch <jobId>` → answer any parked
+  decision with `POST /jobs/:id/decision`. (The old single-unit `POST /unit` was removed — it 404s.)
 - **Headless plan→build:** `POST /init` → (author `PLAN.md`, then `POST /plan {root,content}` iff the
   operator set `allowRemotePlan:true`) → `POST /freeze` → `POST /build` → watch. If `/plan` 403s, the
   human owns the freeze gate — coordinate out-of-band.

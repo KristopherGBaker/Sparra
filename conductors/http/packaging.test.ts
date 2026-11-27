@@ -43,7 +43,6 @@ const SHIPPED_ENDPOINTS = [
   "POST /resume",
   "POST /conduct",
   "POST /role",
-  "POST /unit",
   "GET /jobs/:id",
   "POST /jobs/:id/cancel",
   "POST /jobs/:id/decision",
@@ -164,11 +163,12 @@ describe("docs match shipped code", () => {
   it("README has exactly one authenticated curl per endpoint (Bearer except /health)", () => {
     const curlBlocks = readme.split("```bash").slice(1);
     const bearerCurls = curlBlocks.filter((b) => b.includes("Authorization: Bearer"));
-    // 15 authenticated curls: one per authed endpoint (everything but GET /health and the
+    // 14 authenticated curls: one per authed endpoint (everything but GET /health and the
     // unauthenticated GET / dashboard load) — the conduct example block adds /conduct + the
     // /jobs/:id/decision answer, GET /jobs (the listing) has its own, and GET /events (the
-    // cursor-delta feed) has its own. GET /health has its own no-Bearer curl.
-    expect(bearerCurls.length).toBe(15);
+    // cursor-delta feed) has its own. GET /health has its own no-Bearer curl. (15 → 14 when the
+    // full-unit POST /unit endpoint and its curl were removed, simp-e2.)
+    expect(bearerCurls.length).toBe(14);
     expect(readme).toMatch(/curl "http:\/\/\$HOST:\$PORT\/health"/);
   });
 

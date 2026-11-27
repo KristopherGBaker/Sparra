@@ -173,9 +173,6 @@ function fakeBrain(answer: string, seen: DecisionRequest[]): Brain {
       seen.push(req);
       return { answer, rationale: "test" };
     },
-    async drive() {
-      return undefined;
-    },
   };
 }
 

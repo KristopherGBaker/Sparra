@@ -99,12 +99,10 @@ export interface DecisionRecord {
   resolvedAt?: string;
 }
 
-/** A brain's structured answer at a judgment point (or a driven llm turn). */
+/** A brain's structured answer at a judgment point. */
 export interface BrainDecision {
   answer: string;
   rationale?: string;
-  /** llm-drive only: one-line feedback carried by a `revise` action. */
-  feedback?: string;
 }
 
 /** The offered options + deterministic default for each judgment kind. */

@@ -1,15 +1,14 @@
 import fsp from "node:fs/promises";
 
+import type { ParentSummary, RunRoleSpec } from "../../conductors/core/index.ts";
 import {
   negotiateContract,
   type ContractNegotiationResult,
   type DecideFn,
-  type ParentSummary,
   type RoleRunner,
-  type RunRoleSpec,
-} from "../../conductors/core/index.ts";
+} from "./cycle.ts";
 import type { RoleConfig } from "../config.ts";
-import type { Brain, DriveContext } from "./brain.ts";
+import type { Brain } from "./brain.ts";
 import type { DecisionResolution, DecisionSource, DecisionVia, JudgmentKind } from "./decision.ts";
 import { buildRecoverySpec, classifyRecovery, type RecoveryCaps } from "./recovery.ts";
 import type { UnitOutcome } from "./types.ts";
@@ -19,15 +18,12 @@ import { assertionKey, normalizeAssertionId } from "../build/assertionId.ts";
 import type { AssertionId } from "../build/types.ts";
 
 /**
- * `src/conduct/unitRunner.ts` — the conductor-BRAIN unit orchestrations for `sparra conduct`.
- *
- *   hybrid → the deterministic contract → generate → evaluate → decide loop runs (via the same core
- *            pieces), and the brain / decision engine is consulted at the FIVE judgment points
- *            (contract non-convergence, unit exhaustion, cross-model gate collapse, budget/limit
- *            recovery, borderline accept). A normal passing round never consults the brain.
- *   llm    → the brain DRIVES turn-by-turn: each turn it picks the next action (run / revise / pivot
- *            / escalate / finalize / accept / abandon / surface) until the run completes or the
- *            round budget exhausts (a hard bound — an endlessly-driving brain still terminates).
+ * `src/conduct/unitRunner.ts` — the conductor-BRAIN (`hybrid`) unit orchestration for `sparra conduct`:
+ * the deterministic contract → generate → evaluate → decide loop runs (over `./cycle.ts`'s
+ * `negotiateContract` + the {@link DecideFn} seam), and the brain / decision engine is consulted at
+ * the FIVE judgment points (contract non-convergence, unit exhaustion, cross-model gate collapse,
+ * budget/limit recovery, borderline accept). A normal passing round never consults the brain.
+ * (The turn-by-turn `llm` mode was removed 2026-11-27.)
  *
  * Recovery is deterministic-first (`limitHit`→fallback, cap-hit→resume, empty-completion→evaluate);
  * only the ambiguous case (a limit with no fallback) escalates to a judgment point.
@@ -596,100 +592,6 @@ function roundAttempt(
     reason: reason ?? blocking ?? `round ${round} ${decision}`,
     cost: summary?.costUsd ?? null,
   };
-}
-
-/** llm: the brain drives turn-by-turn, hard-bounded by the round budget. */
-export async function runUnitLlm(deps: ConductUnitDeps): Promise<ConductUnitResult> {
-  // RESUME: skip the contract phase (persisted contract reused in place).
-  const contract = deps.resumeContract
-    ? resumedContract(deps.resumeContract)
-    : await negotiateContract(
-        { runRole: deps.runRole },
-        {
-          contractGeneratorSpec: deps.specs.contractGeneratorSpec,
-          contractEvaluatorSpec: deps.specs.contractEvaluatorSpec,
-          maxRounds: deps.contractMaxRounds,
-        },
-      );
-
-  let round = 1;
-  let genRole = deps.generatorRole;
-  let last: ParentSummary | undefined;
-  const rounds: ConductRoundRecord[] = [];
-  const contractForced = deps.resumeContract?.forced ?? !contract.agreed;
-  const priorVerdictPaths: string[] = [...(deps.seedVerdictPaths ?? [])];
-  // Attempt-ledger phantom-round guard: a brain decision made AFTER an already-evaluated round
-  // (accept/abandon/surface→abandon) records against the LAST EXECUTED round — never a new round
-  // number carrying that round's copied eval fields. A round that KEEPS going has its continue-patch
-  // DEFERRED and flushed when the next round actually runs; if the loop exhausts instead, the last
-  // executed round's record carries the terminal outcome. Only executed rounds are ever recorded.
-  let executedRound = 0;
-  let executedPivoting = false;
-  let deferred = false;
-
-  while (round <= deps.maxRounds) {
-    const driveCtx: DriveContext = {
-      unit: deps.unit,
-      round,
-      maxRounds: deps.maxRounds,
-      contractAgreed: contract.agreed,
-      ...(last ? { last } : {}),
-    };
-    const d = deps.brain ? await deps.brain.drive(driveCtx) : undefined;
-    const action = d?.answer ?? "run";
-
-    if (action === "accept") {
-      if (executedRound) deps.recordRound?.(roundAttempt(executedRound, executedPivoting, "accept", last, "llm brain accepted"));
-      return { outcome: "accepted", contractAgreed: contract.agreed, contractForced, rounds, ...(last ? { finalVerdict: last } : {}) };
-    }
-    if (action === "abandon") {
-      if (executedRound) deps.recordRound?.(roundAttempt(executedRound, executedPivoting, "abandon", last, "llm brain abandoned"));
-      return { outcome: "abandoned", contractAgreed: contract.agreed, contractForced, rounds };
-    }
-    if (action === "surface") {
-      const res = await deps.judge("unit-exhausted", last);
-      if (res.answer === "abandon") {
-        if (executedRound) deps.recordRound?.(roundAttempt(executedRound, executedPivoting, "abandon", last, "llm brain surfaced — abandoned at judgment point"));
-        return { outcome: "abandoned", contractAgreed: contract.agreed, contractForced, rounds };
-      }
-      // otherwise fall through to run a round this turn
-    }
-    if (action === "escalate" && genRole.escalation) {
-      genRole = genRole.escalation;
-      deps.noteDecision("unit-exhausted", "escalate", "brain", "auto", "llm chose escalate");
-    }
-
-    // About to run ANOTHER round → the prior executed round genuinely CONTINUED; flush its deferred
-    // continue-patch now (using its own eval summary, still in `last`).
-    if (deferred && executedRound) {
-      deps.recordRound?.(roundAttempt(executedRound, executedPivoting, "continue-patch", last));
-      deferred = false;
-    }
-
-    // run / revise / pivot / escalate / finalize → run ONE generate+evaluate round.
-    const pivoting = action === "pivot";
-    // The llm brain's ACTUAL pivot call site — publish the decision learning here (a discarded
-    // change may still teach a later unit/run). The llm DRIVE_ACTIONS expose no generalize-spec
-    // action, so the hybrid/shared-seam call sites above are the complete generalize-spec set.
-    if (pivoting) deps.recordDecisionLearning?.({ decision: "pivot", round, ...(last ? { summary: last } : {}) });
-    const feedback = action === "revise" && d?.feedback ? [d.feedback] : pivoting ? last?.blocking ?? [] : [];
-    const ctx = { round, feedback, pivoting, priorVerdictPaths: [...priorVerdictPaths] };
-    await deps.runRole(deps.specs.generatorSpecFor(genRole, ctx));
-    last = await deps.runRole(deps.specs.evaluatorSpec(ctx));
-    rounds.push({ round, evaluator: last, pivoted: pivoting });
-    if (last.verdictPath) priorVerdictPaths.push(last.verdictPath);
-    executedRound = round;
-    executedPivoting = pivoting;
-    deferred = true; // its disposition (continue vs terminal) is decided on the NEXT turn / at exhaustion
-    round += 1;
-  }
-
-  // Budget/round exhausted — the LAST EXECUTED round is terminal (its deferred continue is discarded so
-  // the terminal claims that round's record; no phantom round past the last executed one is invented).
-  if (executedRound) {
-    deps.recordRound?.(roundAttempt(executedRound, executedPivoting, "terminal-fail", last, `unit exhausted after ${deps.maxRounds} round(s)`));
-  }
-  return { outcome: "exhausted", contractAgreed: contract.agreed, contractForced, rounds, ...(last ? { finalVerdict: last } : {}) };
 }
 
 /** Re-export for `run.ts` to type its contract result. */

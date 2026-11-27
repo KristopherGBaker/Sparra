@@ -8,14 +8,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
 import { buildUnitRoleSpecs } from "../src/conduct/roleSpecs.ts";
 import type { RoleConfig } from "../src/config.ts";
-import type {
-  ContractRoundContext,
-  RoundContext,
-  RunRoleSpec,
-} from "../conductors/core/index.ts";
+import type { RunRoleSpec } from "../conductors/core/index.ts";
+import type { ContractRoundContext, RoundContext } from "../src/conduct/cycle.ts";
 import { runSparraRoleForTool } from "../conductors/pi/roleRunner.ts";
-import { buildRunUnitConfig, parseLoopCommandArgs } from "../conductors/pi/loopCommand.ts";
-import { buildRoleSpec, buildUnitConfig } from "../conductors/http/handlers/conductor.ts";
+import { buildRoleSpec } from "../conductors/http/handlers/role.ts";
 
 /**
  * `test/argvAcceptance.test.ts` — proves every conduct spec builder's argv is ACCEPTED by the real
@@ -236,34 +232,6 @@ describe("roleSpecs.ts — every builder variant accepted (assertion 6)", () => 
   });
 });
 
-describe("Pi loopCommand builders — Pi-runtime-free (assertion 5)", () => {
-  let config: ReturnType<typeof buildRunUnitConfig>;
-  beforeAll(() => {
-    const parsed = parseLoopCommandArgs(
-      `--brief ${briefPath} --contract ${contractPath} --holdout ${holdoutPath}`,
-    );
-    config = buildRunUnitConfig(parsed, { critiqueDir: tmp });
-  });
-
-  it("contract-evaluator spec (role run) accepted post-fix — carries --brief", () => {
-    const args = config.contract.contractEvaluatorSpec(cround1).args;
-    expect(args).toContain("--brief");
-    expectAccepted(args, "Pi contractEvaluatorSpec");
-    expectAccepted(config.contract.contractEvaluatorSpec(cround2).args, "Pi contractEvaluatorSpec re-critique");
-  });
-
-  it("generator spec (role run) accepted (round 1 + feedback round)", () => {
-    expectAccepted(config.generatorSpec(round1).args, "Pi generatorSpec r1");
-    expectAccepted(config.generatorSpec(round2).args, "Pi generatorSpec r2");
-  });
-
-  it("evaluator spec (`eval .` alias) accepted via seam alias normalization", () => {
-    const args = config.evaluatorSpec(round1).args;
-    expect(args[0]).toBe("eval");
-    expectAccepted(args, "Pi evaluatorSpec eval-alias");
-  });
-});
-
 describe("Pi roleRunner buildSpec — generic passthrough exercised (assertion 5)", () => {
   it("emits parser-acceptable argv for a representative `role run` input", async () => {
     let captured: RunRoleSpec | undefined;
@@ -281,7 +249,7 @@ describe("Pi roleRunner buildSpec — generic passthrough exercised (assertion 5
   });
 });
 
-describe("bridge conductor handler builders — every emitted argv accepted (assertion 7)", () => {
+describe("bridge role handler builder — every emitted argv accepted (assertion 7)", () => {
   it("buildRoleSpec argv (generator, briefPath) accepted", () => {
     const { spec } = buildRoleSpec(
       { workspace: tmp, kind: "generator", briefPath, contractPath },
@@ -297,32 +265,6 @@ describe("bridge conductor handler builders — every emitted argv accepted (ass
     );
     expect(spec.args).toContain("--brief-text");
     expectAccepted(spec.args, "bridge buildRoleSpec evaluator");
-  });
-
-  it("buildUnitConfig — all three specs accepted with a briefPath (contract-evaluator carries --brief)", () => {
-    const { config } = buildUnitConfig(
-      { workspace: tmp, briefPath, contractPath, holdoutPath },
-      [tmp],
-    );
-    const ce = config.contract.contractEvaluatorSpec(cround1).args;
-    expect(ce).toContain("--brief");
-    expectAccepted(ce, "bridge contractEvaluatorSpec (briefPath)");
-    expectAccepted(config.contract.contractEvaluatorSpec(cround2).args, "bridge contractEvaluatorSpec re-critique");
-    expectAccepted(config.generatorSpec(round1).args, "bridge generatorSpec");
-    expectAccepted(config.evaluatorSpec(round1).args, "bridge evaluatorSpec");
-  });
-
-  it("buildUnitConfig — contract-evaluator threads an INLINE brief as --brief-text (accepted)", () => {
-    const { config } = buildUnitConfig(
-      { workspace: tmp, brief: "do the thing", contractPath, holdoutPath },
-      [tmp],
-    );
-    const ce = config.contract.contractEvaluatorSpec(cround1).args;
-    expect(ce).toContain("--brief-text");
-    expect(ce).not.toContain("--brief");
-    expectAccepted(ce, "bridge contractEvaluatorSpec (inline brief)");
-    expectAccepted(config.generatorSpec(round1).args, "bridge generatorSpec (inline brief)");
-    expectAccepted(config.evaluatorSpec(round1).args, "bridge evaluatorSpec (inline brief)");
   });
 });
 

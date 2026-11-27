@@ -1,7 +1,7 @@
 /**
  * `conductors/core/bounded.ts` — the generic bounded-concurrency pump shared by `pool.ts`
- * (role-runs) and `scheduler.ts` (whole units). Pulled out so both callers run the exact same
- * queueing/ordering/peak-tracking logic instead of two copies drifting apart.
+ * (role-runs), `src/build/envBlockJudge.ts` and `src/phases/reflectDedupe.ts`. Pulled out so every
+ * caller runs the exact same queueing/ordering/peak-tracking logic instead of copies drifting apart.
  *
  * Host-agnostic and I/O-free: `mapBounded` never spawns a process or parses anything — it just
  * fans a `worker` out over `items` at most `concurrency` at a time.
@@ -32,8 +32,8 @@ export type BoundedResults<R> = R[] & { peakConcurrency: number };
  * reached, so a caller can assert the bound.
  *
  * `mapBounded` only rejects a worker's own item — never the whole batch — when the CALLER's
- * `worker` catches its own failure and resolves to an error-shaped value (the pattern both
- * `pool.ts` and `scheduler.ts` use). If instead a worker's returned promise REJECTS uncaught,
+ * `worker` catches its own failure and resolves to an error-shaped value (the pattern `pool.ts`
+ * uses). If instead a worker's returned promise REJECTS uncaught,
  * `mapBounded` itself rejects with that same error (mirroring `Promise.all`, and avoiding a silent
  * hole in `results` plus a dangling unhandled rejection) — so the CALLER decides which behavior it
  * wants purely by whether `worker` catches internally. Either way `mapBounded` always terminates:

@@ -21,9 +21,9 @@ import type { ConductRunState, UnitStateEntry } from "../conduct/types.ts";
 /**
  * `sparra conduct "<prompt>"` — the headless conductor: from ONE prompt, decompose into 1..N units
  * and per unit negotiate a contract → generate → cross-model evaluate → decide, all through the
- * existing isolated role-run machinery (`conductors/core`). Two brain modes: `hybrid` (deterministic
- * loop + an LLM conductor consulted at the five judgment points) and `llm` (the brain drives
- * turn-by-turn); a decision engine surfaces important decisions to a human (park / park-timeout /
+ * existing isolated role-run machinery (`conductors/core`). One brain mode, `hybrid` (deterministic
+ * loop + an LLM conductor consulted at the five judgment points; the turn-by-turn `llm` mode was
+ * removed 2026-11-27); a decision engine surfaces important decisions to a human (park / park-timeout /
  * auto) via file + TTY channels, answerable from another terminal with `conduct --decide`. By default
  * nothing lands on the user's branch — units generate on their own worktrees — unless the opt-in
  * `--commit`/`--merge`/`--land` flags are used (see `src/conduct/merge.ts`); the default branch is
@@ -66,7 +66,7 @@ export function parseConductFlags(prompt: string, flags: Flags): ParseConductRes
   if (typeof budget === "string") return { ok: false, error: budget };
 
   const brain = parseBrain(flags["brain"]);
-  if (typeof brain === "string" && brain !== "hybrid" && brain !== "llm") {
+  if (typeof brain === "string" && brain !== "hybrid") {
     return { ok: false, error: brain };
   }
 
@@ -86,7 +86,7 @@ export function parseConductFlags(prompt: string, flags: Flags): ParseConductRes
   };
   if (maxTurns !== undefined) opts.maxTurns = maxTurns;
   if (budget !== undefined) opts.budget = budget;
-  if (brain === "hybrid" || brain === "llm") opts.brain = brain;
+  if (brain === "hybrid") opts.brain = brain;
   // `--auto` forces the never-park surface for this run.
   if (flags["auto"] === true) opts.surface = "auto";
   if (commit) opts.commit = true;
@@ -96,12 +96,25 @@ export function parseConductFlags(prompt: string, flags: Flags): ParseConductRes
   return { ok: true, opts };
 }
 
-/** Validate `--brain`: `undefined` when absent, `"hybrid"`/`"llm"` when valid, an error string when
- *  present-but-invalid (missing value / unknown mode). */
-function parseBrain(v: Flags[string] | undefined): "hybrid" | "llm" | undefined | string {
+/**
+ * The rejection for the removed `--brain llm` mode (2026-11-27 — `hybrid` is the only conductor
+ * brain), or `null` when `--brain` is not `llm`. The CLI checks it before loading any context, so a
+ * removed-mode invocation exits 1 before any session, worktree or file write; {@link parseConductFlags}
+ * applies the same check for direct callers.
+ */
+export function removedConductBrainError(flags: Flags): string | null {
+  if (flags["brain"] !== "llm") return null;
+  return 'conduct: --brain llm was removed (2026-11-27) — "hybrid" is the only conductor brain; use --brain hybrid or omit --brain.';
+}
+
+/** Validate `--brain`: `undefined` when absent, `"hybrid"` when valid, an error string when
+ *  present-but-invalid (missing value / unknown mode / the removed `llm`). */
+function parseBrain(v: Flags[string] | undefined): "hybrid" | undefined | string {
   if (v === undefined) return undefined;
-  if (v !== "hybrid" && v !== "llm") {
-    return `conduct: --brain must be "hybrid" or "llm" (got "${typeof v === "string" ? v : ""}")`;
+  const removed = removedConductBrainError({ brain: v });
+  if (removed) return removed;
+  if (v !== "hybrid") {
+    return `conduct: --brain must be "hybrid" (got "${typeof v === "string" ? v : ""}")`;
   }
   return v;
 }

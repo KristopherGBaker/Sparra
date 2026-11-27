@@ -8,9 +8,10 @@ import { loadCtxForRole, type Ctx } from "../src/context.ts";
 import { runConduct, type ConductDeps, type ConductOptions } from "../src/conduct/run.ts";
 import { deterministicStrategy, type JudgmentStrategy } from "../src/conduct/strategy.ts";
 import { resolveSparraBin } from "../src/conduct/roleSpecs.ts";
-import { decideFromEvaluation, type ParentSummary, type RunRoleSpec } from "../conductors/core/index.ts";
+import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
+import { decideFromEvaluation } from "../src/conduct/cycle.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
-import { makeBrain, type Brain, type DriveContext } from "../src/conduct/brain.ts";
+import { makeBrain, type Brain } from "../src/conduct/brain.ts";
 import { buildDecisionRequest, type BrainDecision, type DecisionRequest } from "../src/conduct/decision.ts";
 import { resolveDecision, type DecisionEngineDeps } from "../src/conduct/decisionEngine.ts";
 import { classifyRecovery, buildRecoverySpec } from "../src/conduct/recovery.ts";
@@ -637,21 +638,14 @@ describe("conduct core — run.json fields, holdout wall, git safety, specs, bin
 
 function fakeBrain(
   judgeFn: (r: DecisionRequest) => BrainDecision | undefined,
-  driveFn?: (c: DriveContext) => BrainDecision | undefined,
-): { brain: Brain; judgeCalls: DecisionRequest[]; driveCalls: DriveContext[] } {
+): { brain: Brain; judgeCalls: DecisionRequest[] } {
   const judgeCalls: DecisionRequest[] = [];
-  const driveCalls: DriveContext[] = [];
   return {
     judgeCalls,
-    driveCalls,
     brain: {
       async judge(r) {
         judgeCalls.push(r);
         return judgeFn(r);
-      },
-      async drive(c) {
-        driveCalls.push(c);
-        return driveFn ? driveFn(c) : undefined;
       },
     },
   };
@@ -882,77 +876,6 @@ describe("conduct brain — hybrid consults the brain at ALL five judgment point
       const res = await runConduct(ctx, AUTO(), { runRole: runner.runRole, runSessionFn: decomposerFn(1), brain: fb.brain });
       expect(fb.judgeCalls).toHaveLength(0);
       expect(res.state.units[0]!.outcome).toBe("accepted");
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("conduct brain — llm mode drives turn-by-turn, bounded (assertion 3)", () => {
-  it("scripted [run, revise(F), accept] → 2 gen + 2 eval, F in the revise generator spec, accepted", async () => {
-    const dir = tmpdir();
-    try {
-      const ctx = await makeCtx(dir);
-      const genBriefTexts: string[] = [];
-      const runner = fakeRunner(({ kind, spec }) => {
-        const c = contractAgree(kind, spec);
-        if (c) return c;
-        if (kind === "generator") {
-          const bt = argVal(spec.args, "--brief-text");
-          if (bt) genBriefTexts.push(bt);
-          return summary({ roleKind: "generator", filesChanged: 1 });
-        }
-        return summary({ roleKind: "evaluator", verdict: "fail", sameModelGrade: false });
-      });
-      const script: BrainDecision[] = [{ answer: "run" }, { answer: "revise", feedback: "FEED-LLM-42" }, { answer: "accept" }];
-      let i = 0;
-      const fb = fakeBrain(
-        () => ({ answer: "abandon" }),
-        () => script[i++] ?? { answer: "accept" },
-      );
-      const res = await runConduct(ctx, OPTS({ brain: "llm", surface: "auto" }), {
-        runRole: runner.runRole,
-        runSessionFn: decomposerFn(1),
-        brain: fb.brain,
-      });
-      const genCount = runner.specs.filter((s) => kindOf(s.args) === "generator").length;
-      const evalCount = runner.specs.filter((s) => kindOf(s.args) === "evaluator").length;
-      expect(genCount).toBe(2);
-      expect(evalCount).toBe(2);
-      expect(genBriefTexts.some((t) => t.includes("FEED-LLM-42"))).toBe(true);
-      expect(res.state.units[0]!.outcome).toBe("accepted");
-      expect(fb.driveCalls).toHaveLength(3);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("scripted abandon ends the unit non-accepted (contrasting terminal)", async () => {
-    const dir = tmpdir();
-    try {
-      const ctx = await makeCtx(dir);
-      const runner = hybridRunner(() => summary({ roleKind: "evaluator", verdict: "fail", sameModelGrade: false }));
-      const fb = fakeBrain(() => ({ answer: "x" }), () => ({ answer: "abandon" }));
-      const res = await runConduct(ctx, OPTS({ brain: "llm", surface: "auto" }), { runRole: runner.runRole, runSessionFn: decomposerFn(1), brain: fb.brain });
-      expect(res.state.units[0]!.outcome).toBe("abandoned");
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("TERMINATION — an endlessly-driving brain stops at the round budget; zero calls after exhaustion", async () => {
-    const dir = tmpdir();
-    try {
-      const ctx = await makeCtx(dir);
-      ctx.config.build.maxRoundsPerItem = 3;
-      const runner = hybridRunner(() => summary({ roleKind: "evaluator", verdict: "fail", sameModelGrade: false }));
-      const fb = fakeBrain(() => ({ answer: "x" }), () => ({ answer: "run" })); // never terminates itself
-      const res = await runConduct(ctx, OPTS({ brain: "llm", surface: "auto" }), { runRole: runner.runRole, runSessionFn: decomposerFn(1), brain: fb.brain });
-      expect(res.state.units[0]!.outcome).toBe("exhausted"); // terminal persisted despite endless brain
-      // Exactly maxRounds drive turns + maxRounds gen + maxRounds eval — no calls past exhaustion.
-      expect(fb.driveCalls).toHaveLength(3);
-      expect(runner.specs.filter((s) => kindOf(s.args) === "generator")).toHaveLength(3);
-      expect(runner.specs.filter((s) => kindOf(s.args) === "evaluator")).toHaveLength(3);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

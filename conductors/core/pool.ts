@@ -30,7 +30,7 @@ export type PoolResults = BoundedResults<RoleJobResult>;
  * another's result.
  *
  * Implemented via the shared {@link mapBounded} pump (`bounded.ts`) — the queueing/ordering/peak
- * bookkeeping lives in exactly one place, shared with `scheduler.ts`. Results preserve input order
+ * bookkeeping lives in exactly one place. Results preserve input order
  * (not completion order). A failing job resolves to `{ id, error }` and never rejects the whole
  * batch: the worker below catches `runRole`'s rejection itself before `mapBounded` ever sees it. The
  * returned array also carries a non-enumerable `peakConcurrency` recording the max role-runs ever in

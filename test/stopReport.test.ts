@@ -667,7 +667,7 @@ async function makeConductCtx(over: Partial<SparraConfig["build"]> = {}): Promis
   return { ctx: { root: dir, paths, config, store }, dir };
 }
 
-describe("runConduct stop report — exhausted via llm brain (assertion 9)", () => {
+describe("runConduct stop report — exhausted via the hybrid brain (assertion 9)", () => {
   it("writes a rich stop report + records the path, asserted against INDEPENDENTLY-summed spend", async () => {
     const { ctx, dir } = await makeConductCtx({ maxRoundsPerItem: 2 });
     try {
@@ -695,12 +695,12 @@ describe("runConduct stop report — exhausted via llm brain (assertion 9)", () 
       };
       const res = await runConduct(
         ctx,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
-        { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("run") },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
+        { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("pivot") },
       );
       const entry = unitEntry(res);
       // Independent facts computed from the fixture, not the entry.
-      const expectedRounds = 2; // maxRoundsPerItem, llm always "run"
+      const expectedRounds = 2; // maxRoundsPerItem (both rounds fail; pivot.N=3 never reached)
       const expectedPivots = 0;
       const expectedBestRound = 1; // r1=60 > r2=50
       const expectedBestScore = 60;
@@ -738,13 +738,13 @@ describe("runConduct stop report — exhausted via llm brain (assertion 9)", () 
     }
   });
 
-  it("abandoned (llm) writes a report; error report includes the error string", async () => {
+  it("abandoned (hybrid) writes a report; error report includes the error string", async () => {
     const { ctx, dir } = await makeConductCtx({ maxRoundsPerItem: 2 });
     try {
       const runner = conductRunner(() => ({ weightedTotal: 20, blocking: ["b"] }));
       const abandoned = await runConduct(
         ctx,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
         { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("abandon") },
       );
       const ae = unitEntry(abandoned);
@@ -758,8 +758,8 @@ describe("runConduct stop report — exhausted via llm brain (assertion 9)", () 
       };
       const errored = await runConduct(
         ctx2,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
-        { runRole: throwingRunner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("run") },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
+        { runRole: throwingRunner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("pivot") },
       );
       const ee = unitEntry(errored);
       expect(ee.outcome).toBe("error");
@@ -808,11 +808,11 @@ describe("runConduct stop report — accepted gets NO report (assertion 13)", ()
   it("an accepted unit has no stopReport field and no stop.md", async () => {
     const { ctx, dir } = await makeConductCtx({ maxRoundsPerItem: 2 });
     try {
-      // llm brain answers "accept" on the first drive → accepted with no rounds.
+      // A clear (non-borderline) pass on round 1 → accepted without consulting the brain.
       const runner = conductRunner(() => ({ verdict: "pass", weightedTotal: 95 }));
       const res = await runConduct(
         ctx,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
         { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("accept") },
       );
       const entry = unitEntry(res);
@@ -864,8 +864,8 @@ describe("runConduct stop report — UN-RUN composition (assertion 12)", () => {
       }));
       const res = await runConduct(
         ctx,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
-        { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("run") },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
+        { runRole: runner, runSessionFn: decomposer(), brainSessionFn: brainAnswer("pivot") },
       );
       const entry = unitEntry(res);
       expect(entry.outcome).toBe("exhausted");
@@ -888,11 +888,11 @@ describe("runConduct stop report — best-effort truthful (assertion 14)", () =>
       const runner = conductRunner(() => ({ weightedTotal: 30, blocking: ["b"] }));
       const res = await runConduct(
         ctx,
-        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm" },
+        { prompt: "p", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto" },
         {
           runRole: runner,
           runSessionFn: decomposer(),
-          brainSessionFn: brainAnswer("run"),
+          brainSessionFn: brainAnswer("pivot"),
           writeStopReportFn: (opts) =>
             writeStopReport({
               ...opts,

@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { ParentSummary } from "../conductors/core/index.ts";
 import {
   decideFromEvaluation,
   runBuildCycle,
   type BuildCycleConfig,
-  type ParentSummary,
   type RoundContext,
-} from "./index.ts";
+} from "../src/conduct/cycle.ts";
 
 /** Minimal required fields for a well-formed ParentSummary, so hand-built fixtures below don't need
  *  risky `as ParentSummary` casts over partial objects. Mirrors the pattern in

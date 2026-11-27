@@ -132,9 +132,8 @@ export interface SparraConfig {
      *  PLAN; the harness executes it. */
     committer: RoleConfig;
     reflector: RoleConfig;
-    /** The CONDUCTOR brain (`sparra conduct` hybrid/llm modes): consulted at judgment points and,
-     *  in `llm` mode, drives the run turn-by-turn. Sees ONLY holdout-safe `ParentSummary`-derived
-     *  material. Default claude/sonnet/medium; user-overridable like any role. */
+    /** The CONDUCTOR brain (`sparra conduct` hybrid mode): consulted at judgment points. Sees ONLY
+     *  holdout-safe `ParentSummary`-derived material. Default claude/sonnet/medium; user-overridable like any role. */
     conductor: RoleConfig;
   };
 
@@ -575,16 +574,13 @@ export interface SparraConfig {
    */
   conduct: {
     /**
-     * Conductor brain mode:
-     *   hybrid → the deterministic loop runs, and the LLM conductor (`roles.conductor`) is consulted
-     *            at the five judgment points (contract non-convergence, unit exhaustion, cross-model
-     *            gate collapse, budget/limit recovery, borderline accept). (default)
-     *   llm    → the conductor brain drives turn-by-turn (run role / revise / pivot / escalate /
-     *            finalize / accept / abandon / surface-to-human) until the run completes or budgets
-     *            exhaust.
-     * CLI `--brain <hybrid|llm>` overrides this per run.
+     * Conductor brain mode — `hybrid`, the only mode: the deterministic loop runs, and the LLM
+     * conductor (`roles.conductor`) is consulted at the five judgment points (contract
+     * non-convergence, unit exhaustion, cross-model gate collapse, budget/limit recovery, borderline
+     * accept). The turn-by-turn `llm` mode was removed 2026-11-27: a config still setting
+     * `brain: llm` loads with one warning and runs as hybrid (`REMOVED_CONFIG_VALUES`).
      */
-    brain: "hybrid" | "llm";
+    brain: "hybrid";
     /** The decision engine: how a judgment point surfaces to a human (or resolves itself). */
     decisions: {
       /**
@@ -935,7 +931,7 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   if (parsed === undefined) return def;
   validateBuildEnv(parsed, configPath);
   validateScriptHooks(parsed, configPath);
-  return deepMerge(def, withoutRemovedKeys(parsed, configPath));
+  return deepMerge(def, withoutRemovedConfig(parsed, configPath, def));
 }
 
 /**
@@ -952,19 +948,46 @@ export const REMOVED_CONFIG_KEYS: readonly (readonly [section: string, key: stri
   ["roles", "refuter"],
 ];
 
-/** A shallow copy of `parsed` without any {@link REMOVED_CONFIG_KEYS}; warns once when any was present. */
-function withoutRemovedKeys(parsed: unknown, configPath: string): unknown {
+/**
+ * Config VALUES whose modes were removed (2026-11-27), as `[section, key, value]`: the key survives
+ * but that value no longer exists (`conduct.brain: llm` — `hybrid` is the only brain). A config still
+ * setting one loads; the value is dropped before the merge, so the key's default applies, and it is
+ * named in the same ONE warning as {@link REMOVED_CONFIG_KEYS}. None is command-bearing.
+ */
+export const REMOVED_CONFIG_VALUES: readonly (readonly [section: string, key: string, value: string])[] = [
+  ["conduct", "brain", "llm"],
+];
+
+/** A shallow copy of `parsed` without any {@link REMOVED_CONFIG_KEYS} or {@link REMOVED_CONFIG_VALUES};
+ *  warns once when any was present. */
+function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraConfig): unknown {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return parsed;
   const out: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
-  const found: string[] = [];
+  const drop = (section: string, key: string): void => {
+    const { [key]: _removed, ...rest } = out[section] as Record<string, unknown>;
+    out[section] = rest;
+  };
+  const keys: string[] = [];
   for (const [section, key] of REMOVED_CONFIG_KEYS) {
     const block = out[section];
     if (!block || typeof block !== "object" || Array.isArray(block) || !(key in block)) continue;
-    const { [key]: _removed, ...rest } = block as Record<string, unknown>;
-    out[section] = rest;
-    found.push(`${section}.${key}`);
+    drop(section, key);
+    keys.push(`${section}.${key}`);
   }
-  if (found.length > 0) warn(`${configPath}: removed config keys ignored: ${found.join(", ")} — delete them from the config.`);
+  const values: string[] = [];
+  for (const [section, key, value] of REMOVED_CONFIG_VALUES) {
+    const block = out[section];
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    if ((block as Record<string, unknown>)[key] !== value) continue;
+    drop(section, key);
+    const fallback = (def as unknown as Record<string, Record<string, unknown>>)[section]?.[key];
+    values.push(`${section}.${key}: ${value} (using the default, ${String(fallback)})`);
+  }
+  const parts = [
+    ...(keys.length > 0 ? [`removed config keys ignored: ${keys.join(", ")}`] : []),
+    ...(values.length > 0 ? [`removed config values ignored: ${values.join(", ")}`] : []),
+  ];
+  if (parts.length > 0) warn(`${configPath}: ${parts.join("; ")} — delete them from the config.`);
   return out;
 }
 

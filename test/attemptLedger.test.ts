@@ -19,7 +19,7 @@ import { StateStore } from "../src/state.ts";
 import { defaultConfig, type SparraConfig, type RoleConfig } from "../src/config.ts";
 import { cmdStatus } from "../src/phases/status.ts";
 import { parseConductReport } from "../src/phases/conduct.ts";
-import { runUnitHybrid, runUnitLlm, type ConductUnitDeps } from "../src/conduct/unitRunner.ts";
+import { runUnitHybrid, type ConductUnitDeps } from "../src/conduct/unitRunner.ts";
 import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem, Verdict } from "../src/build/types.ts";
@@ -426,7 +426,7 @@ function conductDeps(over: Partial<ConductUnitDeps>, sink: AttemptInput[]): Cond
   };
 }
 
-describe("conduct runUnitHybrid / runUnitLlm — per-round ledger (A10)", () => {
+describe("conduct runUnitHybrid — per-round ledger (A10)", () => {
   // Persist the emitted inputs through the real sink to a file so lineage (computed by the sink) is
   // exercised too — the file path is what run.ts wires in production.
   async function persist(sink: AttemptInput[], unit = "unit-001") {
@@ -477,63 +477,4 @@ describe("conduct runUnitHybrid / runUnitLlm — per-round ledger (A10)", () => 
     for (const r of records) expect(r.score).not.toBeNull();
   });
 
-  it("llm: a brain accept AFTER an executed round records ONLY the executed round (no phantom)", async () => {
-    const sink: AttemptInput[] = [];
-    let turn = 0;
-    const deps = conductDeps(
-      {
-        brain: {
-          // turn 1 → run (executes round 1); turn 2 → accept (post-evaluation brain decision)
-          drive: async () => { turn += 1; return turn >= 2 ? { answer: "accept" } : { answer: "run" }; },
-          judge: async () => ({ answer: "abandon", source: "brain", via: "auto" }),
-        } as unknown as ConductUnitDeps["brain"],
-      },
-      sink,
-    );
-    const res = await runUnitLlm(deps);
-    expect(res.outcome).toBe("accepted");
-    const records = await persist(sink);
-    // EXACTLY one record — for the one executed round — never a phantom round 2 with copied eval fields.
-    expect(records.map((r) => r.round)).toEqual([1]);
-    expect(records[0]).toMatchObject({ round: 1, kind: "initial", decision: "accept", lineage: 0, parentAttemptId: null });
-    expect(records[0]!.score).not.toBeNull();
-  });
-
-  it("llm: two executed rounds then accept — records rounds [1,2], no phantom third", async () => {
-    const sink: AttemptInput[] = [];
-    let turn = 0;
-    const deps = conductDeps(
-      {
-        brain: {
-          drive: async () => { turn += 1; return turn >= 3 ? { answer: "accept" } : { answer: "run" }; },
-          judge: async () => ({ answer: "abandon", source: "brain", via: "auto" }),
-        } as unknown as ConductUnitDeps["brain"],
-        maxRounds: 5,
-      },
-      sink,
-    );
-    const res = await runUnitLlm(deps);
-    expect(res.outcome).toBe("accepted");
-    const records = await persist(sink);
-    expect(records.map((r) => r.round)).toEqual([1, 2]);
-    expect(records[0]!.decision).toBe("continue-patch");
-    expect(records[1]!.decision).toBe("accept");
-  });
-
-  it("llm: exhaustion records the terminal on the LAST executed round, no phantom past it", async () => {
-    const sink: AttemptInput[] = [];
-    const deps = conductDeps(
-      {
-        brain: { drive: async () => ({ answer: "run" }), judge: async () => ({ answer: "abandon", source: "brain", via: "auto" }) } as unknown as ConductUnitDeps["brain"],
-        maxRounds: 2,
-      },
-      sink,
-    );
-    const res = await runUnitLlm(deps);
-    expect(res.outcome).toBe("exhausted");
-    const records = await persist(sink);
-    // rounds 1 and 2 executed; the exhaustion terminal lands on round 2 — never a round 3.
-    expect(records.map((r) => r.round)).toEqual([1, 2]);
-    expect(records[1]).toMatchObject({ round: 2, decision: "terminal-fail" });
-  });
 });

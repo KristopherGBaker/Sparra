@@ -3,7 +3,7 @@ name: sparra-loop
 description: >-
   Conduct Sparra's adversarial build loop from Pi: draft a contract, then drive
   contract → generate → cross-model evaluate → decide with the holdout wall intact,
-  using the sparra_role tool / the /sparra-loop command / the sparra CLI. Use when the
+  using the sparra_role tool / the sparra CLI. Use when the
   user wants to run or resume a Sparra build, get a cross-model second opinion, or grade
   an artifact against a contract (and optional holdout) — so they don't have to hand-wire
   every flag.
@@ -26,20 +26,19 @@ The `sparra_role` tool and the `sparra … --json` surface enforce this structur
 the holdout-safe summary). Your job is to not defeat it: don't re-read the raw diff, full verdict, or
 holdout into your own context.
 
-## Your three surfaces (prefer the first two)
+## Your two surfaces (prefer the first)
 
 - **`sparra_role` tool** — runs ONE role in isolation and returns ONLY the summary
   (verdict / weightedTotal / passThreshold / blocking / verdictPath / flags — never the raw
   transcript or holdout). Call it once per role-run. Params: `args` (the sparra CLI argv, e.g.
   `["role","run","--kind","generator","--brief",…,"--contract",…]` or `["eval",".","--contract",…]`),
   optional `sparraBin`, and `holdoutPath` (forwarded as `--holdout <path>` — path only, never read).
-- **`/sparra-loop` command** — drives a whole single-unit cycle (contract negotiation → generate →
-  cross-model evaluate → decide) in one call when you already have a brief + contract file:
-  `/sparra-loop --brief <path> --contract <path> [--holdout <path>] [--generator-model m]
-  [--evaluator-model m] [--backend b] [--contract-rounds n] [--max-rounds n] [--proceed-if-not-agreed]`.
-  It prints a holdout-safe per-round report and a final `outcome`.
-- **`sparra` CLI** (`bash`) — for setup and anything the tool/command don't cover
-  (`sparra init`, `sparra status`, drafting/reading the contract & brief files, `sparra build …`).
+- **`sparra` CLI** (`bash`) — for setup and anything the tool doesn't cover
+  (`sparra init`, `sparra status`, drafting/reading the contract & brief files, `sparra build …`,
+  or `sparra conduct "<prompt>"` to hand a whole prompt to the headless conductor).
+
+You drive the contract → generate → evaluate → decide flow below yourself, one `sparra_role` call
+per step. (The `/sparra-loop` Pi command that ran a whole unit in one call was removed 2026-11-27.)
 
 ## Cross-model gate (the point of a conductor)
 
@@ -62,7 +61,7 @@ grader rather than collapsing to the same model.
 3. **Negotiate the contract** — run `contract-evaluator` (via `sparra_role` with
    `args:["role","run","--kind","contract-evaluator","--contract",<path>,"--out",<critique path>]`,
    on the evaluator model) until its summary's `contractAgreed` is true or rounds run out; thread each
-   round's `outPath` back as `--prior-critique <path>`. (`/sparra-loop` does this for you.)
+   round's `outPath` back as `--prior-critique <path>`.
 4. **Generate** — `sparra_role` generator (`--kind generator --brief … --contract …`) on the
    generator model, in the target workspace.
 5. **Evaluate** — `sparra_role` evaluator (`eval <dir> --contract …`, different model), passing

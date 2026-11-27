@@ -2,11 +2,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import type {
-  ContractRoundContext,
-  RoundContext,
-  RunRoleSpec,
-} from "../../conductors/core/index.ts";
+import type { RunRoleSpec } from "../../conductors/core/index.ts";
+import type { ContractRoundContext, RoundContext } from "./cycle.ts";
 import type { RoleConfig } from "../config.ts";
 import { defaultUnitWorktreeDir } from "../build/unitWorktree.ts";
 

@@ -5,7 +5,7 @@ from a single prompt it decomposes into 1..N units, and per unit drives
 **contract-negotiate → generate → cross-model evaluate → decide**, running every role through Sparra's
 existing isolated role-run machinery (`conductors/core`).
 
-It runs in one of two **conductor-brain modes** and surfaces important decisions to a human through a
+It runs the `hybrid` **conductor brain** and surfaces important decisions to a human through a
 **decision engine** (park / park-timeout / auto), so a run can be steered exactly as an experienced
 human steers /sparra-loop in auto mode.
 
@@ -16,7 +16,7 @@ config-less, default-backed context via `loadCtxForRole` and creates `.sparra/` 
 
 ```bash
 sparra conduct "<prompt>" [--max-units N] [--concurrency N] [--budget <usd>] [--max-turns <n>] \
-                          [--brain <hybrid|llm>] [--auto] [--commit] [--merge] [--land] [--push] [--dry-run]
+                          [--brain hybrid] [--auto] [--commit] [--merge] [--land] [--push] [--dry-run]
 sparra conduct --decide <runId> <seq> <answer> [--note "…"]
 sparra conduct --resume <runId> [--commit] [--merge] [--land] [--push] [--auto]   # continue a crashed/interrupted run in place
 sparra conduct --status <runId> [--attempts] [--json]           # read-only projection of one run (zero spend; --attempts dumps the per-round ledger)
@@ -36,7 +36,7 @@ sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only line
 | `--concurrency N` | `2` | Bounded number of units run at once by the ready-set scheduler — independent units overlap up to N; a unit with `dependsOn` waits until its dependencies are accepted (see [Dependencies, scheduling & stacking](#dependencies-scheduling--stacking)). Within a unit, roles stay sequential. Must be a positive integer. |
 | `--budget <usd>` | (config) | Per-role-run USD cap (`--budget` on each `role run`). `0` = unlimited, per the existing role-run convention. Negative/non-numeric is rejected. |
 | `--max-turns <n>` | (config) | Per-role-run turn cap. Must be a positive integer. |
-| `--brain <hybrid\|llm>` | `hybrid` | Conductor-brain mode (see below). `hybrid` = deterministic loop + LLM at judgment points; `llm` = the brain drives turn-by-turn. Invalid values are rejected before any spend. |
+| `--brain hybrid` | `hybrid` | Conductor-brain mode (see below) — `hybrid`, the only mode: deterministic loop + LLM at judgment points. The removed `--brain llm` exits 1 with a "was removed" error before any session, worktree or file write; any other value is rejected before any spend. |
 | `--auto` | off | Never park a decision — the brain decides everything (`surface: "auto"` for the run). |
 | `--commit` | off | After a unit is **accepted**, commit its worktree WIP onto its own `sparra/<name>` branch — the `committer` role (when `git.agentCommits: "agent"`) or a deterministic template message (`"template"`), mirroring `src/build`'s `commitItem` (incl. holdout exclusion). Every commit ends with one `Sparra-Unit: <id> · conduct <runId>[ · score N] · contract sha256:<12-hex>` trailer — the unit's score, the conduct `runId`, and a contract hash of the contract it was graded against (read back by `sparra trace`). `run.json` records `committedSha`. Worktree + branch are kept. |
 | `--merge` | off | **Implies `--commit`.** Integrate each accepted unit's branch into a **safe target** — a run branch `sparra/<runId>` when conduct started from the default branch, or the current **non-default** branch otherwise; **never** the default branch (unless `--land` below is also used). Prefers **rebase + fast-forward**, falling back to a **merge commit**. A merge conflict or a dirty target **parks** a `merge-blocked` decision (`skip-unit` / `abort-merge`) through the same decision engine. On a **successful** merge the unit worktree is **torn down** (existing rm-worktree machinery); `run.json` records `mergedInto`. Merges are **serialized** across concurrently-completing units. |
@@ -44,9 +44,14 @@ sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only line
 | `--push` | off | **Implies `--land`** (you can only push what you landed; transitively implies `--merge`/`--commit` too). ALSO requires `conduct.push: true` in config — a **second, separate double gate** from `--land`'s own; `--push` without it is a hard, actionable error naming the missing knob and NOTHING pushes (never a silent downgrade to a push-less `--land`). When both are set, runs immediately after a **SUCCESSFUL** `--land`: a plain, non-force `git push` of the just-landed default branch to its configured upstream — never `--force`, no `--ff-only` (not a valid `git push` option; a non-force push is inherently fast-forward-only, since git rejects a non-fast-forward remote update by default). A push failure (offline, a divergent/non-ff remote, no upstream configured) is **always non-fatal** — the completed land is **never rolled back** — and `run.json` records the outcome (`pushed`) durably either way. See [Pushing the landed default branch (`--push`)](#pushing-the-landed-default-branch---push) below. |
 | `--dry-run` | off | Decompose + write briefs only — **no role spend beyond the decomposer**. Each unit line shows its dependencies (`deps=<ids>`, or `deps=-` when independent). |
 
-## Conductor-brain modes
+## The conductor brain
 
-- **`hybrid` (default).** The deterministic loop runs exactly as U1, but the LLM **conductor role**
+`hybrid` is the only mode. The turn-by-turn `llm` mode (the brain chose every next action) was
+removed 2026-11-27: `--brain llm` is rejected before any work, a config still setting
+`conduct.brain: llm` loads with one `removed config values ignored: …` warning and runs as `hybrid`,
+and a `--resume` of a run whose `run.json` recorded `brain: "llm"` continues as `hybrid`.
+
+- **`hybrid`.** The deterministic loop runs exactly as U1, but the LLM **conductor role**
   (`roles.conductor`) is consulted at the five **judgment points** and its structured answer is
   applied to the run path:
   1. **contract non-convergence** — finalize as-is / revise-brief / abandon,
@@ -73,11 +78,6 @@ sparra trace <commit|unit-id|unit-id@runId> [--json]            # read-only line
     other kinds. The signature is detected identically on the **auto-deterministic** path: where it would
     otherwise generalize the spec at a 2nd pivot, it **prefers `strike-assertion`** when — and only when —
     the signature holds (signature absent → generalize-spec, unchanged).
-- **`llm`.** The brain drives turn-by-turn: given holdout-safe run state + the latest summaries it
-  chooses the next action (run role / revise-with-feedback / pivot / escalate / finalize / accept /
-  abandon / surface-to-human) until the run completes or the round budget exhausts (a hard bound — an
-  endlessly-driving brain still terminates with a persisted terminal outcome).
-
 The brain sees **only holdout-safe** material: `ParentSummary` control fields, the briefs/contracts it
 authored, and run state — never holdout text, evaluator traces, or raw verdicts. It runs in-process,
 answers strict JSON, and re-asks once on malformed output before the deterministic fallback kicks in.
@@ -511,7 +511,7 @@ the seven events at these boundaries:
 | --- | --- | --- |
 | `onRunStart` | Right after the run-START announcement, **before** decomposition. | **Gate.** A `required: true` hook that fails/times out aborts the run before any role spend — `status` is persisted `"error"` and `onRunComplete` does **not** fire (the run never truly started). |
 | `onRunComplete` | On **every** terminal return of the run — the no-units-decomposed error, `--dry-run`, and the normal completed path. | Best-effort. Carries the run's final `status` (`"error"` / `"dry-run"` / `"completed"`). |
-| `onUnitStart` | Before a unit's build work begins. Deterministic path (no `--brain`): fired for **every** unit in a sequential loop **up front**, before the concurrent batch starts. Brain path (`--brain hybrid\|llm`): fired at the top of **each unit's own** (bounded-concurrent) iteration. | **Gate.** A `required: true` failure marks that unit `"error"`, sets the run `status` to `"error"`, persists it, fires `onRunComplete` (`status:"error"`) exactly once, and returns immediately — the unit batch never runs (deterministic path) or the run never lands/completes (brain path). A gated run can never report `"completed"`. |
+| `onUnitStart` | Before a unit's build work begins. Deterministic path (no `--brain`): fired for **every** unit in a sequential loop **up front**, before the concurrent batch starts. Brain path (`--brain hybrid`, what every CLI run uses): fired at the top of **each unit's own** (bounded-concurrent) iteration. | **Gate.** A `required: true` failure marks that unit `"error"`, sets the run `status` to `"error"`, persists it, fires `onRunComplete` (`status:"error"`) exactly once, and returns immediately — the unit batch never runs (deterministic path) or the run never lands/completes (brain path). A gated run can never report `"completed"`. |
 | `onUnitComplete` | After a unit's outcome is finalized (accepted / error / abandoned / exhausted / blocked / …). | Best-effort. Carries `status: <the unit's terminal outcome>` (`"blocked"` for a unit never run because a dependency was not accepted). |
 | `onDecisionParked` | Every time the decision engine **parks** a judgment point (writes `<seq>.request.json` and waits) — on the build-loop decision paths, a `--resume` recovery re-surface, a `--merge` landing block, and a `--land` landing block. | Best-effort **after-event** — fired on **every** park with **no config gate**; a hook failure/timeout only warns and never blocks the parked decision from being answered. Receives `decisionSeq` (`SPARRA_HOOK_DECISION_SEQ`), `decisionKind` (`SPARRA_HOOK_DECISION_KIND`), and the decision `question` — the latter **only** on stdin JSON, never in an env var. Alongside it, a stable `conduct: decision-parked <runId> <seq>` line is printed to stdout (runId + seq **only**, never the question) for the HTTP bridge to parse into a `decision_parked` event. |
 
@@ -524,11 +524,13 @@ side (`orient`/`plan`/`prototype`/`freeze`/`build`/`reflect`/`batch`).
 
 ## What it reuses
 
-`conduct` does **not** reimplement the loop. It composes the host-agnostic `conductors/core`:
-`runUnit` (started by the dependency-aware ready-set scheduler in `src/conduct/schedule.ts`, which
-reuses `src/build/depGraph.ts`'s `readiness`), `negotiateContract` (extended with an optional
-contract-generator so the contract is drafted, not assumed), `runBuildCycle`, `decideFromEvaluation`,
-the `RoleRunner` seam, and the `ParentSummary` allowlist. Roles run as `sparra role run … --json`
+`conduct` composes the host-agnostic `conductors/core` — `runRole`, the `ParentSummary` allowlist —
+with its own cycle primitives in `src/conduct/cycle.ts`: `negotiateContract` (with an optional
+contract-generator so the contract is drafted, not assumed), `decideFromEvaluation`, the `RoleRunner`
+seam, and the brainless `runBuildCycle`/`runUnit` (these lived in `conductors/core` until 2026-11-27,
+when their other consumers — the HTTP bridge `POST /unit` and the Pi `/sparra-loop` command — were
+removed). Units are started by the dependency-aware ready-set scheduler in `src/conduct/schedule.ts`
+(which reuses `src/build/depGraph.ts`'s `readiness`). Roles run as `sparra role run … --json`
 subprocesses; the spawned bin defaults to this repo's own `bin/sparra.mjs` and honors `SPARRA_BIN`.
 
 ## Stop reports (terminal non-pass units)

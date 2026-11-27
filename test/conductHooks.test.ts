@@ -10,7 +10,7 @@ import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import { runScriptHooks } from "../src/scriptHooks.ts";
 import type { ScriptHookContext, ScriptHookEvent, ScriptHookOutcome } from "../src/scriptHooks.ts";
-import type { Brain, DriveContext } from "../src/conduct/brain.ts";
+import type { Brain } from "../src/conduct/brain.ts";
 import type { BrainDecision, DecisionRequest } from "../src/conduct/decision.ts";
 
 /**
@@ -121,9 +121,6 @@ function fakeBrain(judgeFn: (r: DecisionRequest) => BrainDecision | undefined): 
     brain: {
       async judge(r) {
         return judgeFn(r);
-      },
-      async drive(_c: DriveContext) {
-        return undefined;
       },
     },
   };

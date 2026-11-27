@@ -9,17 +9,14 @@
  *   - {@link ./roleClient.ts} — `runRole` / `runRoleRaw`: run one role via `sparra … --json` and
  *                             get back the redacted summary.
  *   - {@link ./roleWorker.ts} — a spawnable process boundary for model-driven hosts.
- *   - {@link ./bounded.ts}  — `mapBounded`: the generic bounded-concurrency pump shared by `pool.ts`
- *                             and `scheduler.ts`.
+ *   - {@link ./bounded.ts}  — `mapBounded`: the generic bounded-concurrency pump behind `pool.ts`.
  *   - {@link ./pool.ts}     — `runRolesConcurrently`: bounded-concurrent isolated role-runs, since
  *                             not every host offers them natively.
- *   - {@link ./loop.ts}     — `runBuildCycle` / `decideFromEvaluation`: the generate → cross-model
- *                             evaluate → decide orchestrator, driven over an injected `RoleRunner`.
- *   - {@link ./contract.ts} — `negotiateContract` / `runUnit`: the CONTRACT phase (run a
- *                             `contract-evaluator` until it agrees) composed with `runBuildCycle`
- *                             into a full contract → generate → evaluate → decide unit.
- *   - {@link ./scheduler.ts} — `runUnitsConcurrently`: the multi-unit scheduler — runs several
- *                             independent `runUnit`s bounded-concurrently over the same pump.
+ *
+ * The loop itself is not here: a host agent running `/sparra-loop`, or `sparra conduct` (whose cycle
+ * primitives live in `src/conduct/cycle.ts`), drives it. The former `loop.ts`/`contract.ts`/
+ * `scheduler.ts` program loop was removed 2026-11-27 along with its HTTP `/unit` and Pi `/sparra-loop`
+ * command consumers.
  *
  * The canonical envelope itself lives in `src/roleEnvelope.ts` (the runner↔conductor contract);
  * these types re-export it so a host imports one place.
@@ -54,35 +51,3 @@ export {
   type RoleJob,
   type RoleJobResult,
 } from "./pool.ts";
-
-export {
-  decideFromEvaluation,
-  runBuildCycle,
-  type BuildCycleConfig,
-  type BuildCycleResult,
-  type CycleOutcome,
-  type DecideFn,
-  type Decision,
-  type RoleRunner,
-  type RoundContext,
-  type RoundRecord,
-} from "./loop.ts";
-
-export {
-  negotiateContract,
-  runUnit,
-  type ContractNegotiationConfig,
-  type ContractNegotiationResult,
-  type ContractRoundContext,
-  type ContractRoundRecord,
-  type RunUnitConfig,
-  type RunUnitResult,
-  type UnitOutcome,
-} from "./contract.ts";
-
-export {
-  runUnitsConcurrently,
-  type SchedulerResults,
-  type UnitJob,
-  type UnitJobResult,
-} from "./scheduler.ts";

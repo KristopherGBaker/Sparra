@@ -107,7 +107,7 @@ interface SeedUnit {
   decisions?: DecisionRecord[];
 }
 /** Write a persisted run dir (run.json + per-unit brief/contract), simulating a crashed run. */
-function seedRun(ctx: Ctx, runId: string, opts: { status: ConductRunState["status"]; brain?: "hybrid" | "llm"; units: SeedUnit[] }): { runDir: string } {
+function seedRun(ctx: Ctx, runId: string, opts: { status: ConductRunState["status"]; brain?: "hybrid"; units: SeedUnit[] }): { runDir: string } {
   const runDir = conductRunDir(ctx.paths.dir, runId);
   const units: UnitStateEntry[] = opts.units.map((u) => {
     const unitDir = path.join(runDir, u.id);

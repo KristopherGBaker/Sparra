@@ -2,7 +2,10 @@
 
 The **Pi conductor adapter** — exposes `conductors/core` (see [`../README.md`](../README.md)) as
 Pi tools and an SDK-driven isolated-role runner. It does not reimplement redaction, spawning, or
-concurrency — everything here is a thin wrapper over the core.
+concurrency — everything here is a thin wrapper over the core. The Pi agent conducts the loop itself,
+one `sparra_role` call per step, guided by the bundled `skills/sparra-loop/SKILL.md`; the `/sparra-loop`
+slash command (`loopCommand.ts`) that ran a whole unit over the old `conductors/core` loop was removed
+2026-11-27.
 
 ## Files
 

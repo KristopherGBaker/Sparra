@@ -68,9 +68,7 @@ Judgment guidance:
 - Gate collapse (no distinct grader): abandon unless a distinct grader can be restored.
 - Recovery: prefer waiting out a provider limit or resuming a capped session over failing the work; a provider limit is NEVER a quality failure.
 - Borderline accept: accept when the shortfall is cosmetic; revise for one more targeted round when a small gap is closable.
-- On a SECOND pivot prefer escalation or spec-generalization over another same-level round.
-
-In llm-drive mode you instead choose the NEXT action from the offered set (run / revise / pivot / escalate / finalize / accept / abandon / surface) and return it as the answer, with revise carrying a one-line \`feedback\`.`,
+- On a SECOND pivot prefer escalation or spec-generalization over another same-level round.`,
 
   reconciler: `You are the RECONCILER: a work item was just built and ACCEPTED with deviations from the plan, and you fold reality back into PLAN.md so it never goes stale. HEADLESS — no human is present: NEVER ask questions; decide and edit.
 

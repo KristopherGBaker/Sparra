@@ -74,9 +74,9 @@ The holdout is passed **by path** and only the evaluator ever sees it; the runne
 > contract-negotiate → generate → cross-model evaluate → decide, all through the isolated role-run
 > machinery, writing `.sparra/conduct/<runId>/` and generating each unit on its own worktree — by
 > default nothing lands on your branch (opt-in `--commit`/`--merge` land on a unit/run branch; the
-> further opt-in, double-gated `--land` can fast-forward your default branch itself). Two brain modes
-> (`--brain hybrid` = deterministic loop + an LLM conductor at
-> the judgment points, `--brain llm` = the brain drives turn-by-turn) plus a decision engine that
+> further opt-in, double-gated `--land` can fast-forward your default branch itself). The `hybrid`
+> brain (a deterministic loop + an LLM conductor at the judgment points; the only mode — the old
+> `--brain llm` was removed) plus a decision engine that
 > parks important decisions for a human (`--auto` to never park; `sparra conduct --decide` — or the HTTP
 > bridge's `POST /jobs/:id/decision` — to answer). A crashed or interrupted run is **continued in
 > place** with `sparra conduct --resume <runId>` (skips already-accepted units, re-enters the rest at
@@ -84,10 +84,11 @@ The holdout is passed **by path** and only the evaluator ever sees it; the runne
 > Flags + artifacts + safety properties: [docs/conduct.md](docs/conduct.md).
 
 > **Remote conductor (HTTP bridge).** Trigger `sparra` phases and role-runs on another Mac over
-> Tailscale — Bearer-token auth, a path allowlist, and the same holdout wall over HTTP. Setup +
+> Tailscale — Bearer-token auth, a path allowlist, and the same holdout wall over HTTP (the whole loop
+> runs remotely via `POST /conduct`; the old full-unit `POST /unit` endpoint was removed). Setup +
 > endpoints: [docs/http-bridge.md](docs/http-bridge.md).
 
-> **Pi as conductor is experimental (WIP).** A programmatic conductor for the [Pi](https://pi.dev) host — a `sparra_role` tool, a `/sparra-loop` command, and `sparra`/`sparra-loop` skills, so a Pi (e.g. OpenAI/Codex) session drives the same holdout-safe loop — lives in [`conductors/`](conductors/README.md). It's built and green with the same cross-model/holdout guarantees, but not yet published (a local-path `pi install ./conductors/pi` loads it in place).
+> **Pi as conductor is experimental (WIP).** A conductor for the [Pi](https://pi.dev) host — a `sparra_role` tool and `sparra`/`sparra-loop` skills, so a Pi (e.g. OpenAI/Codex) session drives the same holdout-safe loop itself — lives in [`conductors/`](conductors/README.md). It's built and green with the same cross-model/holdout guarantees, but not yet published (a local-path `pi install ./conductors/pi` loads it in place).
 
 **Just want a second opinion?** `sparra eval <dir> --contract contract.md --backend codex` grades any work-in-progress tree against a contract — no `.sparra/` setup required. Add `--worktree` to evaluate a snapshot without touching your tree.
 

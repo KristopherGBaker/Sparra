@@ -3,15 +3,11 @@ import path from "node:path";
 import process from "node:process";
 
 import {
-  runUnit,
+  runRole as coreRunRole,
   type ParentSummary,
-  type RoleRunner,
   type RunRoleSpec,
-  type RunUnitConfig,
-  type RunUnitResult,
-  type UnitJobResult,
 } from "../../conductors/core/index.ts";
-import { runRole as coreRunRole } from "../../conductors/core/index.ts";
+import { runUnit, type RoleRunner, type RunUnitConfig, type RunUnitResult } from "./cycle.ts";
 import { newRunId, type Ctx } from "../context.ts";
 import type { AssertionId } from "../build/types.ts";
 import { formatRunStartAnnouncement } from "./announce.ts";
@@ -46,7 +42,7 @@ import type { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { conductRunDir, isSafeRunId, runStatePath, RunStateWriter } from "./runState.ts";
 import { deterministicStrategy, type JudgmentStrategy } from "./strategy.ts";
 import type { RecoveryCaps } from "./recovery.ts";
-import { runUnitHybrid, runUnitLlm, strikeContractAssertion, type ConductRoundRecord, type ConductUnitDeps, type ConductUnitResult } from "./unitRunner.ts";
+import { runUnitHybrid, strikeContractAssertion, type ConductRoundRecord, type ConductUnitDeps, type ConductUnitResult } from "./unitRunner.ts";
 import type { ConductRunState, ConductUnit, UnitOutcome, UnitStateEntry } from "./types.ts";
 import { runScriptHooks } from "../scriptHooks.ts";
 import { runScheduled } from "./schedule.ts";
@@ -89,9 +85,9 @@ export interface ConductOptions {
   maxTurns?: number;
   /** Decompose + write briefs only — no role spend beyond the decomposer. */
   dryRun: boolean;
-  /** Conductor brain mode. Absent → the plain deterministic path (U1, unchanged). `hybrid` consults
-   *  the brain/decision engine at the five judgment points; `llm` drives turn-by-turn. */
-  brain?: "hybrid" | "llm";
+  /** Conductor brain mode. Absent → the plain deterministic path (U1, unchanged). `hybrid` (the only
+   *  brain; the CLI always sets it) consults the brain/decision engine at the five judgment points. */
+  brain?: "hybrid";
   /** How judgment-point decisions surface (default from config, `park-timeout`). */
   surface?: "park" | "park-timeout" | "auto";
   /** Seconds a parked decision waits before auto-resolving under `park-timeout`. */
@@ -256,7 +252,7 @@ function unitSummaries(r: RunUnitResult): ParentSummary[] {
 /**
  * A brain-and-deterministic-path-agnostic normalization of a finished unit — the SINGLE shape the
  * shared finalization choke point ({@link finalizeUnit}) consumes, so BOTH the deterministic
- * scheduled-`runUnit` branch and the brain (`runUnitHybrid`/`runUnitLlm`) branch route unit
+ * scheduled-`runUnit` branch and the brain (`runUnitHybrid`) branch route unit
  * finalization + stop-report writing through ONE function (no path can bypass reporting).
  */
 interface UnitFinalization {
@@ -729,7 +725,7 @@ export async function runConduct(
   const depRun = makeDepRunCtx(ctx, deps, { runId, runDir, state, writer, entryByUnit, learningWriter });
 
   if (opts.brain) {
-    // 3b/4b/5b. Conductor-brain path: hybrid/llm per-unit orchestration + the decision engine.
+    // 3b/4b/5b. Conductor-brain path: hybrid per-unit orchestration + the decision engine.
     // `runBrainUnits` fires `onUnitStart`/`onUnitComplete` itself, per unit, at the top/bottom of
     // each unit's (concurrent) iteration — see its doc comment for the deterministic-path timing
     // contrast. A required `onUnitStart` failure there is reported back as `gateAborted`.
@@ -788,7 +784,7 @@ export async function runConduct(
       if (!entry) return;
       if (!(await prepareUnitStack(depRun, unit))) return;
       const config = buildUnitConfig(ctx, unit, runId, runDir, opts, sparraBin, strategy);
-      let res: UnitJobResult;
+      let res: { id: string; result: RunUnitResult } | { id: string; error: string };
       try {
         res = { id: unit.id, result: await runUnit({ runRole: trackedRunRole }, config) };
       } catch (e) {
@@ -931,7 +927,9 @@ export async function resumeConduct(
     maxUnits: state.maxUnits,
     concurrency: state.concurrency,
     dryRun: false,
-    brain: state.brain ?? "hybrid",
+    // `hybrid` is the only brain: a plain run, and a pre-2026-11-27 run.json carrying the removed
+    // `brain: "llm"`, both resume as hybrid.
+    brain: "hybrid",
     surface: opts.surface ?? state.decisionSurface ?? ctx.config.conduct.decisions.surface,
     timeoutSec: opts.timeoutSec ?? ctx.config.conduct.decisions.timeoutSec,
     ...(opts.commit || opts.merge || opts.land || opts.push ? { commit: true } : {}),
@@ -1424,7 +1422,7 @@ export interface BrainUnitsResult {
 }
 
 /**
- * The conductor-brain path: run each unit's hybrid/llm orchestration through the dependency-aware
+ * The conductor-brain path: run each unit's hybrid orchestration through the dependency-aware
  * ready-set scheduler (bounded-concurrent; dependents wait for accepted dependencies, blocked when one
  * settles non-accepted), wiring the
  * decision engine (park/timeout/auto) at each judgment point and recording every decision into
@@ -1649,8 +1647,7 @@ async function runBrainUnits(
       writeStopReportFn: deps.writeStopReportFn ?? writeStopReport,
     };
     try {
-      const result =
-        opts.brain === "llm" ? await runUnitLlm(unitDeps) : await runUnitHybrid(unitDeps);
+      const result = await runUnitHybrid(unitDeps);
       await finalizeUnit(entry, finalizationFromConductResult(result), finalizeCtx);
       // Terminal learning (after finalizeUnit so the entry's outcome/score are settled):
       // accepted → PASSED; any other outcome → a non-PASSED kind with its reason.

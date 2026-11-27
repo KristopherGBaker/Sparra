@@ -186,13 +186,13 @@ describe("POST /conduct — argv + cwd + lock", () => {
     const { listener } = makeHarness(baseConfig([root]), { lock: new TargetLock(), spawn });
     const res = await dispatch(listener, {
       url: "/conduct",
-      body: { root, prompt: "make X", auto: true, mode: "llm", maxUnits: 3, concurrency: 1, budget: 5, maxTurns: 80 },
+      body: { root, prompt: "make X", auto: true, mode: "hybrid", maxUnits: 3, concurrency: 1, budget: 5, maxTurns: 80 },
     });
     expect(res.status).toBe(202);
     expect(res.json.jobId).toBeTruthy();
     expect(calls).toHaveLength(1);
     expect(calls[0]!.args.slice(1)).toEqual([
-      "conduct", "make X", "--auto", "--brain", "llm",
+      "conduct", "make X", "--auto", "--brain", "hybrid",
       "--max-units", "3", "--concurrency", "1", "--budget", "5", "--max-turns", "80",
     ]);
     expect(calls[0]!.options.cwd).toBe(root);
@@ -299,7 +299,8 @@ describe("POST /conduct — commit/merge/resume parity (unit-001)", () => {
   const four00: Array<[string, Record<string, unknown>]> = [
     ["both prompt AND resume", { prompt: "p", resume: SAFE_RUN_ID }],
     ["neither prompt NOR resume", {}],
-    ["resume + mode", { resume: SAFE_RUN_ID, mode: "llm" }],
+    ["resume + mode", { resume: SAFE_RUN_ID, mode: "hybrid" }],
+    ["the removed mode: llm", { prompt: "p", mode: "llm" }],
     ["resume + maxUnits", { resume: SAFE_RUN_ID, maxUnits: 3 }],
     ["resume + concurrency", { resume: SAFE_RUN_ID, concurrency: 2 }],
     ["resume + budget", { resume: SAFE_RUN_ID, budget: 5 }],

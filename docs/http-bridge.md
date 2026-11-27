@@ -2,8 +2,10 @@
 
 `conductors/http` is a small `node:http` service — a **remote conductor host** — that lets a
 Tailscale-connected agent trigger `sparra` phases and role-runs on a Mac it doesn't have a shell on.
-It's built entirely on `conductors/core` (the same host-agnostic `runRole`/`runUnit` the Pi conductor
-uses); this doc covers the HTTP-specific surface. Setup/on-ramp: [`conductors/http/README.md`](../conductors/http/README.md).
+It's built on `conductors/core` (the same host-agnostic `runRole` the Pi conductor uses) plus spawned
+`sparra` phase/conduct children; this doc covers the HTTP-specific surface. The full-unit `POST /unit`
+endpoint was removed 2026-11-27 — a request to it gets the normal unknown-route `404`; run the whole
+loop remotely with `POST /conduct`, or drive it yourself one `POST /role` at a time. Setup/on-ramp: [`conductors/http/README.md`](../conductors/http/README.md).
 
 ## Install (one command)
 
@@ -23,7 +25,7 @@ in a log. A re-install preserves that token; `make bridge-install ROTATE=1` (or 
 `GET /` serves the **Sparra Bridge Console**: a self-contained, responsive web dashboard (dark
 instrument-console styling, light/dark theme, no external assets or new dependency) for driving +
 monitoring the bridge from a browser — the `/projects` targets rail, a live job feed, cancel, and
-`/role`/`/unit` summary readouts rendered as finite holdout-safe cards (never scrollback). The feed's
+the `/role` summary readout rendered as finite holdout-safe cards (never scrollback). The feed's
 lifecycle status is driven by ONE `GET /events?since=<cursor>` poll per 1.5s tick covering EVERY tracked
 job (not a per-job sweep) — see [`GET /events`](#get-events--cursor-delta-lifecycle-feed) below; the
 currently-selected job's detail stage (its already-redacted streaming phase log + the full
@@ -40,7 +42,7 @@ posture; the choice persists across reloads (`localStorage`). The default is **c
 - A full-width **Conduct Deck** sits above the three columns, bound to the selected target. It carries a
   target selector (chips synced with the rail selection), a large mono multi-line prompt (the hero of
   the page, autofocused on entry), a subtle pipeline strip — `decompose ▸ contract ▸ generate ▸
-  evaluate ▸ decide` — that names what one line drives, the conduct controls (brain `hybrid`|`llm`, max
+  evaluate ▸ decide` — that names what one line drives, the conduct controls (brain `hybrid`, the only mode; max
   units, the `auto`/`commit`/`merge`/`land`/`push` toggles forming a landing-tier chain where each
   deeper toggle implies every shallower one (`push` implies `land` implies `merge` implies `commit`),
   budget, max turns), the
@@ -51,10 +53,10 @@ posture; the choice persists across reloads (`localStorage`). The default is **c
   selectors for the deck — no per-card action buttons.
 
 Switching to **full cycle** hides the deck and restores the full per-card action surface — per-target
-build/reflect/resume/init/freeze triggers, `unit`, the role-kind select + run-role row, budget/maxTurns
+build/reflect/resume/init/freeze triggers, the role-kind select + run-role row, budget/maxTurns
 steppers, and the `fresh` toggle. The conduct controls live only in the deck (not duplicated here).
 Every action reachable in one mode is reachable in exactly one of the two. The jobs feed and detail
-stage (job list, terminal, pending-decision cards, `/role`/`/unit` readouts) are present in both modes.
+stage (job list, terminal, pending-decision cards, the `/role` readout) are present in both modes.
 
 The client logic lives in `conductors/http/dashboard.client.js` — a DOM-free, plain-ESM module (no
 Node built-ins) that is BOTH inlined verbatim into the served page (by `handlers/dashboard.ts`, read
@@ -86,7 +88,6 @@ offset).
 | `POST /conduct` | fresh: `{ root, prompt, auto?, mode?, maxUnits?, concurrency?, budget?, maxTurns?, commit?, merge?, land?, push? }` · resume: `{ root, resume, auto?, commit?, merge?, land?, push? }` (EXACTLY ONE of `prompt`\|`resume`) | `202 { jobId }` |
 | `POST /jobs/:id/decision` | `{ seq, answer, note? }` | `200 { ok, seq, chosen }` or `404`/`409`/`400` |
 | `POST /role` | `{ root\|workspace, kind, brief?, briefPath?, contractPath?, holdoutPath?, backend?, model?, effort?, worktree?, unitWorktree?, budget?, maxTurns? }` | `200 ParentSummary` (verbatim, holdout-redacted) |
-| `POST /unit` | `{ root\|workspace, brief?, briefPath?, contractPath?, holdoutPath?, backend?, generatorModel?, evaluatorModel?, effort?, worktree?, unitWorktree?, budget?, maxTurns?, maxRounds?, contractRounds?, proceedIfNotAgreed? }` | `200 UnitProjection` (`{ outcome, contract: { agreed, rounds }, cycle? }`) |
 | `GET /jobs/:id` | — | `200 Job` (`{ id, kind, root?, status, log, exitCode?, result?, createdAt, pendingDecisions? }`) or `404` |
 | `POST /jobs/:id/cancel` | — | `200 Job` (now `status: "canceled"`) or `404` |
 | `GET /events` | — | `200 { events: [BridgeEvent, …], cursor }` — cursor-delta feed across ALL jobs (see below) |
@@ -95,7 +96,7 @@ Every route but `GET /health` and `GET /` (the dashboard page load) requires
 `Authorization: Bearer <$SPARRA_BRIDGE_TOKEN>`; a missing/wrong token is `401` before routing details
 are revealed. Every strict-schema body rejects unknown
 fields (`400`). A request body over 1 MiB is `413`; malformed JSON is `400`. `/init`, `/freeze`,
-`/build`, `/reflect`, `/resume`, `/conduct`, `/plan`, `/role` (writer kinds only), and `/unit` each
+`/build`, `/reflect`, `/resume`, `/conduct`, `/plan`, and `/role` (writer kinds only) each
 acquire the per-target mutation lock (see below) — a second writer for a target already in flight gets
 `409` naming the holder's `jobId`.
 
@@ -103,11 +104,11 @@ acquire the per-target mutation lock (see below) — a second writer for a targe
 
 `POST /conduct` triggers `sparra conduct "<prompt>"` as an async job exactly like the other phase
 triggers: the argv is built server-side from the validated body only (`conduct <prompt> [--auto]
-[--brain <mode>] [--max-units N] [--concurrency N] [--budget N] [--max-turns N]
+[--brain hybrid] [--max-units N] [--concurrency N] [--budget N] [--max-turns N]
 [--commit] [--merge] [--land] [--push]`), the child runs with `cwd` = the guarded root, and it holds the per-target lock
 while it runs. Numeric fields are validated to CLI-meaningful values (positive integers for
-`maxUnits`/`concurrency`/`maxTurns`, a non-negative number for `budget`), and `mode` ∈ `hybrid|llm` — an
-out-of-range value is a `400`, not a spawn.
+`maxUnits`/`concurrency`/`maxTurns`, a non-negative number for `budget`), and `mode` must be `hybrid` (the
+only conductor brain; the removed `llm` is a `400`) — an out-of-range value is a `400`, not a spawn.
 
 **Landing tiers (`commit`/`merge`/`land`/`push`).** The optional booleans `commit`/`merge`/`land`/`push`
 are forwarded verbatim as `--commit`/`--merge`/`--land`/`--push` (the CLI owns the full
@@ -245,17 +246,12 @@ escape the allowlist), and caps total results at 500 for a deterministic, sorted
 
 ## Holdout wall across HTTP
 
-`/role` and `/unit` are the load-bearing holdout-safe endpoints — they never shell out themselves,
-never parse a raw role envelope, and never open a holdout file in-process:
+`/role` (`conductors/http/handlers/role.ts`) is the load-bearing holdout-safe endpoint — it never
+shells out itself, never parses a raw role envelope, and never opens a holdout file in-process:
 
 - `/role` delegates to `conductors/core`'s `runRole`, which already redacts the runner's raw envelope
   to a `ParentSummary` via the allowlist in `conductors/core/summary.ts`. The handler returns that
   `ParentSummary` **verbatim** — it adds no field of its own.
-- `/unit` delegates to `conductors/core`'s `runUnit` and projects the result down to `UnitProjection`
-  — built SOLELY from already-redacted, decision-relevant fields (`outcome`, `contract.agreed`,
-  `contract.rounds.length`, and — if a build cycle ran — `cycle.outcome`, `cycle.rounds.length`, and
-  `cycle.finalVerdict` which is itself a `ParentSummary`). It never carries a raw round record,
-  `resultText`, a `traceDir`, or a raw verdict dump.
 - `holdoutPath` is forwarded to the role runner as a `--holdout <path>` ARGUMENT and is never read by
   the bridge process itself — the file is opened only inside the runner's own isolation boundary,
   same as every other conductor built on `conductors/core`.
@@ -274,26 +270,26 @@ An in-memory `JobStore` (`conductors/http/jobs.ts`) tracks every triggered async
   kept; the OLDEST is evicted first once the cap is exceeded. There is no disk persistence — a bridge
   restart drops job history (in-flight subprocesses are also lost, since nothing survives the process
   that spawned them).
-- **Lifecycle.** `running` → `succeeded` | `failed` (phase jobs: exit code 0 vs non-zero; `/role`/
-  `/unit`: no thrown error vs one) | `canceled` (via `POST /jobs/:id/cancel`). A `settled` guard on
+- **Lifecycle.** `running` → `succeeded` | `failed` (phase jobs: exit code 0 vs non-zero; `/role`:
+  no thrown error vs one) | `canceled` (via `POST /jobs/:id/cancel`). A `settled` guard on
   phase jobs prevents a late subprocess `close` event from overwriting an already-`canceled` status
   back to `failed`.
 - **Cancel.** `cancelJob` invokes the job's registered cancel callback (if any) and marks it
   `canceled` regardless of whether a callback existed or threw. For a spawned phase subprocess, cancel
   sends `SIGTERM`, then escalates to `SIGKILL` after a grace period if the process hasn't exited.
-  `/role`/`/unit` register a cancel callback that releases the per-target mutation lock.
+  A writer `/role` registers a cancel callback that releases the per-target mutation lock.
 - **Log.** Phase jobs stream the child's stdout+stderr into the job's `log` field verbatim — this is
   Sparra's OWN already-redacted phase log, so no extra redaction is applied, but nothing else (a
   trace dir, a verdict file) is ever surfaced through it.
 
 ## The per-target mutation lock
 
-A single `TargetLock` (`conductors/http/spawn.ts`), shared across BOTH the phase routes and the
-conductor routes (`conductors/http/register.ts` constructs one and threads it into both), admits at
+A single `TargetLock` (`conductors/http/spawn.ts`), shared across the phase, conduct and `/role`
+routes (`conductors/http/register.ts` constructs one and threads it into each), admits at
 most ONE in-flight mutating job per resolved target (root or workspace). This is because a project's
 `.sparra/state.json` is not concurrency-safe across simultaneous writers. Concretely:
 
-- A `/build` in flight on a root blocks a `/unit` (or another `/build`, `/reflect`, `/plan`, …) on
+- A `/build` in flight on a root blocks a writer `/role` (or another `/build`, `/reflect`, `/plan`, …) on
   that SAME root — the second request gets `409` naming the first's `jobId`, rather than racing.
 - Read-only work never locks: `GET /projects`, and the read-only role kinds (`evaluator`, `reviewer`,
   `contract-evaluator`) over `/role`.

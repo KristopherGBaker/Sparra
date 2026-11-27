@@ -504,7 +504,7 @@ export function startBridge(deps: StartBridgeDeps = {}): http.Server {
 
   // Trigger endpoints are added through the registration seam — NOT by editing core routing above.
   // When a caller doesn't pass an explicit `routes` table, build the full bridge surface here so the
-  // live server exposes every phase + conductor endpoint, sharing the SAME `eventLog` the store emits
+  // live server exposes every phase + conduct + role endpoint, sharing the SAME `eventLog` the store emits
   // into (an explicit `deps.bridge.eventLog` would be overridden here on purpose — the live store's
   // log must be what `/events` reads).
   const routes = deps.routes ?? registerBridgeRoutes({ ...(deps.bridge ?? {}), eventLog });

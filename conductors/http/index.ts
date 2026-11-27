@@ -68,12 +68,5 @@ export {
 } from "./spawn.ts";
 
 export { createPhaseRoutes, type PhaseRouteDeps, type ProjectStatus } from "./handlers/phases.ts";
-export {
-  createConductorRoutes,
-  projectRunUnit,
-  type ConductorRouteDeps,
-  type RunRoleFn,
-  type RunUnitFn,
-  type UnitProjection,
-} from "./handlers/conductor.ts";
+export { createRoleRoutes, type RoleRouteDeps, type RunRoleFn } from "./handlers/role.ts";
 export { registerBridgeRoutes, type BridgeRouteDeps } from "./register.ts";

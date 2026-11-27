@@ -496,7 +496,7 @@
   .logline .msg b { color: var(--txt); font-weight: 600; }
   .caret { display: inline-block; width: 8px; height: 14px; background: var(--brand); vertical-align: text-bottom; animation: blink 1s steps(2,jump-none) infinite; }
 
-  /* unit summary readout */
+  /* role summary readout */
   .readout { display: grid; grid-template-columns: 220px 1fr; gap: 14px; }
   .verdict-card {
     position: relative; border: 1px solid var(--line); border-radius: var(--radius);
@@ -909,13 +909,13 @@ const state = {
   selectedJobId: undefined,
   eventCursor: 0,          // GET /events?since=<cursor> — advanced monotonically by pollEvents
   eventsInFlight: false,   // tick-level in-flight guard — never issue an overlapping GET /events poll
-  summary: undefined,     // last /role or /unit projected summary (one-off readout, not a job)
+  summary: undefined,     // last /role projected summary (one-off readout, not a job)
   budget: 5,
   maxTurns: 80,
   fresh: false,
   applyReflect: false,
   maxUnits: 4,           // conduct: clamp on the decomposition
-  conductMode: 'hybrid', // conduct: --brain hybrid | llm
+  conductMode: 'hybrid', // conduct: --brain hybrid (the only mode)
   conductAuto: false,    // conduct: --auto (never park a decision)
   conductCommit: false,  // conduct: --commit (self-land accepted units onto their branch)
   conductMerge: false,   // conduct: --merge (implies --commit; integrate onto the run branch)
@@ -1026,12 +1026,6 @@ const view = {
     renderJobs();
     renderStage();
   },
-  renderUnitSummary(summary) {
-    state.summary = { kind: "unit", data: summary };
-    state.selectedJobId = undefined;
-    renderJobs();
-    renderStage();
-  },
   setAuthorized(ok) {
     const chip = document.getElementById("authChip");
     if (!chip) return;
@@ -1127,14 +1121,14 @@ const IC = {
   shield:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6Z"/><path d="m9 12 2 2 4-4"/></svg>',
 };
 
-/** The role kinds `POST /role` accepts (mirrors `handlers/conductor.ts`'s `ROLE_KINDS`) — offered in
+/** The role kinds `POST /role` accepts (mirrors `handlers/role.ts`'s `ROLE_KINDS`) — offered in
  *  the per-target "run role" control. */
 const ROLE_KINDS = ['evaluator', 'reviewer', 'generator', 'contract-generator', 'contract-evaluator'];
 
 /* ---------------- render: targets ----------------
  * Cards are mode-aware. In CONDUCT mode a card is a slim selector: identity (name, path), the phase
  * chip, and `next ▸` — no action buttons; clicking it selects the deck's target. In FULL CYCLE mode
- * the selected card reveals the full per-phase action surface (build/reflect/resume/init/freeze, unit,
+ * the selected card reveals the full per-phase action surface (build/reflect/resume/init/freeze,
  * the role-kind select + run role, budget/turns steppers, the `fresh` toggle). The conduct controls
  * live ONLY in the deck now, never duplicated on a card. */
 function renderTargets() {
@@ -1158,7 +1152,7 @@ function renderTargets() {
 
 /** The full-cycle per-card action surface (revealed on the selected card). Conduct controls are NOT
  *  here — they live in the deck; this is exactly the expert phase surface (build/reflect/resume/init/
- *  freeze, unit, role-kind select + run role, budget/turns steppers, the `fresh` toggle). */
+ *  freeze, role-kind select + run role, budget/turns steppers, the `fresh` toggle). */
 function targetActions(t) {
   return `
       <div class="actions" data-action="stop">
@@ -1168,7 +1162,6 @@ function targetActions(t) {
           <button class="btn" data-action="trigger" data-root="${escapeHtml(t.root)}" data-phase="resume">${IC.resume} resume</button>
           <button class="btn" data-action="trigger" data-root="${escapeHtml(t.root)}" data-phase="init">init</button>
           <button class="btn" data-action="trigger" data-root="${escapeHtml(t.root)}" data-phase="freeze">freeze</button>
-          <button class="btn" data-action="run-unit" data-root="${escapeHtml(t.root)}">unit</button>
         </div>
         <div class="act-row role-row">
           <select class="mono role-kind-select">
@@ -1234,7 +1227,7 @@ function renderDeck() {
       </div>
       <div class="deck-ctrls">
         <select class="mono conduct-mode-select" data-action="set-conduct-mode" aria-label="brain">
-          ${['hybrid','llm'].map((m) => `<option value="${m}" ${state.conductMode===m?'selected':''}>brain: ${m}</option>`).join('')}
+          ${['hybrid'].map((m) => `<option value="${m}" ${state.conductMode===m?'selected':''}>brain: ${m}</option>`).join('')}
         </select>
         <div class="ctrl">
           <label>max units</label>
@@ -1306,11 +1299,6 @@ function trigger(root, phase){
   triggerPhase(controllerDeps(), phase, params);
 }
 
-/** Ad-hoc `POST /unit` — the full contract → generate → evaluate → decide cycle for `root`. */
-function runUnit(root){
-  triggerUnit(controllerDeps(), { root, budget: state.budget, maxTurns: state.maxTurns });
-}
-
 /** `POST /conduct` from the deck — decompose the prompt into units and drive each through the loop.
  *  The prompt is the SELECTED target's own draft (each target keeps its own); the landing-tier chain
  *  (`push` implies `land` implies `merge` implies `commit`) is coupled once in the controller's
@@ -1353,7 +1341,7 @@ function runConductResume(el){
 
 /** Ad-hoc `POST /role` — one holdout-safe role-run of the kind picked in THIS card's role-kind select
  *  (scoped to the clicked card via `cardScopedValue`, not a page-global first `.role-kind-select`).
- *  Renders through the SAME summary readout `runUnit` uses. */
+ *  Renders through the stage's summary readout. */
 function runRole(root, el){
   const kind = cardScopedValue(el, '.role-kind-select') || 'evaluator';
   triggerRole(controllerDeps(), { root, kind });
@@ -1493,7 +1481,7 @@ function jobTermHeadHtml(j){
  *  value and the log text (both tracked separately) so a tick / new log line doesn't force a shell rewrite. */
 function stageSnapshot(){
   if (state.summary) {
-    const html = state.summary.kind === 'unit' ? unitReadout(state.summary.data) : roleReadout(state.summary.data);
+    const html = roleReadout(state.summary.data);
     return { key: 'summary:' + state.summary.kind, hasElapsed: false, hasLog: false, shellSig: html, shellHtml: html };
   }
   const j = state.selectedJobId ? state.jobs.get(state.selectedJobId) : undefined;
@@ -1589,29 +1577,7 @@ function statusDot(s){
 }
 function statusColor(s){ return {running:'var(--run)',succeeded:'var(--pass)',failed:'var(--fail)',canceled:'var(--cancel)'}[s]||'var(--txt)'; }
 
-/* ---------------- render: /unit and /role summary readouts (holdout-safe fields ONLY) ---------------- */
-function unitReadout(u){
-  const finalVerdict = u.finalVerdict;
-  const pass = finalVerdict ? finalVerdict.verdict === 'PASS' : u.outcome === 'accepted';
-  return `
-  <div class="detail-head">
-    <div class="dh-l">
-      <div class="dh-title">
-        <h1 style="text-transform:none">unit summary</h1>
-        <span class="status-tag ${pass?'succeeded':'failed'}">${statusDot(pass?'succeeded':'failed')} ${escapeHtml(String(u.outcome))}</span>
-      </div>
-      <div class="dh-meta mono">POST /unit → contract → generate → evaluate → decide · contract agreed <b>${String(!!u.contractAgreed)}</b> (${u.contractRounds ?? 0} round${u.contractRounds===1?'':'s'})${u.cycleOutcome?` · cycle <b>${escapeHtml(String(u.cycleOutcome))}</b> (${u.cycleRounds ?? 0} round${u.cycleRounds===1?'':'s'})`:''}</div>
-    </div>
-  </div>
-
-  <div class="holdout-note">
-    ${IC.shield}
-    <span><b>Parent-safe summary only.</b> The raw diff, full verdict, and evaluator transcript never leave the harness — the bridge returns these fields and nothing else.</span>
-  </div>
-
-  ${finalVerdict ? roleReadoutBody(finalVerdict) : `<div class="empty"><p>No build cycle ran (contract not agreed, or run stopped before generate/evaluate).</p></div>`}`;
-}
-
+/* ---------------- render: /role summary readout (holdout-safe fields ONLY) ---------------- */
 function roleReadout(r){
   return `
   <div class="detail-head">
@@ -1835,7 +1801,6 @@ function wireDelegatedClicks(container, handlers){
 wireDelegatedClicks(document.getElementById('targetList'), {
   'select-target': (el) => chooseTarget(el.dataset.root),
   'trigger': (el) => trigger(el.dataset.root, el.dataset.phase),
-  'run-unit': (el) => runUnit(el.dataset.root),
   'run-role': (el) => runRole(el.dataset.root, el),
   'step-budget': (el) => stepBudget(Number(el.dataset.delta)),
   'step-turns': (el) => stepTurns(Number(el.dataset.delta)),
@@ -1879,7 +1844,7 @@ document.getElementById('deck').addEventListener('change', (event) => {
     state.maxUnits = Math.max(1, Number(event.target.value) || 1);
     setInputs('.units-input', state.maxUnits);
   } else if (event.target.matches('[data-action="set-conduct-mode"]')) {
-    state.conductMode = event.target.value === 'llm' ? 'llm' : 'hybrid';
+    state.conductMode = 'hybrid'; // the only conductor brain (`llm` was removed 2026-11-27)
   } else if (event.target.matches('[data-action="set-conduct-resume"]')) {
     state.conductResumeId = event.target.value || '';
   }

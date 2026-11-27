@@ -4,8 +4,10 @@ A **remote conductor host**: a small `node:http` service you run on a Mac that a
 projects on it, so a Tailscale-connected agent (a laptop, a phone shell, another machine's Claude/
 Codex session) can trigger `sparra` phases and role-runs on THIS machine over the network — without
 opening it to the public internet. Built entirely on `conductors/core` (the same host-agnostic
-`runRole`/`runUnit` used by the Pi conductor); this package is just the HTTP transport + safety spine
-around it.
+`runRole` used by the Pi conductor) plus spawned `sparra` phase/conduct children; this package is just
+the HTTP transport + safety spine around them. (The full-unit `POST /unit` endpoint was removed
+2026-11-27 — a request to it now gets the normal unknown-route `404`; run the whole loop remotely with
+`POST /conduct`, or drive it yourself one `POST /role` at a time.)
 
 **Driving it from an agent?** The caller side is packaged as the **`sparra-bridge` skill**
 (`skills/sparra-bridge/`) — an operational guide over every endpoint plus a `scripts/bridge.sh`
@@ -29,9 +31,8 @@ One rule, four layers — every layer must hold for a request to do anything:
    `briefPath`, `contractPath`, `holdoutPath`, `worktree`, `unitWorktree`) must resolve INSIDE one of
    `bridge.yaml`'s `roots` before any spawn/read/write happens. Anything outside is rejected (400/403)
    before the target is ever touched.
-4. **Holdout wall across HTTP.** `/role` and `/unit` never return raw role output, a trace directory,
-   or holdout text — only the same redacted `ParentSummary` (or a projection of it) that `conductors/
-   core`'s `toParentSummary` allowlist already produces for every other conductor. `holdoutPath` is
+4. **Holdout wall across HTTP.** `/role` never returns raw role output, a trace directory,
+   or holdout text — only the same redacted `ParentSummary` that `conductors/core`'s `toParentSummary` allowlist already produces for every other conductor. `holdoutPath` is
    forwarded to the runner as an argument and is never opened by the bridge itself. **No endpoint
    returns holdout text or raw role output**, full stop.
 
@@ -132,14 +133,14 @@ a single static asset — no external script/style/image references, no new depe
 A header segmented switch (`conduct` | `full cycle`) picks the operating mode; the choice persists
 across reloads (`localStorage`). **conduct** (the default) puts a full-width **Conduct Deck** above the
 columns — a target selector synced with the rail, a hero mono prompt (autofocused), the `decompose ▸
-contract ▸ generate ▸ evaluate ▸ decide` pipeline strip, the conduct controls (brain `hybrid`|`llm`,
+contract ▸ generate ▸ evaluate ▸ decide` pipeline strip, the conduct controls (brain `hybrid` — the only mode,
 max units, `auto`/`commit`/`merge`/`land`/`push` toggles forming a landing-tier chain where each deeper
 toggle implies every shallower one (`push`⇒`land`⇒`merge`⇒`commit`), budget, maxTurns), a `conduct` launch
 button (disabled-with-reason on an empty prompt), and a `resume run` affordance; each target keeps its
 own prompt draft. Rail cards slim to identity + status and act as deck selectors. **full cycle** hides
 the deck and restores the expert per-card action surface (build/reflect/resume/init/freeze triggers,
-`unit`, the role-kind select + run role, budget/maxTurns/`fresh` controls). The live job feed with the
-redacted phase log and the `/role`/`/unit` summary readouts stay available in both modes. The feed's
+the role-kind select + run role, budget/maxTurns/`fresh` controls). The live job feed with the
+redacted phase log and the `/role` summary readout stay available in both modes. The feed's
 lifecycle status is driven by ONE `GET /events?since=<cursor>` poll per 1.5s tick covering every tracked
 job — including one triggered remotely or from another tab — NOT a per-job `GET /jobs/:id` sweep; only
 the currently-selected job's detail stage (its streaming phase log + full `pendingDecisions`) is polled
@@ -161,7 +162,6 @@ via `GET /jobs/:id`, and only while that job is running.
 | `POST /resume` | `{ root }` | `202 { jobId }` |
 | `POST /conduct` | fresh: `{ root, prompt, auto?, mode?, maxUnits?, concurrency?, budget?, maxTurns?, commit?, merge?, land?, push? }` · resume: `{ root, resume, auto?, commit?, merge?, land?, push? }` (EXACTLY ONE of `prompt`\|`resume`) | `202 { jobId }` |
 | `POST /role` | `{ root\|workspace, kind, ... }` | `200 ParentSummary` |
-| `POST /unit` | `{ root\|workspace, ... }` | `200 UnitProjection` |
 | `GET /jobs/:id` | — | `200 Job` (conduct jobs carry `pendingDecisions`) or `404` |
 | `POST /jobs/:id/cancel` | — | `200 Job` or `404` |
 | `POST /jobs/:id/decision` | `{ seq, answer, note? }` | `200 { ok, seq, chosen }` (answer a parked conduct decision) |
@@ -276,14 +276,6 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"root":"/Users/example/code/my-app","kind":"evaluator","contractPath":"contract.md"}' \
   "http://$HOST:$PORT/role"
-```
-
-`POST /unit` — the full contract → generate → evaluate → decide cycle for one work item:
-
-```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"root":"/Users/example/code/my-app","briefPath":"brief.md"}' \
-  "http://$HOST:$PORT/unit"
 ```
 
 `GET /jobs/:id` — poll a triggered job's status/log/result:

@@ -11,11 +11,11 @@
  *
  * Two layers:
  *   - **API** — `API_ENDPOINTS` (the allowlist), `buildRequest`/`apiCall` (the one choke-point every
- *     request must pass through), `projectSummary` (the holdout-safe projection for `/role` and
- *     `/unit` results).
+ *     request must pass through), `projectSummary` (the holdout-safe projection for `/role`
+ *     results).
  *   - **Controller** — one function per user-visible flow (`refreshHealth`, `refreshProjects`,
- *     `triggerPhase`, `triggerRole`, `triggerUnit`, `pollJob`, `pollEvents`, `cancelJob`, `showRoleResult`,
- *     `showUnitResult`, `setToken`, `clearToken`, `handleAuthError`, `handleLock`), plus the console
+ *     `triggerPhase`, `triggerRole`, `pollJob`, `pollEvents`, `cancelJob`, `showRoleResult`,
+ *     `setToken`, `clearToken`, `handleAuthError`, `handleLock`), plus the console
  *     posture state (`normalizeMode`/`initConsoleMode`/`setConsoleMode`, the `selectTarget` choke
  *     point, the per-target prompt drafts, and `launchConduct`'s empty-prompt guard). Each takes an
  *     injected `{fetchImpl, storage, view}` and pushes results through `view` — never the browser API
@@ -45,7 +45,6 @@ export const API_ENDPOINTS = Object.freeze([
   Object.freeze({ method: "POST", path: "/jobs/:id/cancel" }),
   Object.freeze({ method: "POST", path: "/jobs/:id/decision" }),
   Object.freeze({ method: "POST", path: "/role" }),
-  Object.freeze({ method: "POST", path: "/unit" }),
 ]);
 
 /** A `:id`-style path segment must be a bare token — no `/`, no `.`/`..`, no whitespace, no
@@ -183,38 +182,13 @@ function projectRoleSummary(payload) {
   return out;
 }
 
-/** Project a `/unit` response (`{outcome, contract:{agreed,rounds}, cycle?}`) down to the flat,
- *  holdout-safe fields the card renders. `finalVerdict` (already a `ParentSummary` from the server)
- *  is re-projected through {@link projectRoleSummary} too — defense in depth, so even a payload that
- *  smuggles extra fields INSIDE `cycle.finalVerdict` can't reach the rendered card. */
-function projectUnitSummary(payload) {
-  const out = {};
-  if (hasOwn(payload, "outcome")) out.outcome = payload.outcome;
-  const contract = payload.contract;
-  if (contract !== null && typeof contract === "object") {
-    if (hasOwn(contract, "agreed")) out.contractAgreed = contract.agreed;
-    if (hasOwn(contract, "rounds")) out.contractRounds = contract.rounds;
-  }
-  const cycle = payload.cycle;
-  if (cycle !== null && typeof cycle === "object") {
-    if (hasOwn(cycle, "outcome")) out.cycleOutcome = cycle.outcome;
-    if (hasOwn(cycle, "rounds")) out.cycleRounds = cycle.rounds;
-    if (hasOwn(cycle, "finalVerdict") && cycle.finalVerdict) {
-      out.finalVerdict = projectRoleSummary(cycle.finalVerdict);
-    }
-  }
-  return out;
-}
-
 /**
- * Project a `/role` or `/unit` response body to ONLY parent-safe keys. Dispatches on shape: a
- * `/role` `ParentSummary` always carries `roleKind`; a `/unit` `UnitProjection` always carries
- * `outcome`. Anything else (or a non-object payload) projects to `{}` — never a pass-through.
+ * Project a `/role` response body to ONLY parent-safe keys: a `/role` `ParentSummary` always carries
+ * `roleKind`. Anything else (or a non-object payload) projects to `{}` — never a pass-through.
  */
 export function projectSummary(payload) {
   if (payload === null || typeof payload !== "object") return {};
   if (hasOwn(payload, "roleKind")) return projectRoleSummary(payload);
-  if (hasOwn(payload, "outcome")) return projectUnitSummary(payload);
   return {};
 }
 
@@ -478,19 +452,6 @@ export async function triggerRole(deps, params) {
   dispatch(deps, result, (data) => showRoleResult(deps, data));
 }
 
-/** Trigger one ad-hoc `/unit` run (the dashboard's "run unit" summary readout). */
-export async function triggerUnit(deps, params) {
-  const p = params || {};
-  const body = { root: p.root };
-  if (p.backend !== undefined) body.backend = p.backend;
-  if (p.generatorModel !== undefined) body.generatorModel = p.generatorModel;
-  if (p.evaluatorModel !== undefined) body.evaluatorModel = p.evaluatorModel;
-  if (p.budget !== undefined) body.budget = p.budget;
-  if (p.maxTurns !== undefined) body.maxTurns = p.maxTurns;
-  const result = await apiCall("POST", "/unit", { token: currentToken(deps), body, fetchImpl: deps.fetchImpl });
-  dispatch(deps, result, (data) => showUnitResult(deps, data));
-}
-
 /** The ONLY fields a parked decision surfaces to the decision card — an ALLOWLIST, so a raw request
  *  field (or holdout text) can never reach the view even if the server projection ever regressed. */
 const PENDING_DECISION_FIELDS = ["seq", "unit", "kind", "question", "options", "default", "expiresAt"];
@@ -681,11 +642,6 @@ export async function cancelJob(deps, jobId) {
  *  output ever reaches `view`. */
 export function showRoleResult(deps, payload) {
   deps.view.renderRoleSummary(projectSummary(payload));
-}
-
-/** Project + render a `/unit` result (see {@link showRoleResult}). */
-export function showUnitResult(deps, payload) {
-  deps.view.renderUnitSummary(projectSummary(payload));
 }
 
 /** Store the token (via `storage`) and tell the view auth is satisfied. */

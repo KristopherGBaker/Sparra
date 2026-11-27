@@ -82,7 +82,8 @@ Resume body: `{ root, resume, auto?, commit?, merge?, land?, push? }`
   none of them). Valid on both fresh and resume runs. `land`/`push` additionally require
   `conduct.landToDefault`/`conduct.push` to be `true` in the TARGET's own config — the CLI hard-errors
   otherwise, which surfaces through the normal job-failure path; the bridge does no gating of its own.
-- `mode` ∈ `hybrid | llm` — conductor-brain mode (`--brain`); fresh-run only.
+- `mode` = `hybrid` — conductor-brain mode (`--brain`; the only mode — the removed `llm` is a `400`);
+  fresh-run only.
 - `maxUnits`/`concurrency`/`maxTurns` — positive integers; `budget` — non-negative number (`0` =
   unlimited); all fresh-run only.
 `202 {jobId}`. Runs `sparra conduct`; argv is built server-side from these fields only. Holds the
@@ -122,17 +123,11 @@ verdictPath?, unitWorktree?, tokens, costUsd, errors, … }`. Writer kinds (`gen
 curl -s -X POST $H $J -d '{"workspace":"/abs/proj","kind":"evaluator","contractPath":"/abs/proj/.sparra/contract.md","holdoutPath":"/abs/proj/.sparra/HOLDOUT.md","backend":"codex","model":"gpt-5.6-sol","worktree":true}' "$SPARRA_BRIDGE_URL/role"
 ```
 
-## POST /unit — full contract→generate→evaluate→decide (sync, holdout-safe)
-Body: `{ root|workspace, brief?, briefPath?, contractPath?, holdoutPath?, backend?, generatorModel?,
-evaluatorModel?, effort?, worktree?, unitWorktree?, budget?, maxTurns?, maxRounds?, contractRounds?,
-proceedIfNotAgreed? }`. Note the split `generatorModel`/`evaluatorModel` (the cross-model gate).
-`maxRounds` bounds the build cycle; `contractRounds` the negotiation; `proceedIfNotAgreed` builds even
-if the contract never reaches AGREED.
-`200` = `UnitProjection`: `{ outcome, contract:{ agreed, rounds }, cycle?:{ outcome, rounds,
-finalVerdict? } }` — `finalVerdict` is itself a `ParentSummary`. No raw round records.
-```bash
-curl -s -X POST $H $J -d '{"root":"/abs/proj","briefPath":"…","contractPath":"…","generatorModel":"sonnet","evaluatorModel":"gpt-5.6-sol","contractRounds":3}' "$SPARRA_BRIDGE_URL/unit"
-```
+## (removed) POST /unit
+The full-unit endpoint was removed 2026-11-27 — a request to it gets the normal unknown-route `404`.
+For a whole remote loop use `POST /conduct` (one prompt → decompose → per-unit contract → generate →
+cross-model evaluate → decide); to drive it yourself, chain `POST /role` calls (contract-evaluator →
+generator → evaluator).
 
 ## GET /jobs — list tracked jobs (newest-first)
 Returns every tracked job as a JSON array, NEWEST-FIRST by `createdAt`. Each entry is the SAME
@@ -149,7 +144,7 @@ curl -s $H "$SPARRA_BRIDGE_URL/jobs"
 curl -s $H "$SPARRA_BRIDGE_URL/jobs/$ID"
 # -> {id, kind, root?, status:"running|succeeded|failed|canceled", log, exitCode?, result?, createdAt}
 ```
-`result` is populated for `/role` (its `ParentSummary`) and `/unit` (its projection). A `/conduct` job
+`result` is populated for `/role` (its `ParentSummary`). A `/conduct` job
 also carries `pendingDecisions: [{seq, unit, kind, question, options, default, expiresAt}]` — the
 still-PARKED decisions of its run (answer them with `POST /jobs/:id/decision`); the job stays `running`
 while parked. `404` if the id is unknown (jobs are in-memory, last-N, dropped on bridge restart). `log`

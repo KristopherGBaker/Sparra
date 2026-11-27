@@ -82,7 +82,7 @@ function hit(
 }
 
 describe("registerBridgeRoutes", () => {
-  it("registers every phase + conductor + dashboard route", () => {
+  it("registers every phase + role + dashboard route", () => {
     const paths = registerBridgeRoutes().map((r) => `${r.method} ${r.path}`);
     for (const expected of [
       "POST /build",
@@ -93,12 +93,55 @@ describe("registerBridgeRoutes", () => {
       "GET /projects",
       "POST /plan",
       "POST /role",
-      "POST /unit",
       "GET /",
       "GET /events",
     ]) {
       expect(paths).toContain(expected);
     }
+  });
+
+  it("no longer registers the removed full-unit POST /unit route", () => {
+    const paths = registerBridgeRoutes().map((r) => `${r.method} ${r.path}`);
+    expect(paths).not.toContain("POST /unit");
+  });
+});
+
+describe("removed POST /unit — the server's normal unknown-route 404, not a crash", () => {
+  it("an authed POST /unit (with a full former /unit body) → 404 {error:'not found'}; nothing runs", async () => {
+    const root = tmpRoot();
+    const runRole = vi.fn();
+    const spawn = vi.fn();
+    const server = startBridge({
+      env: { SPARRA_BRIDGE_TOKEN: TOKEN },
+      loadConfig: () => baseConfig([root]),
+      listen: vi.fn(),
+      bridge: { runRole, spawn: spawn as unknown as SpawnFn },
+    });
+    const res = await hit(server, {
+      url: "/unit",
+      body: { workspace: root, brief: "do the thing", contractPath: join(root, "CONTRACT.md") },
+    });
+    expect(res.status).toBe(404);
+    expect(res.json).toEqual({ error: "not found" });
+    // Byte-identical to any other unknown path's response.
+    const other = await hit(server, { url: "/definitely-not-a-route", body: {} });
+    expect(other.status).toBe(404);
+    expect(res.json).toEqual(other.json);
+    expect(runRole).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("an UNauthed POST /unit is still rejected 401 (auth runs before routing, as for every other path)", async () => {
+    const root = tmpRoot();
+    const server = startBridge({
+      env: { SPARRA_BRIDGE_TOKEN: TOKEN },
+      loadConfig: () => baseConfig([root]),
+      listen: vi.fn(),
+    });
+    const res = await hit(server, { url: "/unit", body: { workspace: root }, auth: false });
+    const other = await hit(server, { url: "/definitely-not-a-route", body: {}, auth: false });
+    expect(res.status).toBe(other.status);
+    expect(res.json).toEqual(other.json);
   });
 });
 

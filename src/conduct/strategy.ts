@@ -1,8 +1,5 @@
-import {
-  decideFromEvaluation,
-  type DecideFn,
-  type ParentSummary,
-} from "../../conductors/core/index.ts";
+import type { ParentSummary } from "../../conductors/core/index.ts";
+import { decideFromEvaluation, type DecideFn } from "./cycle.ts";
 import type { DecisionRequest, DecisionResolution } from "./decision.ts";
 
 /**
