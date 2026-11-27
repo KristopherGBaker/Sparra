@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Paths } from "../paths.ts";
+import { getBackend } from "../sdk/backend.ts";
 
 /**
  * Per-run spend for a RESUMED role-run session.
@@ -12,8 +13,11 @@ import type { Paths } from "../paths.ts";
  * figure was cumulative.
  *
  * The fix needs the session's total BEFORE this run, which no SDK message carries. So the role runner
- * records every session's running total here when a run ends, and a later resume of that session
- * subtracts it. Numbers + ids only — holdout-safe.
+ * and the autonomous build loop's generator (`generate.ts`, whose patch rounds resume the previous
+ * round's session) record every session's running total here when a run ends, and a later resume of
+ * that session subtracts it. A JSON re-ask inside one call already holds the first segment's figures
+ * in memory and splits against those instead (`accrueResumedSegment`). Numbers + ids only —
+ * holdout-safe.
  */
 
 export interface UsageTotals {
@@ -91,6 +95,38 @@ export function splitResumedSpend(
   const [runCost, sessionCost] = split(rep.costUsd, finite(prior.costUsd));
   const [runTokens, sessionTokens] = split(rep.tokens, finite(prior.tokens));
   return { run: { costUsd: runCost, tokens: runTokens }, session: { costUsd: sessionCost, tokens: sessionTokens } };
+}
+
+/** A session's spend so far, split as {@link splitResumedSpend} returns it. */
+export interface SpendSplit {
+  run: UsageTotals;
+  session: UsageTotals;
+}
+
+/**
+ * Add one more resumed segment of the SAME session (a JSON re-ask) to a running split: the segment's
+ * reported figures are split against the session total as it stands now, and only its own spend is
+ * added to `run`. Pure; built on {@link splitResumedSpend}.
+ */
+export function accrueResumedSegment(spend: SpendSplit, reported: UsageTotals, cumulative: boolean): SpendSplit {
+  const seg = splitResumedSpend(reported, spend.session, cumulative);
+  return {
+    run: { costUsd: round(spend.run.costUsd + seg.run.costUsd), tokens: spend.run.tokens + seg.run.tokens },
+    session: seg.session,
+  };
+}
+
+/**
+ * Whether `backend` (default `claude`) reports a RESUMED session's usage as the session's running
+ * total (`capabilities.cumulativeUsageOnResume`). An unregistered id answers false: its figures pass
+ * through unchanged, as they did before any split.
+ */
+export function reportsCumulativeOnResume(backend: string | undefined): boolean {
+  try {
+    return getBackend(backend ?? "claude").capabilities.cumulativeUsageOnResume === true;
+  } catch {
+    return false;
+  }
 }
 
 const finite = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);

@@ -1,5 +1,5 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import type { Options, PermissionMode, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { JsonSchemaOutputFormat, Options, PermissionMode, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { color, detail } from "../../util/log.ts";
 import { extractJson } from "../../util/extract.ts";
 import { TraceWriter } from "../trace.ts";
@@ -19,14 +19,14 @@ import {
  * now behind the AgentBackend seam. Behavior is unchanged for callers that pass the
  * Claude-specific fields (permissionMode/hooks/mcpServers/etc.); it ALSO honors the
  * backend-agnostic intent (writeScope/readOnly/outputSchema) so the same calling
- * convention the Codex backend will use already works here.
+ * convention the Codex backend uses works here (`outputSchema` → native `outputFormat`).
  */
 class ClaudeBackend implements AgentBackend {
   readonly id = "claude";
   readonly capabilities: BackendCapabilities = {
     resume: true,
     streaming: true,
-    outputSchema: false, // emulated via instruct-and-extract below
+    outputSchema: true, // native: Options.outputFormat json_schema → the result's structured_output
     mcp: true,
     inProcessMcp: true, // hosts in-process createSdkMcpServer via Options.mcpServers (the exerciser)
     hooks: true,
@@ -49,17 +49,11 @@ class ClaudeBackend implements AgentBackend {
       else if (req.writeScope?.length) hooks = scopedWriterHooks(req.writeScope, deny);
     }
 
-    // Structured output: Claude has no native schema mode, so instruct + extract.
-    let systemPrompt = req.systemPrompt;
-    if (req.outputSchema) {
-      systemPrompt += `\n\nIMPORTANT: respond with ONLY a single JSON object conforming to this JSON Schema (no prose, no code fences):\n${JSON.stringify(req.outputSchema)}`;
-    }
-
     const header = `# ${req.role}\n\n- backend: \`claude\`\n- model: \`${req.model}\`${req.effort ? ` (effort: ${req.effort})` : ""}\n- cwd: \`${req.cwd}\`\n- permissionMode: \`${permissionMode}\`\n${req.resume ? `- resume: \`${req.resume}\`${req.forkSession ? " (forked)" : ""}\n` : ""}\n## Task\n\n${req.prompt}\n\n---\n`;
     const trace = TraceWriter.for(req.traceDir, req.role, req.traceSeq, header);
 
     const options: Options = {
-      systemPrompt,
+      systemPrompt: req.systemPrompt,
       model: req.model,
       cwd: req.cwd,
       permissionMode,
@@ -83,6 +77,9 @@ class ClaudeBackend implements AgentBackend {
     if (req.maxTurns) options.maxTurns = req.maxTurns;
     if (req.maxBudgetUsd && req.maxBudgetUsd > 0) options.maxBudgetUsd = req.maxBudgetUsd;
     if (req.abortController) options.abortController = req.abortController;
+    // Native structured output (sdk.d.ts `Options.outputFormat: OutputFormat` = `JsonSchemaOutputFormat`):
+    // the SDK validates the reply against the schema and returns it as the result's `structured_output`.
+    if (req.outputSchema) options.outputFormat = { type: "json_schema", schema: req.outputSchema } satisfies JsonSchemaOutputFormat;
 
     // Declared skills load as a throwaway local plugin so settingSources can stay [] (no
     // ambient leak): only these skills become discoverable, then enabled by name.
@@ -118,7 +115,9 @@ class ClaudeBackend implements AgentBackend {
       skillPlugin?.cleanup();
     }
 
-    if (req.outputSchema && result.ok) {
+    // Fallback only: a success result without `structured_output` (e.g. an older CLI) still yields
+    // `structured` when its text carries the JSON.
+    if (req.outputSchema && result.ok && result.structured === undefined) {
       result.structured = extractJson(result.resultText) ?? undefined;
     }
 
@@ -202,6 +201,21 @@ export async function consumeQuery(
         if (m.subtype === "success") {
           result.ok = true;
           result.resultText = m.result ?? "";
+          // Native structured output (`SDKResultSuccess.structured_output`, set under
+          // `outputFormat`). A json_schema turn can end on the output tool with no trailing text,
+          // so the validated object also stands in as the result text for text-reading callers.
+          if (m.structured_output !== undefined && m.structured_output !== null) {
+            result.structured = m.structured_output;
+            if (!result.resultText.trim()) result.resultText = JSON.stringify(m.structured_output);
+          }
+        } else if (m.subtype === "error_max_structured_output_retries") {
+          // The model never produced schema-valid output within the SDK's retries. A behavioral
+          // failure of THIS request — not a usage/rate/auth limit, so no limitHit (a limit would
+          // make the caller wait and retry, or fall back, as if the provider were the problem).
+          result.errors = [
+            "Claude could not produce structured output matching the requested JSON schema (error_max_structured_output_retries).",
+            ...(Array.isArray(m.errors) ? m.errors : []),
+          ];
         } else {
           result.errors = m.errors ?? [m.subtype];
           result.hitMaxTurns = m.subtype === "error_max_turns";

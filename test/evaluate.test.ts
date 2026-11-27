@@ -847,13 +847,26 @@ describe("evaluateItem — JSON re-ask on no-parseable-verdict (Q7d)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("accumulates the re-ask's cost + tokens into the eval output", async () => {
+  it("accumulates a per-turn backend's re-ask cost + tokens into the eval output", async () => {
     const { ctx, dir } = await makeCtx();
+    // Codex reports each turn's own usage, so the re-ask's figure is added whole. (A Claude resume
+    // reports the session's running total instead — test/resumedSpend.test.ts covers that split.)
+    ctx.config.roles.evaluator = { ...ctx.config.roles.evaluator, backend: "codex" };
     const rec = seqRecorder(["garbage", PASS_JSON], 0.5);
     const out = await runSeq(ctx, dir, rec);
     expect(rec.calls).toHaveLength(2);
     expect(out.costUsd).toBe(1); // 0.5 × 2
     expect(out.tokens).toBe(2);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a cumulative-on-resume (Claude) re-ask adds only its own segment", async () => {
+    const { ctx, dir } = await makeCtx();
+    const rec = seqRecorder(["garbage", PASS_JSON], 0.5); // the re-ask's $0.50 is the session total so far
+    const out = await runSeq(ctx, dir, rec);
+    expect(rec.calls).toHaveLength(2);
+    expect(out.costUsd).toBe(0.5);
+    expect(out.tokens).toBe(1);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

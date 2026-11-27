@@ -162,6 +162,8 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   `zeroCostTokenCap` fallback was retired). The USD cap is a
   **pre-re-ask** ceiling: a cap death that forfeited its report adds one bounded recovery turn
   (≤ **$4**), so size for `cap + min($4, cap)` (`build.jsonReask: false` makes it absolute).
+  A resumed session (a patch round, a JSON re-ask) adds only its own spend to the item, never the
+  running total a Claude resume reports.
 - **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
   run-level caps (all `0` = off): total USD per runId (cumulative across resumes) and ACTIVE
   wall-clock minutes per item / per run (autoRestart waits count). An item wall-clock trip acts like

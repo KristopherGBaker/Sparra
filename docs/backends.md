@@ -9,7 +9,7 @@ Two backends ship today:
 | SDK | `@anthropic-ai/claude-agent-sdk` | `@openai/codex-sdk` (optional peer dep, lazy-loaded) |
 | Sessions / resume | ✓ | ✓ (threads) |
 | Streaming + usage | ✓ | ✓ |
-| Structured output | emulated (instruct + extract) | **native** `outputSchema` |
+| Structured output (`outputSchema`) | **native** `Options.outputFormat` (`json_schema`) → `structured_output` | **native** `TurnOptions.outputSchema` |
 | Tool-call hooks | ✓ (Pre/PostToolUse) | — |
 | External MCP tools (`mcp`) | ✓ | ✓ |
 | In-process MCP host (`inProcessMcp`) | ✓ (hosts `createSdkMcpServer` — the exerciser) | — (no `ThreadOptions.mcpServers`) |
@@ -87,7 +87,7 @@ Future backends should use a real env option when their SDK exposes one. If a ba
 ## Normalized intent, native enforcement
 A request carries **backend-agnostic intent** — `writeScope`, `readOnly`, `outputSchema`, `maxTokens` — and each backend satisfies it natively:
 
-- **Claude** → PreToolUse scoping hooks + permission mode; `outputSchema` via instruct-and-extract.
+- **Claude** → PreToolUse scoping hooks + permission mode; `outputSchema` natively: it becomes `Options.outputFormat: { type: "json_schema", schema }` (the system prompt is not touched), and the result's `structured_output` becomes `AgentResult.structured`. When a success result carries no `structured_output`, `structured` falls back to the JSON extracted from the result text. A turn that ends on the output tool with no text gets the JSON as its `resultText`. The `error_max_structured_output_retries` result subtype (no schema-valid output within the SDK's retries) is a failed result (`ok: false`, an error naming structured output). It is not a usage, rate or auth limit, so it never sets `limitHit`. The only `outputSchema` caller today is the conduct brain (`src/conduct/brain.ts`); its malformed-answer re-ask still covers both backends.
 - **Codex** → OS `sandbox_mode` (`read-only` / `workspace-write` / `danger-full-access`) + `approvalPolicy: never`; `outputSchema` natively.
 
 The **git worktree is the outer boundary for every backend**, with `writeScopeViolations()` as a backend-independent post-hoc backstop (see [sandbox-first safety](build-loop.md#sandbox-first-safety)).
@@ -342,8 +342,12 @@ rather than failing the work.
 `total_cost_usd`/`modelUsage` as the session's running total (`sdk.d.ts`: "a resumed or forked
 session continues from the total its transcript saved"), while its own `maxBudgetUsd` counts only
 this query's spend; Codex's `turn.completed.usage` is per turn. The capability
-`cumulativeUsageOnResume` (Claude `true`, Codex `false`) tells the role-runner which, so `costUsd`
-is always the run's own spend — see "Cost on a resumed session" in [role-runner](role-runner.md).
+`cumulativeUsageOnResume` (Claude `true`, Codex `false`) tells the harness which, so `costUsd`
+is always the run's own spend: in the role-runner (see "Cost on a resumed session" in
+[role-runner](role-runner.md)) and in the autonomous build loop, whose generator patch-round resume
+and generator/evaluator JSON re-asks each add only the resumed segment's own spend to the item's
+budget (see [build loop](build-loop.md#bounded-by-default-budgets)). Both split through the one `splitResumedSpend`
+(`src/build/sessionCost.ts`); a per-turn backend's figures are added whole, as before.
 
 ## Adding a backend
 Implement `AgentBackend` (`id`, `capabilities`, `runTask(req) → AgentResult`) in `src/sdk/backends/<id>.ts`, `registerBackend(...)` it, and import it for its side effect in `session.ts`. The engine reads `capabilities` and uses the richest path available, degrading otherwise. Nothing else changes.

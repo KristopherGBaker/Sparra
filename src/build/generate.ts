@@ -16,6 +16,14 @@ import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { deviationPolicy, selfVerifyGuidance } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
 import { reportReaskOverrides, reaskBudgetUsd } from "./jsonReask.ts";
+import {
+  accrueResumedSegment,
+  readSessionTotals,
+  recordSessionTotals,
+  reportsCumulativeOnResume,
+  sessionCostLedgerPath,
+  splitResumedSpend,
+} from "./sessionCost.ts";
 import { changedFiles } from "../util/git.ts";
 import type { WorkItem } from "./types.ts";
 import type { RoleConfig } from "../config.ts";
@@ -47,6 +55,8 @@ export interface GenerateOutput {
   hitBudget: boolean;
   /** Set when the session failed on a provider rate/usage limit — the build loop waits + retries. */
   limitHit?: LimitHit;
+  /** THIS invocation's own spend (initial call + any re-ask) — never the earlier segments of a
+   *  resumed session, which a cumulative-on-resume backend (Claude) re-reports (`sessionCost.ts`). */
   costUsd: number;
   tokens: number;
 }
@@ -163,8 +173,22 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     traceSeq: args.traceSeq,
   };
   const res = await run(baseReq);
-  let costUsd = costUsdOrZero(res.costUsd);
-  let tokens = res.tokens;
+  // THIS invocation's own spend. A backend that reports a RESUMED session cumulatively (Claude) would
+  // otherwise re-count the session's earlier segments: the round loop's patch-round / budget-death /
+  // limit-bounce resume (`resumeSessionId`) would add every earlier round of this session again, and
+  // the report re-ask below would add the first segment twice. The prior total for a cross-round
+  // resume comes from the session-costs ledger (recorded at the end of every generation).
+  const backendId = role.backend ?? "claude";
+  const cumulative = reportsCumulativeOnResume(backendId);
+  const sessionLedger = sessionCostLedgerPath(ctx.paths);
+  const resumedId = baseReq.resume;
+  const priorSession = resumedId ? readSessionTotals(sessionLedger, backendId, resumedId) : undefined;
+  if (resumedId && cumulative && !priorSession) {
+    warn(`Generator for ${item.id}: resumed session ${resumedId} has no recorded prior total, so its cost/tokens may include earlier rounds.`);
+  }
+  let spend = splitResumedSpend({ costUsd: costUsdOrZero(res.costUsd), tokens: res.tokens }, priorSession, cumulative);
+  let costUsd = spend.run.costUsd;
+  let tokens = spend.run.tokens;
   // Budget-death telemetry, AGGREGATED across the initial run + any re-ask below (`||=`) and never
   // laundered: once ANY session call died on the per-role USD cap this stays true even when a report
   // parsed / the re-ask recovered one. The round loop uses it to short-circuit before the evaluator.
@@ -200,11 +224,16 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
         ...(res.hitMaxTurns ? { tightCap: { maxBudgetUsd: reaskBudget } } : {}),
       }),
     });
-    costUsd += costUsdOrZero(retry.costUsd);
-    tokens += retry.tokens;
+    // The re-ask resumes this same session: count only its own segment.
+    spend = accrueResumedSegment(spend, { costUsd: costUsdOrZero(retry.costUsd), tokens: retry.tokens }, cumulative);
+    costUsd = spend.run.costUsd;
+    tokens = spend.run.tokens;
     hitBudget ||= retry.hitBudget; // a re-ask that ALSO dies on budget still surfaces the death
     parsed = extractJsonWhere<Report>(retry.resultText, isReport);
   }
+
+  // The session's running total, for the next round's resume of it (numbers + ids only).
+  recordSessionTotals(sessionLedger, { backend: backendId, sessionId: res.sessionId, ...spend.session });
 
   const p = parsed ?? {};
   const deviations = Array.isArray(p.deviations) ? p.deviations : [];

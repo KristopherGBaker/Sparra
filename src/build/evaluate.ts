@@ -34,6 +34,7 @@ import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./en
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict, type WorkItem } from "./types.ts";
 import type { RoleConfig, SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
+import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
 
 export interface EvalOutput {
   verdict: Verdict;
@@ -358,8 +359,15 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
         tightCap: { maxBudgetUsd: reaskBudgetUsd(costUsd, itemBudget) },
       }),
     });
-    costUsd += costUsdOrZero(retry.costUsd);
-    tokens += retry.tokens;
+    // The re-ask RESUMES this session: on a backend that reports a resumed session cumulatively
+    // (Claude) its figure already includes the first segment, so count only its own segment.
+    const spend = accrueResumedSegment(
+      { run: { costUsd, tokens }, session: { costUsd, tokens } },
+      { costUsd: costUsdOrZero(retry.costUsd), tokens: retry.tokens },
+      reportsCumulativeOnResume(role.backend)
+    );
+    costUsd = spend.run.costUsd;
+    tokens = spend.run.tokens;
     const reparsed = extractJsonWhere<Verdict>(retry.resultText, isVerdict);
     if (reparsed) {
       parsed = reparsed;

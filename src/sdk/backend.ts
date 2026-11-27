@@ -53,8 +53,9 @@ export interface BackendCapabilities {
    * The cost/token figures of a RESUMED session are the session's running total, not this run's own
    * spend. True for Claude (the Agent SDK's `total_cost_usd`/`modelUsage`: "a resumed or forked
    * session continues from the total its transcript saved"); absent/false for a backend that reports
-   * per-run usage (Codex's `turn.completed.usage` describes the turn). The role runner subtracts the
-   * session's prior total (`src/build/sessionCost.ts`) so `costUsd` is always this run's spend.
+   * per-run usage (Codex's `turn.completed.usage` describes the turn). The role runner and the
+   * autonomous build loop (generator resume + generator/evaluator re-asks) subtract the session's
+   * prior total (`src/build/sessionCost.ts`) so `costUsd` is always this run's spend.
    */
   cumulativeUsageOnResume?: boolean;
 }

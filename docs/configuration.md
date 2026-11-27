@@ -557,8 +557,8 @@ your-project/
    ├─ reflect/         # proposed prompt diffs awaiting approval (+ a run's upstream.md = harness findings)
    ├─ measure/         # post-accept QA metrics: baseline.json + rendered per-run regression reports
    ├─ traces/<run>/    # full transcripts per role, as markdown
-   │  └─ session-costs.jsonl  # (traces/ root) role-run sessions' running cost/token totals, so a
-   │                   #   resumed run reports its own `costUsd` (numbers + ids only)
+   │  └─ session-costs.jsonl  # (traces/ root) role-run + build-loop generator sessions' running
+   │                   #   cost/token totals, so a resumed run counts its own `costUsd` (numbers + ids only)
    ├─ runs/            # batch summaries + per-item ATTEMPT LEDGER:
    │  └─ <run>/<item>/attempts.jsonl  # append-only per-round record (round, kind initial/patch/pivot,
    │                   #   decision, score/verdict, redacted reason, cost, lineage, snapshotRef +
