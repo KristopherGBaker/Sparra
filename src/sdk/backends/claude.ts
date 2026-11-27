@@ -33,6 +33,9 @@ class ClaudeBackend implements AgentBackend {
     sandbox: false,
     skills: true, // native: declared skills load via plugins + skills, settingSources stays []
     cost: "usd",
+    // sdk.d.ts `total_cost_usd`/`modelUsage`: a resumed session "continues from the total its
+    // transcript saved, so the first result already carries the earlier turns".
+    cumulativeUsageOnResume: true,
   };
 
   async runTask(req: AgentRequest): Promise<AgentResult> {

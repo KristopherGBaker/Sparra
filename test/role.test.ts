@@ -9,7 +9,8 @@ import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import { cmdRoleRun, cmdRoleRemoveWorktree, roleRequestFromFlags, evalAliasFlags, parseMaxTurns } from "../src/phases/role.ts";
 import { buildRunRolePayload } from "../src/mcp/runRoleServer.ts";
-import type { RoleRunResult } from "../src/build/roleRun.ts";
+import { runRole, type RoleRunResult } from "../src/build/roleRun.ts";
+import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 
 async function makeCtx(): Promise<{ ctx: Ctx; dir: string }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-role-"));
@@ -506,6 +507,38 @@ describe("cmdRoleRun — --json uses the shared payload builder", () => {
     expect(JSON.parse(stdout)).toEqual(buildRunRolePayload(result, defaultConfig().rubric.passThreshold, null));
     expect(stdout.trim().split("\n")).toHaveLength(1);
     expect(builder).toHaveBeenCalledTimes(1);
+  });
+
+  it("role run --json emits authFailure (via the REAL runner) when a codex login expired — no fallback ran", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.generator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+    const sessions: string[] = [];
+    const authDead = async (p: RunSessionParams): Promise<RunResult> => {
+      sessions.push(p.backend ?? "claude");
+      return {
+        ok: false, subtype: "error", resultText: "", sessionId: "", costUsd: 0, tokens: 0, numTurns: 0,
+        hitMaxTurns: false, hitBudget: false, limitHit: { kind: "auth", raw: "401 unauthorized" },
+        errors: ["401 unauthorized"], tracePath: "",
+      };
+    };
+    let stdout = "";
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await cmdRoleRun(ctx, { kind: "generator", json: true, "brief-text": "build" }, (req) => runRole({ ...req, runSessionFn: authDead }), async () => {});
+    } finally {
+      stdoutSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const payload = JSON.parse(stdout);
+    expect(sessions).toEqual(["codex"]);
+    expect(payload.ok).toBe(false);
+    expect(payload.authFailure).toMatchObject({ backend: "codex", model: "gpt-5.5" });
+    expect(payload.authFailure.hint).toContain("codex logout && codex login");
+    expect(payload.errors.some((e: string) => e.includes("codex logout && codex login"))).toBe(true);
+    expect(payload.fallbackFrom).toBeUndefined();
   });
 
   it("eval --json (the evaluator-kind alias) emits the same builder path and wall-safe shape", async () => {

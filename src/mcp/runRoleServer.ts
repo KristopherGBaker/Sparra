@@ -120,7 +120,8 @@ export function buildRunRolePayload(
   drift?: PromptDriftNote | null
 ): RunRolePayload {
   // Only surface the drift note when there's something actionable (a newer default / conflict) —
-  // don't add noise to every call. Role names + the note line only; never a body, never holdout.
+  // don't add noise to every call (the MCP server's `PromptDriftGate` also sends a stale-only note
+  // once per process). Role names + the note line only; never a body, never holdout.
   const driftField = drift ? { promptDrift: drift } : {};
   // Which Sparra CODE answered. A long-lived MCP server keeps the modules it imported at launch, so
   // "is this run stale?" was previously unanswerable from the envelope (see `runnerVersion`).
@@ -155,10 +156,14 @@ export function buildRunRolePayload(
         verdictPath: r.verdictPath,
         outPath: r.outPath,
         tokens: r.tokens,
-        costUsd: r.costUsd,
-        limitHit: r.limitHit, // present → provider limit/unavailability: retry/fall back, NOT a real fail
+        costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)
+        sessionCostUsd: r.sessionCostUsd, // resumed runs only: the session's cumulative cost
+        sessionTokens: r.sessionTokens, // resumed runs only: the session's cumulative tokens
+        limitHit: r.limitHit, // present → provider limit, NOT a real fail: rate/usage/session may retry/fall back; kind "auth" stops (see authFailure)
+        authFailure: r.authFailure, // present → expired/missing login: fix per hint and re-run; never fell back
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
+        budgetExceeded: r.budgetExceeded, // present → THIS run's spend reached the cap (telemetry)
         endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls
         // Fallback provenance: present when the run fell back from the requested backend/model.
         // backend/model above already carry the ACTUAL post-fallback identity — do not rename.
@@ -207,8 +212,12 @@ export function buildRunRolePayload(
         // on the next round — the critique lives nowhere else once the worker's context is gone.
         critiquePath: r.critiquePath,
         tokens: r.tokens,
-        costUsd: r.costUsd,
-        limitHit: r.limitHit, // present → provider limit/unavailability: retry/fall back, NOT a real fail
+        costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)
+        sessionCostUsd: r.sessionCostUsd, // resumed runs only: the session's cumulative cost
+        sessionTokens: r.sessionTokens, // resumed runs only: the session's cumulative tokens
+        limitHit: r.limitHit, // present → provider limit, NOT a real fail: rate/usage/session may retry/fall back; kind "auth" stops (see authFailure)
+        authFailure: r.authFailure, // present → expired/missing login: fix per hint and re-run; never fell back
+        budgetExceeded: r.budgetExceeded, // present → THIS run's spend reached the cap (telemetry)
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         noProgress: r.noProgress, // writer changed no files → blocked reads/brief, NOT a behavioral fail
         emptyCompletion: r.emptyCompletion, // writer's report failed to emit but files changed → work LANDED: resume/accept, NOT a fail
@@ -255,7 +264,10 @@ const RUN_ROLE_DESC =
   "server-side. Roles: generator (writes), evaluator (grades + exercises, read-only), " +
   "contract-generator/contract-evaluator (negotiate 'done', read-only), reviewer (code review, read-only). " +
   "Pass the holdout by PATH only — its contents are never returned, and only the evaluator ever sees them. " +
-  "For the evaluator the result is the normalized verdict; the conductor reads verdicts, not holdout.";
+  "For the evaluator the result is the normalized verdict; the conductor reads verdicts, not holdout. " +
+  "A rate/usage/session limit falls back along the role's `fallback` chain; an expired login does NOT — the result " +
+  "carries `authFailure` {backend, model, hint} with the fix. `costUsd` is this call's spend, also on a resume " +
+  "(`sessionCostUsd` is the resumed session's total).";
 
 /** The MCP progress-notification plumbing `handleRunRole` uses for its keep-alive. */
 export interface RunRoleExtra {
@@ -263,11 +275,51 @@ export interface RunRoleExtra {
   _meta?: { progressToken?: string | number };
 }
 
+/**
+ * Which prompt-drift notes a server has already sent. A stale-only note (a newer default exists, no
+ * conflict) is the same line on every result of a long session, so a server sends it ONCE — on the
+ * first result that has it. A note with a `conflict` is always sent, and does not use up the stale
+ * note's one send.
+ */
+export interface PromptDriftGate {
+  /** The note to put on THIS result (or null), recording a stale-only note as sent. */
+  pass(drift: PromptDriftNote | null): PromptDriftNote | null;
+}
+
+export function createPromptDriftGate(): PromptDriftGate {
+  let staleSent = false;
+  return {
+    pass(drift) {
+      if (!drift) return null;
+      if (drift.conflict.length) return drift;
+      if (staleSent) return null;
+      staleSent = true;
+      return drift;
+    },
+  };
+}
+
 /** Injectable seams for `handleRunRole` (tests stay offline: no live probe, no backend call). */
 export interface RunRoleHandlerDeps {
   loadCtxFn?: typeof loadCtxForRole;
   autoProbeFn?: typeof autoProbeCtx;
   runRoleFn?: typeof runRole;
+  promptDriftFn?: typeof promptDrift;
+  /** The server instance's drift gate. Absent → every actionable note is sent (no de-duplication). */
+  driftGate?: PromptDriftGate;
+}
+
+/**
+ * One server instance's `run_role` handler: `handleRunRole` bound to `root` plus a drift gate of its
+ * own, so the stale-only prompt-drift note goes out once per server process (`startRunRoleServer`
+ * builds exactly one). A fresh instance sends it again.
+ */
+export function createRunRoleHandler(
+  root: string,
+  deps: Omit<RunRoleHandlerDeps, "driftGate"> = {}
+): (args: RunRoleToolArgs, extra?: RunRoleExtra) => ReturnType<typeof handleRunRole> {
+  const driftGate = createPromptDriftGate();
+  return (args, extra) => handleRunRole(root, args, extra, { ...deps, driftGate });
 }
 
 /**
@@ -310,10 +362,12 @@ export async function handleRunRole(
     const r = await (deps.runRoleFn ?? runRole)(req);
     // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so
     // a fresh loop learns an adoptable default exists. Holdout-safe: role names + the note line
-    // ONLY (never a prompt body, never holdout), and only when actionable.
-    const summary = summarizePromptDrift(await promptDrift(ctx.paths));
-    const drift: PromptDriftNote | null =
+    // ONLY (never a prompt body, never holdout), and only when actionable. The server's gate sends a
+    // stale-only note once per process; a conflict goes out every time.
+    const summary = summarizePromptDrift(await (deps.promptDriftFn ?? promptDrift)(ctx.paths));
+    const actionable: PromptDriftNote | null =
       summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
+    const drift = deps.driftGate ? deps.driftGate.pass(actionable) : actionable;
     // Never return holdout: evaluator → verdict summary only; others → result text. The
     // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
     const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
@@ -347,6 +401,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
     .catch(() => {});
 
   const server = new McpServer({ name: "sparra-run", version: "0.1.0" });
+  const runRoleHandler = createRunRoleHandler(root); // one drift gate for this server process
 
   server.tool(
     "run_role",
@@ -443,7 +498,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
           "Evaluator-only opt-in (requires evalBaseRef): a command from build.verifyCommands to run at the base ref SHA in a throwaway detached worktree. The runner (not the generator) produces a [VERIFIED BASELINE] block the evaluator trusts over any brief prose — a generator that broke tests cannot launder them by claiming pre-existence. Chained/piped/subshell forms and non-allowlisted commands are rejected pre-launch without spawning. An infra failure after the base resolves yields a [VERIFIED BASELINE: UNAVAILABLE] note; the eval proceeds. Off by default."
         ),
     },
-    async (args, extra) => handleRunRole(root, args as RunRoleToolArgs, extra)
+    async (args, extra) => runRoleHandler(args as RunRoleToolArgs, extra)
   );
 
   server.tool(

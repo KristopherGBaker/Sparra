@@ -14,6 +14,8 @@ import { holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "../src
 import type { Exerciser } from "../src/sdk/exercise.ts";
 import { renderPatchFeedback } from "../src/build/feedback.ts";
 import { buildRunRolePayload } from "../src/mcp/runRoleServer.ts";
+import { toParentSummary } from "../conductors/core/summary.ts";
+import type { LimitHit } from "../src/sdk/backend.ts";
 import { assertionKey } from "../src/build/assertionId.ts";
 import { updateAssertionStreaks } from "../src/build/pivot.ts";
 import type { IntegrityDeps } from "../src/build/integrity.ts";
@@ -4271,6 +4273,255 @@ describe("sec-b holdout wall", () => {
     expect(buf).toMatch(
       /holdout is reachable on disk for this Codex \(hooks-ignoring\) role — the \.sparra read-scope exclusion can't cover the cwd-resident holdout, and Codex ignores the deny-hook\. The prompt-wall \(assertNoHoldoutLeak\) \+ verdict redaction are the only guarantees here\./
     );
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// simp-f1 #1: an `auth` limit is an expired/missing login — it does not fix itself, and a fallback to
+// another model (often another family) would only hide it. The chain STOPS and surfaces `authFailure`.
+describe("runRole — an auth limit stops the fallback chain (authFailure)", () => {
+  /** A fake session: each backend returns the given limit kind (or a clean success when absent). */
+  function limitBy(kinds: Record<string, LimitHit["kind"] | undefined>) {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      const kind = kinds[p.backend ?? "claude"];
+      const raw = kind === "auth" ? "401 unauthorized: refresh token expired" : "limited";
+      return {
+        ok: !kind,
+        subtype: kind ? "error" : "success",
+        resultText: kind ? "" : p.role.includes("evaluator") ? EVAL_JSON : "done",
+        sessionId: `sess-${p.backend ?? "claude"}`,
+        costUsd: 0,
+        tokens: kind ? 0 : 7,
+        numTurns: 1,
+        hitMaxTurns: false,
+        hitBudget: false,
+        ...(kind ? { limitHit: { kind, raw } } : {}),
+        errors: kind ? [raw] : [],
+        tracePath: "",
+      };
+    };
+    return { calls, fn };
+  }
+
+  it("codex auth → ONE call, ok:false, authFailure names codex + model + the codex login hint, no fallbackFrom", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+    const rec = limitBy({ codex: "auth" });
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(1); // no fallback attempt
+    expect(rec.calls[0]!.backend).toBe("codex");
+    expect(r.ok).toBe(false);
+    expect(r.backend).toBe("codex");
+    expect(r.authFailure).toMatchObject({ backend: "codex", model: "gpt-5.5" });
+    expect(r.authFailure!.hint).toContain("codex logout && codex login");
+    expect(r.errors.some((e) => e.includes("codex logout && codex login"))).toBe(true);
+    expect(r.fallbackFrom).toBeUndefined();
+    expect(r.limitHit?.kind).toBe("auth"); // the existing field still carries the limit
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the same codex auth on the EVALUATOR also stops (no fallback, authFailure set)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.evaluator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+    const rec = limitBy({ codex: "auth" });
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.ok).toBe(false);
+    expect(r.authFailure?.backend).toBe("codex");
+    expect(r.fallbackFrom).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const kind of ["rate", "usage", "session"] as const) {
+    it(`a ${kind} limit still falls back exactly as before (two calls, fallbackFrom set, no authFailure)`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      ctx.config.roles.generator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+      const rec = limitBy({ codex: kind });
+      const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn });
+      expect(rec.calls.map((c) => c.backend)).toEqual(["codex", "claude"]);
+      expect(r.backend).toBe("claude");
+      expect(r.model).toBe("fable");
+      expect(r.fallbackFrom).toEqual({ backend: "codex", model: "gpt-5.5" });
+      expect(r.authFailure).toBeUndefined();
+      expect(r.limitHit).toBeUndefined();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("a Claude-backed role's auth limit gets the CLAUDE remediation hint (not the codex one)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt-5.5" } };
+    const rec = limitBy({ claude: "auth" });
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.authFailure).toMatchObject({ backend: "claude", model: "opus" });
+    expect(r.authFailure!.hint).toMatch(/re-authenticate Claude Code/);
+    expect(r.authFailure!.hint).toContain("ANTHROPIC_API_KEY");
+    expect(r.authFailure!.hint).not.toContain("codex login");
+    expect(r.errors.some((e) => e.includes("ANTHROPIC_API_KEY"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a rate limit that falls back INTO an auth failure stops there: authFailure names the fallback, fallbackFrom the primary", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = {
+      backend: "codex",
+      model: "gpt-5.5",
+      fallback: { backend: "claude", model: "fable", fallback: { backend: "codex", model: "gpt-mini" } },
+    };
+    const rec = limitBy({ codex: "rate", claude: "auth" });
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: rec.fn });
+    expect(rec.calls.map((c) => c.backend)).toEqual(["codex", "claude"]);
+    expect(r.authFailure).toMatchObject({ backend: "claude", model: "fable" });
+    expect(r.fallbackFrom).toEqual({ backend: "codex", model: "gpt-5.5" });
+    expect(r.ok).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the MCP payload (both branches) and the parent summary carry authFailure; existing fields unchanged", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+    ctx.config.roles.evaluator = { backend: "codex", model: "gpt-5.5", fallback: { backend: "claude", model: "fable" } };
+    const gen = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: limitBy({ codex: "auth" }).fn });
+    const ev = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: limitBy({ codex: "auth" }).fn });
+    for (const r of [gen, ev]) {
+      const payload = buildRunRolePayload(r, 75);
+      expect(payload.authFailure).toEqual(r.authFailure);
+      expect(payload.authFailure!.hint).toContain("codex logout && codex login");
+      expect(payload.limitHit).toEqual(r.limitHit);
+      expect(payload.ok).toBe(false);
+      expect(payload.backend).toBe("codex");
+      expect(payload.errors).toEqual(r.errors);
+      const summary = toParentSummary(payload);
+      expect(summary.authFailure).toEqual(r.authFailure);
+      expect("resultText" in summary).toBe(false);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// simp-f1 #2: the Claude Agent SDK reports a RESUMED session's cost cumulatively (sdk.d.ts
+// `total_cost_usd`: "a resumed or forked session continues from the total its transcript saved").
+// `costUsd` must be THIS run's spend; `sessionCostUsd` carries the running total.
+describe("runRole — per-run cost on a resumed session (sessionCostUsd)", () => {
+  interface Totals {
+    costUsd: number;
+    tokens: number;
+    text?: string;
+    hitMaxTurns?: boolean;
+  }
+  /** A fake session that reports the given CUMULATIVE totals, one per call. */
+  function cumulative(totals: Totals[]) {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      const t = totals[Math.min(calls.length, totals.length - 1)]!;
+      calls.push(p);
+      return {
+        ok: !t.hitMaxTurns,
+        subtype: t.hitMaxTurns ? "error_max_turns" : "success",
+        resultText: t.text ?? "done",
+        sessionId: "sess-cum",
+        costUsd: t.costUsd,
+        tokens: t.tokens,
+        numTurns: 3,
+        hitMaxTurns: !!t.hitMaxTurns,
+        hitBudget: false,
+        errors: t.hitMaxTurns ? ["error_max_turns"] : [],
+        tracePath: "",
+      };
+    };
+    return { calls, fn };
+  }
+
+  async function resumedRun(maxBudgetUsd: number) {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const first = await runRole({ ctx, roleKind: "generator", brief: "build", maxBudgetUsd: 20, runSessionFn: cumulative([{ costUsd: 13.48, tokens: 1000 }]).fn });
+    const second = await runRole({
+      ctx,
+      roleKind: "generator",
+      brief: "continue",
+      resumeSessionId: first.sessionId,
+      resumeBackend: "claude",
+      maxBudgetUsd,
+      runSessionFn: cumulative([{ costUsd: 15.06, tokens: 1300 }]).fn,
+    });
+    return { dir, first, second };
+  }
+
+  it("a resumed run reports its own spend ($1.58) and the session total ($15.06); a $10 cap is NOT exceeded", async () => {
+    const { dir, first, second } = await resumedRun(10);
+    expect(first.costUsd).toBe(13.48);
+    expect(second.costUsd).toBeCloseTo(1.58, 6);
+    expect(second.sessionCostUsd).toBeCloseTo(15.06, 6);
+    expect(second.tokens).toBe(300);
+    expect(second.sessionTokens).toBe(1300);
+    expect(second.budgetExceeded).toBeUndefined();
+    const payload = buildRunRolePayload(second, 75);
+    expect(payload.costUsd).toBeCloseTo(1.58, 6);
+    expect(payload.sessionCostUsd).toBeCloseTo(15.06, 6);
+    expect(payload.budgetExceeded).toBeUndefined();
+    expect(toParentSummary(payload).sessionCostUsd).toBeCloseTo(15.06, 6);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the same resumed run under a $1 cap IS reported as exceeded (this run's $1.58 reaches $1)", async () => {
+    const { dir, second } = await resumedRun(1);
+    expect(second.costUsd).toBeCloseTo(1.58, 6);
+    expect(second.budgetExceeded).toBe(true);
+    expect(buildRunRolePayload(second, 75).budgetExceeded).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a NON-resumed run reports costUsd exactly as before and omits sessionCostUsd/sessionTokens", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", maxBudgetUsd: 20, runSessionFn: cumulative([{ costUsd: 13.48, tokens: 1000 }]).fn });
+    expect(r.costUsd).toBe(13.48);
+    expect(r.tokens).toBe(1000);
+    expect(r.sessionCostUsd).toBeUndefined();
+    expect(r.sessionTokens).toBeUndefined();
+    expect(r.budgetExceeded).toBeUndefined();
+    expect("sessionCostUsd" in JSON.parse(JSON.stringify(buildRunRolePayload(r, 75)))).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a resume of a session the runner never recorded keeps the reported figure (never negative)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const r = await runRole({ ctx, roleKind: "generator", brief: "go", resumeSessionId: "sess-unknown", runSessionFn: cumulative([{ costUsd: 3, tokens: 50 }]).fn });
+    expect(r.costUsd).toBe(3);
+    expect(r.sessionCostUsd).toBe(3);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a per-run backend (Codex tokens) is NOT subtracted: tokens = this run, sessionTokens = prior + this run", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "codex", model: "gpt-5.5" };
+    const first = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: cumulative([{ costUsd: 0, tokens: 1000 }]).fn });
+    const second = await runRole({ ctx, roleKind: "generator", brief: "go", resumeSessionId: first.sessionId, resumeBackend: "codex", runSessionFn: cumulative([{ costUsd: 0, tokens: 1300 }]).fn });
+    expect(second.tokens).toBe(1300);
+    expect(second.sessionTokens).toBe(2300);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a one-shot verdict re-ask RESUMES the session, so its cumulative report adds only its own spend", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.evaluator = { backend: "claude", model: "opus" };
+    ctx.config.build.maxBudgetUsdPerItem = 5;
+    const rec = cumulative([
+      { costUsd: 2, tokens: 100, text: "mid-grade when the turn cap hit", hitMaxTurns: true },
+      { costUsd: 2.3, tokens: 120, text: EVAL_JSON }, // cumulative: the re-ask itself cost $0.30
+    ]);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(2);
+    expect(rec.calls[1]!.resume).toBe("sess-cum");
+    expect(r.verdict?.verdict).toBe("pass");
+    expect(r.costUsd).toBeCloseTo(2.3, 6); // was 4.3: the cumulative re-ask figure double-counted the run
+    expect(r.tokens).toBe(120);
+    expect(r.sessionCostUsd).toBeUndefined(); // not a caller resume
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

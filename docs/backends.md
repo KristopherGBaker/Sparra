@@ -316,8 +316,14 @@ residual as the Claude evaluator's in-process exercise). In-place runs never aut
 **Provider limits & empty completions.** A backend reports a hit window via `AgentResult.limitHit`
 (rate / usage / session / **auth**). An **auth/transport** failure — a `401 Unauthorized` / missing
 bearer, "not logged in · please run /login", an invalid/expired key — classifies as `kind: "auth"`:
-the session never ran, so it's a limit (pause-and-retry / fall back), never a behavioral FAIL that
-would burn a round. The Codex backend also classifies a **silent empty completion**
+the session never ran, so it's a limit (pause-and-retry on the **same** backend), never a
+behavioral FAIL that would burn a round — and **never a reason to fall back**: an expired login
+doesn't fix itself, and running the next model in `roles.*.fallback` would hide it behind a
+different `backend`/`model`. The role-runner stops its chain and returns `authFailure`
+`{ backend, model, hint }` (`authRemediationHint` in `src/sdk/backend.ts`: Codex → run
+`codex logout && codex login`; Claude → re-authenticate Claude Code / check `ANTHROPIC_API_KEY`);
+the build loop waits and retries the same backend, and `sparra conduct` escalates instead of
+switching identity. The Codex backend also classifies a **silent empty completion**
 (`tokens: 0`, no output, no error) as a limit — it's almost always unavailability or a usage
 window, and treating it as a real empty result would churn the loop with a bogus failure. When it
 does, it ALSO stamps the **explicit `AgentResult.emptyCompletion` marker**, so downstream
@@ -329,7 +335,15 @@ would clobber the landed work); it also surfaces `filesChanged` (always, for a w
 `hitBudget` (our own `maxBudgetUsd` cap — resume via `sessionId`), see
 [role-runner](role-runner.md). Otherwise, both the autonomous build loop (`build.autoRestart` +
 `roles.*.fallback`) and the interactive role-runner (auto-fallback in `run_role`) act on
-`limitHit` — switch to a fallback backend/model or wait — rather than failing the work.
+`limitHit` — switch to a fallback backend/model or wait (auth: wait/stop only, see above) —
+rather than failing the work.
+
+**Cost on a resumed session.** The Claude Agent SDK reports a resumed session's
+`total_cost_usd`/`modelUsage` as the session's running total (`sdk.d.ts`: "a resumed or forked
+session continues from the total its transcript saved"), while its own `maxBudgetUsd` counts only
+this query's spend; Codex's `turn.completed.usage` is per turn. The capability
+`cumulativeUsageOnResume` (Claude `true`, Codex `false`) tells the role-runner which, so `costUsd`
+is always the run's own spend — see "Cost on a resumed session" in [role-runner](role-runner.md).
 
 ## Adding a backend
 Implement `AgentBackend` (`id`, `capabilities`, `runTask(req) → AgentResult`) in `src/sdk/backends/<id>.ts`, `registerBackend(...)` it, and import it for its side effect in `session.ts`. The engine reads `capabilities` and uses the richest path available, degrading otherwise. Nothing else changes.

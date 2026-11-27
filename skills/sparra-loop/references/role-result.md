@@ -23,7 +23,9 @@ filesChanged: number?
 sameModelGrade: boolean?
 fallbackFrom: object?
 limitHit: object?
+authFailure: object? # { backend, model?, hint } — expired/missing login; the chain did NOT fall back
 hitBudget: boolean?
+budgetExceeded: boolean? # THIS run's own spend reached the cap (telemetry)
 hitMaxTurns: boolean?
 endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials? }
 emptyCompletion: boolean?
@@ -33,8 +35,10 @@ remapCount: number?
 unitWorktree: object?
 promptDrift: object?
 errors: string[]?
-tokens: number?
-costUsd: number?
+tokens: number?        # this run's own tokens, also on a resume
+costUsd: number?       # this run's own spend, also on a resume
+sessionCostUsd: number? # resumed runs only: the session's cumulative cost
+sessionTokens: number?  # resumed runs only: the session's cumulative tokens
 ```
 
 Each `failedAssertions` element has `id`, `pass` and `evidence`, plus — when the evaluator
@@ -57,7 +61,12 @@ recovery flags according to [recovery.md](recovery.md), `endReason` as the backe
 how the session ended — `permissionDenials > 0` means a report saying "the user stopped/rejected" is
 the permission layer refusing tool calls, not a person, so fix the brief/permissions rather than
 re-asking — `promptDrift` as an informational prompt
-sync notice, and `tokens`/`costUsd` for budget decisions. `remapCount` is informational telemetry:
+sync notice, and `tokens`/`costUsd` for budget decisions. The MCP server sends a stale-only
+`promptDrift` once per server process (on the first result that has it); a `conflict` comes on
+every result. `costUsd` is always THIS call's spend — on a resumed session too — so compare it, not
+`sessionCostUsd` (the resumed session's running total), against the call's `maxBudgetUsd`;
+`budgetExceeded` does that comparison for you. `authFailure` is a stop, not a limit to wait out:
+handle it per [recovery.md](recovery.md). `remapCount` is informational telemetry:
 how many `.sparra` references in the conductor-authored brief the runner neutralized to the
 inlined-contract marker on a worktree remap — fenced/inline code spans are exempt, so a QUOTED
 `.sparra` reference is preserved byte-identical and not counted; present only when > 0.

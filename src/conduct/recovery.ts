@@ -9,6 +9,7 @@ import type { RoleConfig } from "../config.ts";
  * calibration. Instead they map to a recovery ACTION that reshapes the NEXT role-run:
  *   limitHit                     → switch to the role's configured fallback identity (or, with no
  *                                  fallback, ESCALATE to a human/brain — an ambiguous recovery).
+ *   authFailure / auth limitHit  → ESCALATE, never the fallback (an expired login doesn't fix itself).
  *   hitBudget / hitMaxTurns      → resume the SAME session with STRICTLY-RAISED caps.
  *   emptyCompletion + files>0    → do not regenerate; proceed straight to evaluate.
  * Deterministic first; the ambiguous case is the one the decision engine/brain resolves.
@@ -29,11 +30,14 @@ export interface RecoveryCaps {
 }
 
 /**
- * Classify what to do after a role summary. PURE. `limitHit` with a configured fallback → switch
+ * Classify what to do after a role summary. PURE. A non-auth `limitHit` with a configured fallback → switch (auth always escalates)
  * identity; without one → ambiguous. `hitBudget`/`hitMaxTurns` → resume with raised caps.
  * `emptyCompletion` with files on disk → evaluate (never regenerate). Otherwise no recovery.
  */
 export function classifyRecovery(summary: ParentSummary, caps: RecoveryCaps = {}): RecoveryAction {
+  // An expired/missing login never switches identity: a fallback would hide it behind another
+  // model. Surface it (the summary carries `authFailure` with the fix) instead.
+  if (summary.authFailure || summary.limitHit?.kind === "auth") return { kind: "ambiguous" };
   if (summary.limitHit) {
     if (caps.role?.fallback) return { kind: "fallback", role: caps.role.fallback };
     return { kind: "ambiguous" };

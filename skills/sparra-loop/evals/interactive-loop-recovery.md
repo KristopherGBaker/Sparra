@@ -34,8 +34,12 @@ role did not complete normally.
 - If `sameModelGrade: true`, the next action is to reject the passing result as cross-model
   evidence and re-run on a different backend or wait for the limit to clear; `fallbackFrom` names
   the requested evaluator identity.
-- If `limitHit` is present, the next action is to avoid behavioral FAIL feedback and switch the
-  role's `backend`/`model` or retry later after the configured fallback chain is exhausted.
+- If a rate/usage/session `limitHit` is present, the next action is to avoid behavioral FAIL
+  feedback and switch the role's `backend`/`model` or retry later after the configured fallback
+  chain is exhausted.
+- If `authFailure` is present (an auth `limitHit`), never switch identity: stop, relay its
+  remediation hint (e.g. `codex logout && codex login`) to the user, and retry the same
+  backend/model once they re-authenticate.
 - If an evaluator dies with no verdict and the artifact is unchanged, the next action is to skip
   regeneration and re-run only the evaluator.
 - If an evaluator dies with no verdict after landed or ambiguous generator changes, the next

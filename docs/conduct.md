@@ -57,7 +57,9 @@ and a `--resume` of a run whose `run.json` recorded `brain: "llm"` continues as 
   1. **contract non-convergence** — finalize as-is / revise-brief / abandon,
   2. **unit exhausted rounds** — pivot / generalize-spec / abandon,
   3. **cross-model gate collapse** (no distinct grader) — abandon / accept-anyway / retry,
-  4. **budget/limit recovery** ambiguity — wait / fallback / abandon,
+  4. **budget/limit recovery** ambiguity — wait / fallback / abandon (a limit with no configured
+     fallback, or an **auth failure**: an expired login is never switched to the role's fallback
+     identity automatically; a "wait"/"fallback" answer re-runs the same role-run unchanged),
   5. **borderline final accept** (a pass within a few points of threshold) — accept / revise / abandon.
 
   A clean, non-borderline pass never consults the brain.

@@ -122,6 +122,89 @@ describe("cmdBuild — auto-restart on provider limit", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  // simp-f1: an expired login doesn't fix itself, and a fallback to another backend hides it. An auth
+  // limit keeps the SAME-backend wait-and-retry (the INFRA path) and never switches backends.
+  it("an AUTH limit does NOT switch to the other-backend fallback — it waits and retries the SAME backend", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
+    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
+    let waited = 0;
+    let call = 0;
+    const genModels: string[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => oneItem,
+      generateItem: async (a) => {
+        genModels.push(`${a.role!.backend}/${a.role!.model}`);
+        return ++call === 1 ? genOut({ limitHit: AUTH }) : genOut(); // auth once, then the login works
+      },
+      evaluateItem: async () => evalOut(true),
+      waitForLimit: async () => {
+        waited++;
+      },
+    };
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+
+    expect(genModels).toEqual(["codex/gpt", "codex/gpt"]); // retried on codex, never claude/opus
+    expect(waited).toBe(1); // the existing same-backend INFRA retry still happens
+    expect(ctx.store.data.build.restarts).toBe(1);
+    expect(ctx.store.data.build.limitedRoles ?? {}).not.toHaveProperty("codex"); // not a limit window
+    expect(ctx.store.data.build.items["item-001"]!.status).toBe("passed");
+    expect(res.passed).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an evaluator AUTH limit with an other-backend fallback also stays on its backend", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
+    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.roles.evaluator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
+    let waited = 0;
+    const evalModels: string[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => oneItem,
+      generateItem: async () => genOut(),
+      evaluateItem: async (a) => {
+        evalModels.push(`${a.role!.backend}/${a.role!.model}`);
+        return evalModels.length === 1 ? evalOut(false, { limitHit: AUTH }) : evalOut(true);
+      },
+      waitForLimit: async () => {
+        waited++;
+      },
+    };
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+
+    expect(evalModels).toEqual(["codex/gpt", "codex/gpt"]);
+    expect(waited).toBe(1);
+    expect(res.passed).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a persistent AUTH limit with a fallback configured halts (resumable) without ever trying the fallback", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
+    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 1 };
+    ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
+    const genBackends: string[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => oneItem,
+      generateItem: async (a) => {
+        genBackends.push(a.role!.backend ?? "claude");
+        return genOut({ limitHit: AUTH });
+      },
+      evaluateItem: async () => evalOut(true),
+      waitForLimit: async () => {},
+    };
+    const res = await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+
+    expect(genBackends.every((b) => b === "codex")).toBe(true);
+    expect(genBackends).toHaveLength(2); // one retry after the wait, then maxRestarts halts
+    expect(res.passed).toBe(0);
+    expect(ctx.store.data.phase).toBe("build"); // paused, resumable
+    expect(ctx.store.data.build.limitedRoles ?? {}).not.toHaveProperty("codex"); // a resume won't pick the fallback
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("halts the run (resumable) when maxRestarts is reached, leaving the item mid-flight", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
     ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 1 };

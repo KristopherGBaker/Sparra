@@ -103,7 +103,14 @@ export interface RunRolePayload {
   sameModelGrade?: boolean;
   fallbackFrom?: RoleRunResult["fallbackFrom"];
   limitHit?: RoleRunResult["limitHit"];
+  /** The run stopped on an `auth` limit (expired/missing login): `{ backend, model, hint }`. The
+   *  fallback chain is NOT walked for it — fix the login per `hint` (also in `errors`) and re-run.
+   *  Holdout-safe (ids + a fixed per-backend remediation line). */
+  authFailure?: RoleRunResult["authFailure"];
   hitBudget?: boolean;
+  /** THIS run's own spend reached the active USD cap (a resumed session's earlier runs never count).
+   *  Telemetry; `hitBudget` is the "backend stopped on the cap" signal. */
+  budgetExceeded?: boolean;
   /** How the session ended per the backend (terminal/stop reason, refusal, permission-denial count). */
   endReason?: RoleRunResult["endReason"];
   hitMaxTurns?: boolean;
@@ -146,8 +153,16 @@ export interface RunRolePayload {
   runnerVersion?: string;
   promptDrift?: PromptDriftNote;
   errors: string[];
+  /** THIS run's tokens — on a resumed session too (see `sessionTokens`). */
   tokens: number;
+  /** THIS run's spend — on a resumed session too, where the backend may report the session's running
+   *  total; that total is `sessionCostUsd`. */
   costUsd: number;
+  /** Resumed runs only: the session's cumulative cost across the original and every resumed run.
+   *  Absent on a fresh run (it would equal `costUsd`). */
+  sessionCostUsd?: number;
+  /** Resumed runs only: the session's cumulative tokens. */
+  sessionTokens?: number;
 }
 
 /** Holdout-safe prompt-drift note for the MCP payload: role names + the one-line note ONLY (never a

@@ -32,6 +32,7 @@ class CodexBackend implements AgentBackend {
     sandbox: true,
     skills: false, // no native skill loading; SKILL.md is inlined into the input instead
     cost: "tokens", // Codex reports tokens, not USD
+    cumulativeUsageOnResume: false, // codex-sdk `Usage` "describes the usage of tokens during a turn"
   };
 
   async runTask(req: AgentRequest): Promise<AgentResult> {

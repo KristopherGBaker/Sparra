@@ -1200,6 +1200,18 @@ describe("conduct recovery map reaches execution (assertion 12)", () => {
     expect(next.args).not.toContain("--brief-text");
   });
 
+  it("(a2) an AUTH limit / authFailure never switches to the fallback identity — it escalates", () => {
+    const auth = { kind: "auth", raw: "401 unauthorized" } as never;
+    const authFailure = { backend: "claude", model: "sonnet", hint: "re-authenticate Claude Code" };
+    for (const s of [summary({ limitHit: auth }), summary({ limitHit: auth, authFailure }), summary({ authFailure })]) {
+      const action = classifyRecovery(s, { role: genRole, budget: 3, maxTurns: 12 });
+      expect(action.kind).toBe("ambiguous");
+      expect(buildRecoverySpec(spec, action)).toBe(spec); // identity untouched
+    }
+    // A rate limit on the same role still falls back exactly as before.
+    expect(classifyRecovery(summary({ limitHit: { kind: "rate", raw: "429" } as never }), { role: genRole }).kind).toBe("fallback");
+  });
+
   it("(b) hitBudget/hitMaxTurns → resume argv has --resume-session (+ --resume-backend) and STRICTLY-raised caps", () => {
     const action = classifyRecovery(summary({ hitBudget: true, sessionId: "sess-9" }), { role: genRole, budget: 3, maxTurns: 12 });
     expect(action.kind).toBe("resume");

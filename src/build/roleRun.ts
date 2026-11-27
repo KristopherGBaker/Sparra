@@ -4,7 +4,7 @@ import { normalizeMemoryConfig, type RoleConfig } from "../config.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import type { LimitHit } from "../sdk/backend.ts";
+import { authRemediationHint, type LimitHit } from "../sdk/backend.ts";
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
@@ -34,7 +34,8 @@ import { addDetachedWorktreeAt, addWipWorktree, changedFiles, diffNames, fileCon
 import { ensureUnitWorktree, unitWorktreeWipGap, unitWorktreeWipWarning, type UnitWorktreeDeps } from "./unitWorktree.ts";
 import { provisionWorkspaceDeps, prewarmSwiftPackages } from "../util/provision.ts";
 import { appleSandboxWarning, exerciseSandboxMode, fullAccessRefusalWarning } from "./exerciseScratch.ts";
-import { costUsdOrZero } from "./budget.ts";
+import { budgetExceeded, costUsdOrZero } from "./budget.ts";
+import { readSessionTotals, recordSessionTotals, sessionCostLedgerPath, splitResumedSpend, type UsageTotals } from "./sessionCost.ts";
 import { reaskBudgetUsd, reaskOverageNote, VERDICT_REASK_PROMPT, reportReaskOverrides } from "./jsonReask.ts";
 import { normalizeOutCapture } from "./outCapture.ts";
 import { mergedBuildEnv } from "./env.ts";
@@ -586,14 +587,32 @@ export interface RoleRunResult {
    *  progress; the EVALUATOR's trace dir is holdout-bearing and is NOT exposed over MCP. */
   traceDir: string;
   sessionId: string;
+  /** THIS run's own spend — on a resumed session too (the session's earlier runs are subtracted; see
+   *  {@link sessionCostUsd}). Includes a one-shot re-ask's spend. */
   costUsd: number;
+  /** THIS run's own tokens (same rule as {@link costUsd}). */
   tokens: number;
+  /** Resumed runs only (`resumeSessionId` honored): the session's CUMULATIVE cost across the original
+   *  and every resumed run, through this one. Absent on a fresh run, where it would equal `costUsd`. */
+  sessionCostUsd?: number;
+  /** Resumed runs only: the session's cumulative tokens (see {@link sessionCostUsd}). */
+  sessionTokens?: number;
+  /** Set when an active USD cap (`maxBudgetUsd` / `build.maxBudgetUsdPerItem`) was reached by THIS
+   *  run's own spend ({@link costUsd}, re-ask included) — never by a resumed session's earlier runs.
+   *  Telemetry, not a classification flag: {@link hitBudget} says the backend STOPPED on the cap. */
+  budgetExceeded?: boolean;
   errors: string[];
   /** Set when the FINAL attempt still hit a provider rate/usage/session limit (or an empty
    *  completion classified as one). The conductor should treat this as "retry / fall back",
    *  NOT as a behavioral failure to feed back to the generator. Auto-fallback via
-   *  `roles.<role>.fallback` is tried first; this is set only if the whole chain was exhausted. */
+   *  `roles.<role>.fallback` is tried first; this is set only if the whole chain was exhausted —
+   *  except an `auth` limit, which STOPS the chain at once (see {@link authFailure}). */
   limitHit?: LimitHit;
+  /** Set when the run stopped on an `auth` limit (expired/missing login, rejected credentials). The
+   *  fallback chain is NOT walked on an auth limit — a login doesn't fix itself and another model would
+   *  hide it — so this names the backend/model whose credentials failed plus the remediation `hint`
+   *  (also appended to `errors`). The conductor should fix the login and re-run, not retry/fall back. */
+  authFailure?: AuthFailure;
   /** Set for a WRITER role (generator) that finished WITHOUT changing any file — the
    *  permission-starved / blocked-brief signature (the failure where every read was denied and the
    *  run produced nothing while burning tokens). Like `limitHit`, the conductor should treat this
@@ -690,6 +709,14 @@ export interface RoleRunResult {
  *  `isReport`). Used to decide whether a turn-capped writer forfeited its report: empty text,
  *  prose with no JSON, and incidental/wrong-shape JSON all return false (→ recover via re-ask),
  *  while a properly-shaped report returns true (→ nothing to recover). */
+/** An `auth` limit surfaced to the conductor: whose credentials failed and how to fix them.
+ *  Holdout-safe (backend/model ids + a fixed per-backend hint). */
+export interface AuthFailure {
+  backend: string;
+  model?: string;
+  hint: string;
+}
+
 /** The ground-truth end-of-session facts a backend reported (holdout-safe: strings + a count). */
 export interface SessionEndReason {
   terminalReason?: string;
@@ -1925,7 +1952,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
 
   // Auto-fallback on a provider limit (or an empty completion classified as one) — mirror the
   // build loop's per-role `fallback`, so an interactive run_role doesn't dead-end on a limited
-  // backend. Try the chain in order, skipping a fallback whose backend already hit a limit.
+  // backend. Try the chain in order, skipping a fallback whose backend already hit a limit. An
+  // `auth` limit is the exception: it stops the chain (see `authFailure` below).
   const chain: RoleConfig[] = [];
   for (let r: RoleConfig | undefined = role; r; r = r.fallback) chain.push(r);
   const limitedBackends = new Set<string>();
@@ -2031,6 +2059,13 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       traceSeq: (req.traceSeq ?? 1) + i,
     });
     if (!res.limitHit) break; // a real (non-limit) result — done, even if it's a failure
+    // An expired/missing login doesn't fix itself, and running the next model in the chain (often
+    // another family) would hide it behind a different `backend`/`model` in the result. STOP and
+    // surface it as `authFailure` — rate/usage/session limits still fall back below.
+    if (res.limitHit.kind === "auth") {
+      warn(`role-run-${roleKind}: ${be}/${attempt.model} failed authentication — NOT falling back; ${authRemediationHint(be)}.`);
+      break;
+    }
     // A WRITER's empty completion (the backend's EXPLICIT marker, not re-inferred from
     // tokens/text) whose files DID change means the work LANDED and only the report failed to
     // emit — a fallback generator would clobber it. STOP the chain; classification below clears
@@ -2056,7 +2091,30 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // nothing happened" on every branch (limit, turn cap, budget death, clean).
   const filesChanged = isWriter && writerBefore ? countNewChanges() : undefined;
   const emptyText = !res.resultText.trim();
-  const costUsd = costUsdOrZero(res.costUsd);
+  // THIS run's spend vs the session's running total. A backend that reports a RESUMED session's
+  // usage cumulatively (Claude) would otherwise make a $1.58 resume of a $13.48 session read as
+  // $15.06 against this call's cap; the prior total comes from the runner's own session ledger.
+  const ranBackend = ranRole.backend ?? "claude";
+  const sessionLedger = sessionCostLedgerPath(ctx.paths);
+  const cumulativeOnResume = getBackend(ranBackend).capabilities.cumulativeUsageOnResume === true;
+  const resumedId = resumeFor(ranBackend);
+  const priorSession = resumedId ? readSessionTotals(sessionLedger, ranBackend, resumedId) : undefined;
+  if (resumedId && cumulativeOnResume && !priorSession) {
+    warn(
+      `role-run-${roleKind}: resumed session ${resumedId} has no recorded prior total, so costUsd/tokens may include its earlier runs.`
+    );
+  }
+  let spend = splitResumedSpend({ costUsd: costUsdOrZero(res.costUsd), tokens: res.tokens }, priorSession, cumulativeOnResume);
+  // A one-shot re-ask below RESUMES this same session, so its reported usage gets the same split
+  // against the session total as it stands now.
+  const accrueReask = (retry: RunResult, into: RoleRunResult): UsageTotals => {
+    const split = splitResumedSpend({ costUsd: costUsdOrZero(retry.costUsd), tokens: retry.tokens ?? 0 }, spend.session, cumulativeOnResume);
+    spend = { run: { costUsd: spend.run.costUsd + split.run.costUsd, tokens: spend.run.tokens + split.run.tokens }, session: split.session };
+    into.costUsd = spend.run.costUsd;
+    into.tokens = spend.run.tokens;
+    return split.run;
+  };
+  const costUsd = spend.run.costUsd;
   const effectiveUsdCap = req.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem;
   if (effectiveUsdCap > 0 && costUsd <= 0) {
     const tokenBound =
@@ -2097,7 +2155,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     traceDir,
     sessionId: res.sessionId,
     costUsd,
-    tokens: res.tokens,
+    tokens: spend.run.tokens,
     errors: res.errors,
     // Preserved telemetry (never suppressed by classification): the writer change count and the
     // our-own-budget-cap stop (the conductor resumes via `sessionId` on a budget death).
@@ -2118,6 +2176,14 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
   };
+  if (res.limitHit?.kind === "auth") {
+    // The chain stopped on this attempt (see the fallback loop): name whose login failed + the fix.
+    const hint = authRemediationHint(ranBackend);
+    result.ok = false;
+    result.authFailure = { backend: ranBackend, model: ranRole.model, hint };
+    const msg = `role-run-${roleKind}: ${ranBackend}/${ranRole.model ?? "?"} failed authentication (no fallback attempted): ${hint}.`;
+    if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+  }
   if (result.degraded) {
     // Loud on the way out: the artifact below was produced WITHOUT an input the role asked for.
     warn(
@@ -2220,8 +2286,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         tightCap: { maxBudgetUsd: reaskBudget },
       }),
     });
-    result.costUsd += costUsdOrZero(retry.costUsd);
-    result.tokens += retry.tokens;
+    const reaskSpend = accrueReask(retry, result);
     if (retry.resultText.trim() && !retry.emptyCompletion && !retry.limitHit) {
       // The report was recovered — surface it and clear the empty-report flag, but KEEP the cap
       // telemetry (hitBudget, hitMaxTurns, filesChanged) so the summary still records that a cap was
@@ -2232,7 +2297,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       const recovered =
         `role-run-${roleKind}: recovered the final report via a one-shot re-ask (build.jsonReask) after the cap — ` +
         `the cap telemetry above still stands.` +
-        reaskOverageNote(costUsdOrZero(retry.costUsd), reaskBudget, effectiveUsdCap);
+        reaskOverageNote(reaskSpend.costUsd, reaskBudget, effectiveUsdCap);
       if (!result.errors.includes(recovered)) result.errors = [...result.errors, recovered];
       info(recovered);
     }
@@ -2272,8 +2337,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         prompt: VERDICT_REASK_PROMPT,
       }),
     });
-    result.costUsd += costUsdOrZero(retry.costUsd);
-    result.tokens += retry.tokens;
+    const reaskSpend = accrueReask(retry, result);
     // Recover ONLY on a usable, verdict-shaped reply (never a limited retry). The recovered text
     // flows through the evaluator branch's `parseVerdict(result.resultText, …)` below, so the
     // recovered scores/verdict surface in `result.verdict`/`verdictPath`/`--out`. The cap flags are
@@ -2283,11 +2347,21 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       const recovered =
         `role-run-${roleKind}: recovered the JSON verdict via a one-shot re-ask (build.jsonReask) after the cap — ` +
         `the cap telemetry above still stands.` +
-        reaskOverageNote(costUsdOrZero(retry.costUsd), reaskBudget, effectiveUsdCap);
+        reaskOverageNote(reaskSpend.costUsd, reaskBudget, effectiveUsdCap);
       if (!result.errors.includes(recovered)) result.errors = [...result.errors, recovered];
       info(recovered);
     }
   }
+
+  // Spend telemetry, once every session call of this run (re-asks included) has been accrued: the
+  // session's running total goes to the ledger so a later resume can subtract it, a resumed run also
+  // reports that total, and the cap check reads THIS run's spend only.
+  recordSessionTotals(sessionLedger, { backend: ranBackend, sessionId: result.sessionId, ...spend.session });
+  if (resumedId) {
+    result.sessionCostUsd = spend.session.costUsd;
+    result.sessionTokens = spend.session.tokens;
+  }
+  if (budgetExceeded(effectiveUsdCap, result.costUsd)) result.budgetExceeded = true;
 
   // Source-integrity guard for ANY scratch-enabled judge (evaluator OR contract-evaluator running
   // under workspace-write): detect + REVERT any write to the tracked artifact surface the judge made

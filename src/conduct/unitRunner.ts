@@ -123,7 +123,7 @@ async function recover(
     const recovered = await deps.runRole(buildRecoverySpec(spec, action));
     return { summary: recovered };
   }
-  // Ambiguous (a provider limit with no configured fallback): surface it.
+  // Ambiguous (a provider limit with no configured fallback, or an auth failure): surface it.
   const res = await deps.judge("recovery", summary);
   if (res.answer === "abandon") return { summary, abandon: true };
   // wait / fallback: retry the same role-run once.

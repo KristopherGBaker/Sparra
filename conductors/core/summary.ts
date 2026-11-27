@@ -45,7 +45,9 @@ export const PARENT_SAFE_FIELDS = [
   "sameModelGrade",
   "fallbackFrom",
   "limitHit",
+  "authFailure",
   "hitBudget",
+  "budgetExceeded",
   "endReason",
   "hitMaxTurns",
   "emptyCompletion",
@@ -64,6 +66,8 @@ export const PARENT_SAFE_FIELDS = [
   "errors",
   "tokens",
   "costUsd",
+  "sessionCostUsd",
+  "sessionTokens",
 ] as const satisfies readonly (keyof RunRolePayload)[];
 
 export type ParentSafeField = (typeof PARENT_SAFE_FIELDS)[number];

@@ -54,7 +54,7 @@ import {
   type Step,
   type Decision,
 } from "../build/interactive.ts";
-import type { LimitHit } from "../sdk/backend.ts";
+import { authRemediationHint, type LimitHit } from "../sdk/backend.ts";
 import {
   appendLearning,
   readMemory,
@@ -878,6 +878,7 @@ export async function cmdBuild(
 
   // Called after every generator/evaluator session. On a provider rate/usage limit it either
   // switches to a fallback model or waits the window out, then asks the caller to redo the round.
+  // An auth limit only waits and retries on the SAME backend (never the fallback).
   //   "none"  → no limit (or auto-restart off): proceed normally
   //   "retry" → handled (fell back, or waited): redo this round (role is re-picked at the top)
   //   "halt"  → out of restarts: stop the run cleanly (resume later with `sparra build`)
@@ -890,12 +891,21 @@ export async function cmdBuild(
     if (!hit || !ar.enabled) return "none";
     const key = backendKey(roleUsed);
     const until = hit.resetAt ?? Date.now() + ar.pollSec * 1000;
-    limitedUntil.set(key, until);
-    persistLimits();
+    // An auth failure is not a limit WINDOW and never a reason to switch backends (an expired login
+    // doesn't fix itself; a fallback model would hide it). So the backend isn't marked limited —
+    // which would make `pickRole` choose the fallback next round — and only the same-backend
+    // wait-and-retry below applies.
+    const auth = hit.kind === "auth";
+    if (!auth) {
+      limitedUntil.set(key, until);
+      persistLimits();
+    } else {
+      warn(`${label}: ${key} failed authentication — not falling back; ${authRemediationHint(key)}.`);
+    }
     st.round = Math.max(0, st.round - 1); // a limit isn't a failed attempt — give the round back
 
     // Prefer an immediate switch to an available fallback model over sleeping.
-    if (hasAvailableFallback(roleUsed, limitedUntil, Date.now())) {
+    if (!auth && hasAvailableFallback(roleUsed, limitedUntil, Date.now())) {
       warn(`${label}: ${key} hit a ${hit.kind} limit — switching to a fallback model.`);
       await ctx.store.save();
       return "retry";

@@ -346,12 +346,39 @@ returns a **silent empty completion** (which the Codex backend detects and stamp
 empty result) — `run_role` **auto-falls-back** down `roles.<role>.fallback` (skipping a fallback
 on an already-limited backend), mirroring the build loop. The result reflects the backend that
 actually ran; if the whole chain was limited, the result carries `limitHit` (and the MCP payload
-includes it). Treat `limitHit` as **retry/fall back, not a behavioral failure** — never feed it
+includes it). Treat `limitHit` as **retry/fall back, not a behavioral failure** (except `kind: "auth"`, which stops — see `authFailure` below) — never feed it
 back to the generator. **Exception — a writer whose work already landed:** if a WRITER's attempt
 is an empty completion (the explicit marker, never re-inferred from `tokens===0 && !resultText`,
 which a genuine limit can also exhibit) **and its files DID change**, the chain **stops without
 falling back** — a second generator would clobber the landed work — and the result is
 reclassified (below) as `emptyCompletion`, with the ec's `limitHit` cleared.
+
+**Auth failures never fall back.** An `auth` limit (an expired/missing login, a `401`, rejected
+credentials) does **not** advance the chain: a login doesn't fix itself, and running the next model
+(often another family) would only hide it behind a different `backend`/`model`. The chain stops at
+that attempt and the result carries `ok: false`, the usual `limitHit` (`kind: "auth"`), and
+**`authFailure: { backend, model, hint }`** — the same hint is appended to `errors`:
+- Codex: run `codex logout && codex login`, then re-run;
+- Claude: re-authenticate Claude Code (`claude` then `/login`) or check `ANTHROPIC_API_KEY`.
+
+No `fallbackFrom` is set unless an earlier rate/usage/session limit already fell back *into* the
+attempt that failed authentication. Fix the login and re-run the same call; don't retry on another
+model. Rate, usage and session limits fall back exactly as above.
+
+**Cost on a resumed session.** `costUsd` and `tokens` are always **this call's own spend**. The
+Claude Agent SDK reports a resumed session's cost and usage as the session's running total (its
+`sdk.d.ts`: "a resumed or forked session continues from the total its transcript saved"), so a
+$1.58 resume of a $13.48 session used to come back as `costUsd: 15.06` — which read as a blown
+`maxBudgetUsd: 10`, though the SDK's own cap only counts the current query. The runner records each
+session's running total in `.sparra/traces/session-costs.jsonl` when a run ends, and a later
+`resumeSessionId` call subtracts it (backends with `capabilities.cumulativeUsageOnResume`; Codex
+reports per-turn tokens, which are added instead). A resumed result also carries
+**`sessionCostUsd`** / **`sessionTokens`** — the session's cumulative totals — which are absent on a
+fresh run. The one-shot report/verdict re-ask (below) resumes the same session, so it adds only its
+own spend too. **`budgetExceeded: true`** is set when this run's own spend (re-ask included) reached
+the active cap (`maxBudgetUsd` / `build.maxBudgetUsdPerItem`). It is telemetry: `hitBudget` is still
+the "the backend stopped on the cap" signal. A resume of a session the ledger never saw (e.g. one
+started before this ledger existed) keeps the reported figure as `costUsd` and warns.
 
 **Empty completion / budget death — "did the work land?" self-report.** A writer run can die at
 the per-call budget cap (`maxBudgetUsd` / `build.maxBudgetUsdPerItem`) or lose its final report
@@ -568,7 +595,13 @@ send human progress to stderr. Non-evaluator payloads use `resultText` (never th
 key) and include `errors`, including recovered reports where both the report and recovery note are
 actionable. Evaluator payloads include `errors` but omit `resultText` and `traceDir`, preserving the
 holdout wall. The envelope also carries identity/session, normalized verdict fields, recovery
-flags, artifact paths, `tokens`, and `costUsd`; `resultDigest` is an optional worker-only summary.
+flags (incl. `authFailure` and `budgetExceeded`), artifact paths, `tokens`, and `costUsd` (this
+call's own spend), plus `sessionCostUsd`/`sessionTokens` on a resumed run; `resultDigest` is an
+optional worker-only summary. A `promptDrift` note (role names + one line) rides on a payload when a
+newer default prompt exists (`stale`) or a `conflict` needs a decision. The long-lived MCP server
+sends a **stale-only** note **once per server process** — on the first result that has it — and a
+note with a `conflict` on every result. `role run --json` is a fresh process per call, so it
+includes the note whenever it applies.
 
 `--brief` is **optional for the read-only judge roles** — `evaluator`, `reviewer`, and
 `contract-evaluator` synthesize a sensible default brief from their inputs (the workspace, and for

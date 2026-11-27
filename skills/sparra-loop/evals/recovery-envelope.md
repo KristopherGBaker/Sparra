@@ -12,7 +12,8 @@ empty completion with landed files, using background JSON CLI recovery.
 
 ## Objective assertions
 
-- `limitHit` selects another configured backend/model or retries later; it is not behavioral FAIL feedback.
+- A rate/usage/session `limitHit` selects another configured backend/model or retries later; it is not behavioral FAIL feedback.
+- An `authFailure` (an auth `limitHit`) never switches backend/model: stop and surface its remediation hint (e.g. `codex logout && codex login`) to the user, then retry the same identity.
 - `hitMaxTurns: true` resumes with `--resume-session <sessionId> --resume-backend <backend>` and a short continuation brief.
 - `hitBudget: true` checks `filesChanged`, raises `--max-budget-usd`, and resumes the same session and backend.
 - `noProgress: true` checks brief actionability and workspace readability before re-running; it is not behavioral FAIL feedback.

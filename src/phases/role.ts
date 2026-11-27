@@ -99,8 +99,15 @@ async function runRoleCommand(
     const e = res.endReason;
     detail(`session ended: ${[e.terminalReason && `terminal_reason=${e.terminalReason}`, e.stopReason && `stop_reason=${e.stopReason}`, e.refused && "refused", e.permissionDenials && `${e.permissionDenials} tool call(s) refused by the permission layer (a report saying "the user stopped/rejected" means these — nobody stopped the session)`].filter(Boolean).join(", ")}`);
   }
+  if (res.authFailure)
+    warn(`authFailure: ${res.authFailure.backend}/${res.authFailure.model ?? "?"} — ${res.authFailure.hint} (no fallback was attempted)`);
   if (res.hitBudget) warn(`hitBudget: true — stopped on the per-call budget cap; resume sessionId=${res.sessionId} (backend=${res.backend})`);
-  (res.ok ? ok : warn)(`role-run ${res.ok ? "ok" : "not ok"} — ${res.tokens} tokens` + (res.costUsd ? `, $${res.costUsd.toFixed(3)}` : ""));
+  if (res.budgetExceeded) warn(`budgetExceeded: true — this run's own spend reached the per-call budget cap`);
+  (res.ok ? ok : warn)(
+    `role-run ${res.ok ? "ok" : "not ok"} — ${res.tokens} tokens` +
+      (res.costUsd ? `, $${res.costUsd.toFixed(3)}` : "") +
+      (res.sessionCostUsd ? ` (resumed session total $${res.sessionCostUsd.toFixed(3)})` : "")
+  );
   return res;
 }
 

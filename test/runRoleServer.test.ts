@@ -1,5 +1,18 @@
-import { describe, it, expect } from "vitest";
-import { buildRunRolePayload, toRunRoleRequest, type RunRolePayload } from "../src/mcp/runRoleServer.ts";
+import { describe, it, expect, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  buildRunRolePayload,
+  createPromptDriftGate,
+  createRunRoleHandler,
+  handleRunRole,
+  toRunRoleRequest,
+  type RunRolePayload,
+} from "../src/mcp/runRoleServer.ts";
+import { Paths } from "../src/paths.ts";
+import { defaultConfig } from "../src/config.ts";
+import type { PromptState } from "../src/prompts.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RoleRunResult } from "../src/build/roleRun.ts";
 
@@ -65,6 +78,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       emptyCompletion: true, filesChanged: true, hitBudget: true, unitWorktree: true,
       fallbackFrom: true, sameModelGrade: true, verifyGateWarning: true, remapCount: true,
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true, endReason: true,
+      authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -79,17 +93,21 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       critiquePath: "/p/.sparra/critiques/role-run-contract-evaluator-x.critique.md",
       wipGapWarning: "unit worktree \"u1\" was branched from HEAD…",
       endReason: { terminalReason: "completed", stopReason: "end_turn", permissionDenials: 2 },
+      authFailure: { backend: "codex", model: "gpt-complete", hint: "run `codex logout && codex login`" },
+      sessionCostUsd: 15.06, sessionTokens: 4321, budgetExceeded: true,
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
       "costUsd", "tokens", "errors", "limitHit", "noProgress", "hitMaxTurns", "emptyCompletion",
       "filesChanged", "hitBudget", "unitWorktree", "fallbackFrom", "verifyGateWarning", "remapCount",
       "degraded", "deniedInputs", "critiquePath", "wipGapWarning", "endReason",
+      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
+      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -568,5 +586,96 @@ describe("runnerVersion — which Sparra code answered", () => {
   it("carries no project information — it describes the runner, not the graded tree", () => {
     const p = buildRunRolePayload(baseResult({}), 80);
     expect(p.runnerVersion).not.toContain("/"); // never a path
+  });
+});
+
+// simp-f1 #3: a long /sparra-loop session got the SAME stale-only promptDrift note on every run_role
+// result. One server instance (one process) now sends it once; a conflict is always sent.
+describe("run_role handler — stale-only promptDrift once per server instance", () => {
+  type DriftRows = Array<{ role: string; state: PromptState }>;
+  const STALE: DriftRows = [{ role: "generator", state: "stale" }, { role: "evaluator", state: "same" }];
+  const CONFLICT: DriftRows = [{ role: "generator", state: "stale" }, { role: "reviewer", state: "conflict" }];
+
+  function fakeCtx(dir: string): Ctx {
+    return { root: dir, paths: new Paths(dir), config: defaultConfig() } as unknown as Ctx;
+  }
+
+  function instance(drift: () => DriftRows) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-drift-"));
+    const ctx = fakeCtx(dir);
+    const runRoleFn = vi.fn(async () => baseResult({}));
+    const handler = createRunRoleHandler(dir, {
+      loadCtxFn: (async () => ctx) as never,
+      autoProbeFn: async () => {},
+      runRoleFn: runRoleFn as never,
+      promptDriftFn: (async () => drift()) as never,
+    });
+    const call = async (): Promise<RunRolePayload> => {
+      const res = await handler({ roleKind: "generator", brief: "build" });
+      expect(res.isError).toBeUndefined();
+      return JSON.parse(res.content[0]!.text) as RunRolePayload;
+    };
+    return { dir, call, runRoleFn };
+  }
+
+  it("three stale-only calls: only the FIRST payload carries promptDrift", async () => {
+    const s = instance(() => STALE);
+    const payloads = [await s.call(), await s.call(), await s.call()];
+    expect(s.runRoleFn).toHaveBeenCalledTimes(3); // each went through the handler
+    expect(payloads[0]!.promptDrift).toMatchObject({ stale: ["generator"], conflict: [] });
+    expect(payloads[0]!.promptDrift!.note).toContain("sparra prompts sync");
+    expect("promptDrift" in payloads[1]!).toBe(false);
+    expect("promptDrift" in payloads[2]!).toBe(false);
+    fs.rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  it("a drift with a non-empty conflict is included EVERY time (and doesn't use up the stale note)", async () => {
+    let rows = CONFLICT;
+    const s = instance(() => rows);
+    for (let i = 0; i < 3; i++) expect((await s.call()).promptDrift).toMatchObject({ conflict: ["reviewer"] });
+    rows = STALE; // conflict resolved, the stale note remains: the first stale-only result still gets it
+    expect((await s.call()).promptDrift).toMatchObject({ stale: ["generator"], conflict: [] });
+    expect("promptDrift" in (await s.call())).toBe(false);
+    rows = CONFLICT;
+    expect((await s.call()).promptDrift).toMatchObject({ conflict: ["reviewer"] });
+    fs.rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  it("a FRESH server instance includes the stale note again on its first call", async () => {
+    const a = instance(() => STALE);
+    await a.call();
+    expect("promptDrift" in (await a.call())).toBe(false);
+    const b = instance(() => STALE);
+    expect((await b.call()).promptDrift).toMatchObject({ stale: ["generator"] });
+    expect("promptDrift" in (await b.call())).toBe(false);
+    for (const d of [a.dir, b.dir]) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  it("handleRunRole without a gate (the bare handler) keeps sending every actionable note", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-drift-"));
+    const ctx = fakeCtx(dir);
+    const deps = {
+      loadCtxFn: (async () => ctx) as never,
+      autoProbeFn: async () => {},
+      runRoleFn: (async () => baseResult({})) as never,
+      promptDriftFn: (async () => STALE) as never,
+    };
+    for (let i = 0; i < 2; i++) {
+      const res = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, deps);
+      expect(JSON.parse(res.content[0]!.text).promptDrift).toMatchObject({ stale: ["generator"] });
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the gate itself: null passes through, stale once, conflict always", () => {
+    const g = createPromptDriftGate();
+    const stale = { stale: ["a"], conflict: [], note: "n" };
+    const conflict = { stale: [], conflict: ["b"], note: "c" };
+    expect(g.pass(null)).toBeNull();
+    expect(g.pass(stale)).toBe(stale);
+    expect(g.pass(stale)).toBeNull();
+    expect(g.pass(conflict)).toBe(conflict);
+    expect(g.pass(conflict)).toBe(conflict);
+    expect(g.pass({ stale: ["z"], conflict: [], note: "other" })).toBeNull(); // at most once per process
   });
 });

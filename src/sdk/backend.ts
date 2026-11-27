@@ -49,6 +49,26 @@ export interface BackendCapabilities {
   skills: boolean;
   /** What cost figure the backend reports. */
   cost: "usd" | "tokens" | "none";
+  /**
+   * The cost/token figures of a RESUMED session are the session's running total, not this run's own
+   * spend. True for Claude (the Agent SDK's `total_cost_usd`/`modelUsage`: "a resumed or forked
+   * session continues from the total its transcript saved"); absent/false for a backend that reports
+   * per-run usage (Codex's `turn.completed.usage` describes the turn). The role runner subtracts the
+   * session's prior total (`src/build/sessionCost.ts`) so `costUsd` is always this run's spend.
+   */
+  cumulativeUsageOnResume?: boolean;
+}
+
+/**
+ * The remediation line for an `auth` limit, per backend. An expired login does not fix itself and a
+ * fallback to another model would only hide it, so the role runner and the build loop stop on it and
+ * print this instead. Holdout-safe (a fixed string per backend id).
+ */
+export function authRemediationHint(backend: string): string {
+  if (backend === "codex") return "the Codex login has expired or is missing: run `codex logout && codex login`, then re-run";
+  if (backend === "claude")
+    return "the Claude login has expired or is missing: re-authenticate Claude Code (`claude` then `/login`) or check `ANTHROPIC_API_KEY`, then re-run";
+  return `the ${backend} backend rejected its credentials: re-authenticate it, then re-run`;
 }
 
 /**
@@ -59,7 +79,9 @@ export interface BackendCapabilities {
  *   session → the session itself was limited/closed by the provider
  *   auth    → an authentication/transport failure (401 / missing bearer / not logged in). NOT
  *             a behavioral FAIL — the session never ran, so it's treated as a limit (pause-and-
- *             retry / fall back) rather than a 0-score verdict that would pollute calibration.
+ *             retry on the SAME backend) rather than a 0-score verdict that would pollute
+ *             calibration. Never a reason to fall back to another backend/model: an expired login
+ *             doesn't fix itself, and switching models hides it (see `authRemediationHint`).
  * `resetAt` is epoch-ms when the window reopens, when the backend tells us (Claude does for
  * plan limits); absent → the loop falls back to fixed-interval polling.
  */
