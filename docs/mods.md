@@ -25,15 +25,33 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 ## `sparra-loop-guard`: the safety wall
 
 - **Host holdout wall.**
-  - Denies `Read` and `Edit` of `HOLDOUT.md` and `HOLDOUT.frozen.md`, and of anything under a
-    `role-run-evaluator-*` trace dir. The run_role envelope leaves out evaluator `traceDir`s, so the
-    mod walls them by that name pattern.
+  - Denies `Read` and `Edit` of `HOLDOUT.md` and `HOLDOUT.frozen.md` (any case), and of anything
+    under a `traces/role-run-evaluator-*` trace dir. The run_role envelope leaves out evaluator
+    `traceDir`s, so the mod walls them by that path pattern.
+  - Only a dir under `traces/` counts as an evaluator trace. The redacted verdict the conductor
+    consumes, `.sparra/verdicts/role-run-evaluator-<stamp>.verdict.md`, is readable and searchable.
+  - A holdout file is matched by its whole basename. A brief or contract whose name merely contains
+    "holdout" (`.sparra/briefs/sec-b-holdout.md`, `sec-b-holdout.contract.md`) is an ordinary file.
   - The check resolves the real path, so a symlink with an innocent name is still caught.
-  - **Bash is best effort:** it denies commands that name a holdout file, and recursive searches or
-    `cat`/`head`/`tail` of `.sparra/` or `.sparra/frozen/` as a whole.
+  - `Grep` rooted at a holdout file or a trace dir, or a symlink to either, is denied. A `Grep` over a
+    dir that holds a holdout gets `!**/HOLDOUT*.md` as its glob, and a glob that would match a holdout
+    is denied. `Glob` is denied when it is rooted at a holdout or trace dir, or when its pattern names
+    one.
+  - **Bash is best effort:** it denies commands that name a holdout file, commands that touch a
+    `traces/role-run-evaluator-*` path, and recursive searches or `cat`/`head`/`tail`/`less` of
+    `.sparra/` or `.sparra/frozen/` as a whole, or of any file under `.sparra/frozen/` except
+    `PLAN.frozen.md` and `CODEBASE_MAP.frozen.md`.
+    - The sweep check looks at one pipeline segment at a time, so `git log … | tail -1` next to a
+      `.sparra/` path elsewhere in the command is fine. A `.sparra` listing piped into `xargs` is
+      still a sweep.
+    - Prose is ignored: the message of `git commit -m/--message`, and the body of a heredoc fed to
+      `git`/`gh` (`git commit -F - <<'EOF'`), or written by `cat`/`tee` to a file. A body is still
+      checked when it could run: an unquoted delimiter with `$(…)` or backticks in the body, a body
+      piped onward or fed to anything else (`bash <<EOF`, `python - <<EOF`), or a written file on a
+      line that also runs code. `git commit -F <file>` reads that file, so its path is still checked.
   - Passing the path to Sparra (`--holdout <path>`, `"holdoutPath"`) is allowed.
-  - Write is allowed, so you can author a holdout without reading it back; write it with the Write
-    tool, not a shell heredoc.
+  - Write is allowed, so you can author a holdout without reading it back. Write it with the Write
+    tool: a shell command that names the holdout's path is still denied.
   - `/sparra-guard wall off` lifts the wall for the session.
 - **Independence alarm.**
   - Fires on an evaluator result (MCP `run_role`, or `sparra role run|eval … --json` through Bash)
@@ -54,12 +72,30 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Under-scheduling tripwire.**
   - Units are learned from `sparra-role` launch prompts (`unitWorktree`, the contract path, `U<n>`)
     and from `run_role` arguments.
-  - A unit is *accepted* after an evaluator PASS that is not a same-model grade.
+  - One unit has one key, whichever name it shows up under:
+    - `u<N>` names key on `U<N>` (`u3-best-round` is `U3`);
+    - other names key on their brief/contract stem: `.sparra/briefs/sec-b-holdout.md`,
+      `sec-b-holdout.contract(.md)` and `sec-b-holdout.md` are all `sec-b-holdout`;
+    - a worktree name that is a dash-prefix of exactly one known brief/contract stem is that unit
+      (`sec-b` is `sec-b-holdout`), while `sec-c` or `simp-e1` vs `simp-e2-loops` stay distinct.
+  - A unit is *accepted* (finished) after any of these:
+    - an evaluator PASS that is not a same-model grade;
+    - tearing its worktree down: `git worktree remove`, the MCP `remove_unit_worktree`, or
+      `sparra role rm-worktree --name <U>` (also via `node bin/sparra.mjs` or `npm run sparra --`);
+    - `sparra worktree prune --merged … --yes`, for each unit its output reports as removed (a dry
+      run without `--yes`, and units it keeps, stay open);
+    - deleting its `sparra/<U>` branch;
+    - a `git merge` (or `--ff-only` fast-forward) of `sparra/<U>` that succeeds. A merge that
+      conflicts or fails leaves the unit open.
   - When one conductor step launches a single worker while other known units are idle (no worker in
     flight, not accepted), that launch's result gets a note: launch them now in ONE message, or say
     why not.
   - A turn that ends that way also gets a toast.
-  - `/sparra-units list|done U3|reopen U3|forget U3|reset` corrects the bookkeeping.
+  - **Parallelism cap:** `/sparra-units max <N>` declares a deliberate limit. While N or more workers
+    are in flight, the tripwire stays silent. `/sparra-units max` alone shows the current value, and
+    `/sparra-units max off` clears it. The default is unlimited, so the tripwire fires as before. A
+    new session or `/sparra-units reset` clears the cap.
+  - `/sparra-units list|done U3|reopen U3|forget U3|max [N|off]|reset` corrects the bookkeeping.
 - **Git guard.**
   - **Always refused:** `git checkout --ours/--theirs`, which drops the auto-merged regions of a
     conflicted file, and switching a worktree to main.

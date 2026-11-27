@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Skills for driving and debugging Sparra \u2014 the autonomous build harness.",
-    "version": "2026.11.27.7"
+    "version": "2026.11.27.8"
   },
   "plugins": [
     {
@@ -24,7 +24,7 @@
     },
     {
       "name": "sparra-loop-guard",
-      "description": "Claude Code mod for /sparra-loop: host-side holdout wall (Read/Edit/Bash), same-model-grade alarm on run_role results, and a live role-run band above the prompt.",
+      "description": "Claude Code mod for /sparra-loop: host-side holdout wall (Read/Edit/Grep/Glob/Bash), same-model-grade alarm on run_role results, and a live role-run band above the prompt.",
       "source": "./mods/sparra-loop-guard"
     },
     {

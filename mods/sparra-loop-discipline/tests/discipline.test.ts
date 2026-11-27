@@ -1,7 +1,20 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { finishedUnitsOf, idleUnits, judgeGit, lintBrief, lintKindOf, unitKey, unitOf } from '../hooks/register'
+import {
+  canonUnit,
+  finishedUnitsOf,
+  idleUnits,
+  judgeGit,
+  lintBrief,
+  lintKindOf,
+  mergedUnitsOf,
+  prunedUnitsOf,
+  prunesMerged,
+  rmWorktreeUnitsOf,
+  unitKey,
+  unitOf,
+} from '../hooks/register'
 
 const RUN_ROLE = 'mcp__sparra-run__run_role'
 const why = (r: { deny?: string; isError?: boolean; text?: string }) => r.deny ?? (r.isError ? r.text : undefined)
@@ -35,6 +48,37 @@ describe('pure', () => {
       .toEqual(['design-review-3', 'design-review-3'])
     expect(finishedUnitsOf('git -C /p worktree remove --force /p-unit-u4-x/')).toEqual(['u4-x'])
     expect(finishedUnitsOf('git branch -d feature/x && git worktree list')).toEqual([])
+  })
+
+  test('sparra teardown and merge commands name the units they finish', () => {
+    expect(rmWorktreeUnitsOf('node bin/sparra.mjs role rm-worktree --name sec-b')).toEqual(['sec-b'])
+    expect(rmWorktreeUnitsOf('sparra role rm-worktree --name sec-b --force')).toEqual(['sec-b'])
+    expect(rmWorktreeUnitsOf('cd /p && npm run sparra -- role rm-worktree --name=sec-b')).toEqual(['sec-b'])
+    expect(rmWorktreeUnitsOf('sparra role run generator --unit-worktree sec-b --json')).toEqual([])
+    expect(rmWorktreeUnitsOf('echo sparra role rm-worktree --name sec-b')).toEqual([])
+    expect(prunesMerged('sparra worktree prune --merged --yes')).toBe(true)
+    expect(prunesMerged('node bin/sparra.mjs worktree prune --merged --into main --yes')).toBe(true)
+    expect(prunesMerged('sparra worktree prune --merged')).toBe(false) // a dry run removes nothing
+    expect(prunedUnitsOf('\x1b[32m✓\x1b[0m removed sec-b\n  keep sec-c: not merged\n  would remove sec-d\n⚠ could not remove sec-e: dirty'))
+      .toEqual(['sec-b'])
+    expect(mergedUnitsOf('git merge --ff-only sparra/sec-b')).toEqual(['sec-b'])
+    expect(mergedUnitsOf("git merge --no-ff -m 'land' sparra/sec-b && npm test")).toEqual(['sec-b'])
+    expect(mergedUnitsOf('git merge --abort')).toEqual([])
+    expect(mergedUnitsOf('git log sparra/sec-b')).toEqual([])
+  })
+
+  test('canonUnit: one key per unit across brief, contract and worktree names', () => {
+    const stems = ['sec-b-holdout', 'simp-e2-loops']
+    const keys = ['sec-b', 'sec-b-holdout', 'sec-b-holdout.contract', 'sec-b-holdout.md', '.sparra/contracts/sec-b-holdout.contract.md', '.sparra/briefs/sec-b-holdout.md']
+      .map(n => canonUnit(n, stems))
+    expect(keys).toEqual(Array(6).fill('sec-b-holdout'))
+    expect(canonUnit('sec-c', stems)).toBe('sec-c')
+    expect(canonUnit('simp-e1', stems)).toBe('simp-e1')
+    expect(canonUnit('simp-e2', stems)).toBe('simp-e2-loops')
+    expect(canonUnit('sec-b', ['sec-b-holdout', 'sec-b-other'])).toBe('sec-b') // ambiguous: stays its own
+    expect(canonUnit('u7-refute.contract.md', ['u7-x'])).toBe('U7')
+    expect(canonUnit('u3-best-round')).toBe('U3')
+    expect(canonUnit('U3')).toBe(unitKey('u3'))
   })
 
   test('judgeGit: always-deny cases', () => {
@@ -121,6 +165,107 @@ describe('tripwire', () => {
     await $.tool.call({ tool: 'mcp__sparra-run__remove_unit_worktree', name: 'composer-commands' })
     const r = await $.tool.call({ tool: 'Agent', description: 'craft-lint gen', prompt: 'unitWorktree: craft-lint', subagent_type: 'sparra:sparra-role' })
     expect(r.context ?? []).toEqual([])
+  })
+
+  for (const cmd of [
+    'node bin/sparra.mjs role rm-worktree --name sec-b',
+    'sparra role rm-worktree --name sec-b',
+    'git merge --ff-only sparra/sec-b',
+    'git merge sparra/sec-b',
+  ])
+    test(`\`${cmd}\` marks the unit done`, async ($, on) => {
+      base(on)
+      on('tool.call', (_$, e) => ({
+        result: { content: [] },
+        text: (e as { tool?: string }).tool === 'Bash' ? 'Updating 1a2b..3c4d\nFast-forward' : 'ok',
+      }))
+      await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-b' })
+      await $.tool.call({ tool: 'Bash', command: cmd })
+      const r = await $.tool.call({ tool: 'Agent', description: 'sec-d gen', prompt: 'unitWorktree: sec-d', subagent_type: 'sparra:sparra-role' })
+      expect(r.context ?? []).toEqual([])
+    })
+
+  test('a failed git merge leaves the unit idle', async ($, on) => {
+    base(on)
+    on('tool.call', (_$, e) => ({
+      result: { content: [] },
+      text:
+        (e as { tool?: string }).tool === 'Bash'
+          ? 'CONFLICT (content): Merge conflict in src/a.ts\nAutomatic merge failed; fix conflicts and then commit the result.'
+          : 'ok',
+    }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-b' })
+    await $.tool.call({ tool: 'Bash', command: 'git merge sparra/sec-b' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'sec-d gen', prompt: 'unitWorktree: sec-d', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/tripwire .*sec-b/)
+  })
+
+  test('`sparra worktree prune --merged --yes` marks only the units it removed', async ($, on) => {
+    base(on)
+    on('tool.call', (_$, e) => ({
+      result: { content: [] },
+      text: (e as { tool?: string }).tool === 'Bash' ? '✓ removed sec-b\n  keep sec-c: branch sparra/sec-c is not merged' : 'ok',
+    }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-b' })
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-c' })
+    await $.tool.call({ tool: 'Bash', command: 'sparra worktree prune --merged --yes' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'sec-d gen', prompt: 'unitWorktree: sec-d', subagent_type: 'sparra:sparra-role' })
+    const note = (r.context ?? []).join('\n')
+    expect(note).toMatch(/tripwire .*sec-c/)
+    expect(note).not.toMatch(/sec-b/)
+  })
+
+  test('a brief, its contract and its shorter worktree name are one unit', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-b' })
+    await $.tool.call({
+      tool: RUN_ROLE,
+      roleKind: 'evaluator',
+      contractPath: '.sparra/contracts/sec-b-holdout.contract.md',
+      briefPath: '.sparra/briefs/sec-b-holdout.md',
+    })
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'sec-c' })
+    const list = (await $.command.run({ command: 'sparra-units', args: 'list' } as never)) as { text?: string }
+    expect(list.text).toBe('sparra units:\n  sec-b-holdout: idle\n  sec-c: idle')
+    await $.tool.call({ tool: 'Bash', command: 'sparra role rm-worktree --name sec-b' })
+    const after = (await $.command.run({ command: 'sparra-units', args: 'list' } as never)) as { text?: string }
+    expect(after.text).toMatch(/sec-b-holdout: accepted/)
+    expect(after.text).toMatch(/sec-c: idle/)
+  })
+
+  test('/sparra-units max 1: one worker in flight is not under-scheduling', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: '{"roleKind":"generator","ok":true}' }))
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u2-deps' })
+    const set = (await $.command.run({ command: 'sparra-units', args: 'max 1' } as never)) as { text?: string }
+    expect(set.text).toMatch(/max in flight: 1\b/)
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    expect(r.context ?? []).toEqual([])
+    const shown = (await $.command.run({ command: 'sparra-units', args: 'max' } as never)) as { text?: string }
+    expect(shown.text).toMatch(/max in flight: 1\b/)
+    await $.command.run({ command: 'sparra-units', args: 'reset' } as never)
+    const cleared = (await $.command.run({ command: 'sparra-units', args: 'max' } as never)) as { text?: string }
+    expect(cleared.text).toMatch(/unlimited/)
+  })
+
+  test('a cap above the in-flight count still fires the tripwire', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: '{"roleKind":"generator","ok":true}' }))
+    await $.command.run({ command: 'sparra-units', args: 'max 2' } as never)
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u2-deps' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/under-scheduling tripwire .*U2/)
+  })
+
+  test('/sparra-units reset clears a cap, so the tripwire fires again', async ($, on) => {
+    base(on)
+    on('tool.call', () => ({ result: { content: [] }, text: '{"roleKind":"generator","ok":true}' }))
+    await $.command.run({ command: 'sparra-units', args: 'max 1' } as never)
+    await $.command.run({ command: 'sparra-units', args: 'reset' } as never)
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u2-deps' })
+    const r = await $.tool.call({ tool: 'Agent', description: 'U1 gen', prompt: 'unitWorktree: u1-build', subagent_type: 'sparra:sparra-role' })
+    expect((r.context ?? []).join('\n')).toMatch(/under-scheduling tripwire .*U2/)
   })
 
   test('a same-model PASS does not count as accepted', async ($, on) => {

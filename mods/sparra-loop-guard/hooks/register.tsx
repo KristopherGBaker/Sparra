@@ -7,7 +7,8 @@ import type { RoleRun } from '../types'
 //
 // 1. Holdout wall: the conductor (and its sparra-role workers) never read
 //    HOLDOUT.md / HOLDOUT.frozen.md or an evaluator's trace dir
-//    (`role-run-evaluator-*`). Sparra's
+//    (`traces/role-run-evaluator-*`; the redacted `verdicts/role-run-evaluator-*.verdict.md`
+//    is what the conductor consumes, so it stays readable). Sparra's
 //    runner enforces this for ROLE sessions; the skill only asks the HOST to
 //    behave. This makes the host side code, not prose. Bash is best-effort.
 // 2. Independence alarm: a run_role evaluator result with sameModelGrade /
@@ -29,7 +30,8 @@ const BUDGET_WARN = 0.8
 // ---------------------------------------------------------------- holdout wall
 
 const HOLDOUT_BASENAME = /^holdout(\.frozen)?\.md$/i
-const HOLDOUT_MENTION = /holdout(\.frozen)?\.md/i
+/** A holdout NAME in a command: a whole basename, not a word inside another file's (`sec-b-holdout.md`). */
+const HOLDOUT_MENTION = /(^|[^\w.-])holdout(\.frozen)?\.md(?![\w.-])/i
 
 export const basename = (p: string) => p.replace(/\/+$/, '').split('/').pop() ?? ''
 export const isHoldoutName = (p: string) => HOLDOUT_BASENAME.test(basename(p))
@@ -72,17 +74,144 @@ export const stripHoldoutArgs = (cmd: string) =>
 /** Recursive search / glob-dump operands that sweep a holdout-bearing dir whole. */
 const SWEEP_TOOL = /(^|[;&|(\s])(rg|ag|ack|grep\s+-[a-zA-Z]*[rR]|cat|head|tail|less|more|bat)\b/
 const SWEEP_OPERAND = /(^|\s|=|['"])(\S*\/)?\.sparra(\/frozen)?\/?(\*\S*)?(['"]|\s|$)/
+/** Any file under `.sparra/frozen/` but the two non-holdout frozen copies Sparra writes there. */
+const FROZEN_OPERAND = /(^|\s|=|['"])(\S*\/)?\.sparra\/frozen\/(?!(?:PLAN|CODEBASE_MAP)\.frozen\.md(?:['"]|\s|$))\S/
 
-/** Evaluator traces are holdout-bearing (Sparra omits their traceDir from the envelope). */
-const EVAL_TRACE = /(^|\/)role-run-evaluator-[^/\s]*/
+/**
+ * Evaluator traces are holdout-bearing (Sparra omits their traceDir from the envelope). Only a dir
+ * under `traces/` is one: `verdicts/role-run-evaluator-<stamp>.verdict.md` is the REDACTED verdict.
+ */
+const EVAL_TRACE = /(^|\/)traces\/role-run-evaluator-[^/\s]*/i
+
+/** Shell quoting and escapes removed, so `"HOLD"OUT.md` and `.sparra/'*'` read as the shell sees them. */
+const unquote = (c: string) => c.replace(/\\(.)/g, '$1').replace(/["'`]/g, '')
+
+/** `&&` / `||` / `;` / newline lists, each split into its `|` pipeline segments. */
+const pipelines = (c: string) =>
+  c.split(/&&|\|\||;|\n/).map(l => l.split('|').map(s => s.trim()).filter(Boolean)).filter(p => p.length)
+
+/** Command words that EXECUTE what they are fed (a heredoc body, a file written a moment ago). */
+const EXECUTORS = /^(?:sh|bash|zsh|dash|ksh|fish|source|eval|exec|xargs|env|sudo|python[\d.]*|node|deno|bun|tsx|ruby|perl|php|lua|osascript|awk|gawk|sed|make|npm|npx)$/
+
+/** The first word of each simple command, past `VAR=value` assignments. */
+const commandWords = (c: string) =>
+  c
+    .split(/&&|\|\||;|\||\n|\$\(|[(`]/)
+    .map(s => s.trim().replace(/^(?:\w+=\S*\s+)*/, '').split(/\s+/)[0] ?? '')
+    .filter(Boolean)
+
+const runsCode = (c: string) => commandWords(c).some(w => EXECUTORS.test(w) || w.includes('/'))
+
+const HEREDOC = /(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][\w.-]*))/g
+
+/**
+ * Drop heredoc bodies that are DATA (a commit message, a PR body, a file being written), so prose
+ * in them is not read as a command. A body stays when it could run: its delimiter is unquoted and
+ * the body holds `$(…)` or backticks, its command is not a data sink (`git`/`gh` stdin, or
+ * `cat`/`tee` not piped onward), or the line runs code at all (`bash`, `python`, `./x.sh`, …).
+ */
+export function stripHeredocs(cmd: string): string {
+  const lines = cmd.split('\n')
+  const docs: { start: number; end: number; data: boolean; file: boolean }[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? ''
+    let j = i + 1
+    for (const op of line.matchAll(HEREDOC)) {
+      const delim = op[2] ?? op[3] ?? op[4] ?? ''
+      const start = j
+      while (j < lines.length && (op[1] === '-' ? (lines[j] ?? '').replace(/^\t+/, '') : lines[j]) !== delim) j++
+      const before = line.slice(0, op.index).split(/&&|\|\||;|\||\$\(|\(/).pop() ?? ''
+      const owner = before.trim().replace(/^(?:\w+=\S*\s+)*/, '').split(/\s+/)[0] ?? ''
+      const piped = /(^|[^|])\|(?!\|)/.test(line.slice((op.index ?? 0) + op[0].length))
+      const literal = op[2] !== undefined || op[3] !== undefined || op[0].includes('\\')
+      const body = lines.slice(start, j).join('\n')
+      const file = (owner === 'cat' || owner === 'tee') && !piped
+      const data = (owner === 'git' || owner === 'gh' || file) && (literal || !/\$\(|`/.test(body))
+      docs.push({ start, end: j, data, file })
+      j += 1
+    }
+    if (j > i + 1) i = j - 1
+  }
+  if (!docs.length) return cmd
+  const inBody = (n: number) => docs.some(d => n >= d.start && n < d.end)
+  // A body written to a file is data only if nothing on the line could run that file.
+  const execs = runsCode(lines.filter((_, n) => !inBody(n)).join('\n'))
+  const strip = docs.filter(d => d.data && !(d.file && execs))
+  return lines.filter((_, n) => !strip.some(d => n >= d.start && n < d.end)).join('\n')
+}
+
+/** End of the shell word starting at `i` (quotes and backslash escapes respected). */
+function wordEnd(s: string, i: number): number {
+  let q: string | undefined
+  for (; i < s.length; i++) {
+    const ch = s[i]
+    if (q) {
+      if (ch === q) q = undefined
+      else if (ch === '\\' && q === '"') i++
+    } else if (ch === '"' || ch === "'") q = ch
+    else if (ch === '\\') i++
+    else if (/[\s;&|()]/.test(ch ?? '')) break
+  }
+  return i
+}
+
+/** A message is prose unless the shell would run something inside it (`$(…)`, backticks, `<(…)`). */
+const inert = (msg: string) => !/\$\(|`|<\(/.test(msg.replace(/'[^']*'/g, ''))
+
+/**
+ * Replace the message of `git commit -m|--message …` with `<msg>`, so prose in it is not read as a
+ * command. `-F <file>` is kept: it READS that file into the commit.
+ */
+export function stripCommitMessages(cmd: string): string {
+  let out = ''
+  let last = 0
+  for (const m of cmd.matchAll(/\bgit\s+(?:-[Cc]\s+\S+\s+)*commit\b/g)) {
+    if ((m.index ?? 0) < last) continue
+    let i = (m.index ?? 0) + m[0].length
+    out += cmd.slice(last, i)
+    let takeNext = false
+    while (i < cmd.length) {
+      const ws = /^[ \t]*/.exec(cmd.slice(i))?.[0] ?? ''
+      out += ws
+      i += ws.length
+      if (i >= cmd.length || /[;&|()\n]/.test(cmd[i] ?? '')) break
+      const end = wordEnd(cmd, i)
+      const word = cmd.slice(i, end)
+      const attached = /^(-[a-zA-Z]*m|--message=)(.+)$/s.exec(word)
+      if (takeNext) out += inert(word) ? '<msg>' : word
+      else if (attached?.[1] && attached[2] && /^-[a-zA-Z]*m$|^--message=$/.test(attached[1]))
+        out += inert(attached[2]) ? `${attached[1]}<msg>` : word
+      else out += word
+      takeNext = !takeNext && /^(-[a-zA-Z]*m|--message)$/.test(word)
+      i = end
+    }
+    last = i
+  }
+  return out + cmd.slice(last)
+}
+
+/** A sweep only when the `.sparra` operand sits in the SAME segment as the reading tool (or feeds `xargs`). */
+function sweepsSparra(c: string): boolean {
+  const hit = (s: string) => SWEEP_OPERAND.test(s) || FROZEN_OPERAND.test(s)
+  return pipelines(c).some(p =>
+    p.some((s, i) => hit(s) && (SWEEP_TOOL.test(s) || p.slice(i + 1).some(n => /^xargs\b/.test(n)))),
+  )
+}
 
 export function bashHoldoutReason(cmd: string): string | undefined {
-  const c = stripHoldoutArgs(cmd)
+  const c = unquote(stripCommitMessages(stripHeredocs(stripHoldoutArgs(cmd))))
   if (HOLDOUT_MENTION.test(c)) return 'the command names a holdout file'
-  if (SWEEP_TOOL.test(c) && SWEEP_OPERAND.test(c))
-    return 'the command sweeps `.sparra/` (or `.sparra/frozen/`) whole, which holds the holdout — target a subdir such as `.sparra/verdicts/`'
+  if (sweepsSparra(c))
+    return 'the command sweeps `.sparra/` or `.sparra/frozen/` whole (or reads a file under `.sparra/frozen/`), which holds the holdout — target a subdir such as `.sparra/verdicts/`'
   // A path into the trace, not prose that names the pattern (docs, commit messages).
-  if (/traces\/role-run-evaluator-/.test(c)) return 'the command touches an evaluator trace dir'
+  if (/traces\/role-run-evaluator-/i.test(c)) return 'the command touches an evaluator trace dir'
+  return undefined
+}
+
+/** A Glob that names a holdout file or an evaluator trace dir outright (a broad `**\/*.md` only lists names). */
+export function globPatternReason(pattern: string): string | undefined {
+  if (pattern.split('/').some(seg => HOLDOUT_BASENAME.test(seg))) return `the pattern ${pattern} names a holdout file`
+  if (EVAL_TRACE.test(pattern)) return `the pattern ${pattern} reaches into an evaluator trace dir`
   return undefined
 }
 
@@ -411,13 +540,22 @@ export const register: Register = on => {
     return why ? deny(why) : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${PLUGIN}: its guard failed.` }))
 
-  // Grep is not a built-in tool on every build; match it by name when present.
+  // Grep and Glob are not built-in tools on every build; match them by name when present
+  // (one matcher-less hook — the validator forbids registering two).
   on('tool.call', async ($, e, next) => {
-    if (((e as { tool?: string }).tool) !== 'Grep' || !(await wallOn($))) return next(e)
-    const g = await grepGuard($, e as unknown as Record<string, unknown>)
-    if (g.kind === 'deny') return deny(g.why)
-    if (g.kind === 'rewrite') return next({ ...e, glob: g.glob } as typeof e)
-    return next(e)
+    const tool = (e as { tool?: string }).tool
+    if ((tool !== 'Grep' && tool !== 'Glob') || !(await wallOn($))) return next(e)
+    if (tool === 'Grep') {
+      const g = await grepGuard($, e as unknown as Record<string, unknown>)
+      if (g.kind === 'deny') return deny(g.why)
+      if (g.kind === 'rewrite') return next({ ...e, glob: g.glob } as typeof e)
+      return next(e)
+    }
+    // Glob lists names only, so it is refused only when rooted at (or naming) a holdout / trace.
+    const g = e as unknown as Record<string, unknown>
+    const root = joinPath(await $.session.cwd(), str(g.path) ?? '.')
+    const why = (await fileReason($, root)) ?? globPatternReason(str(g.pattern) ?? '')
+    return why ? deny(why) : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${PLUGIN}: its guard failed.` }))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {

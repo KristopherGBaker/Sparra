@@ -27,7 +27,12 @@ The MCP server is persistent and may retain pre-edit Sparra code. When modifying
 exercise current code through the fresh-process CLI path unless the server has restarted.
 
 Optional host mods (`make install-mods`; see `docs/mods.md` in the Sparra repo) enforce these rules
-in code. `sparra-loop-guard` denies host reads of holdout files and evaluator traces, and flags
-same-model grades. `sparra-loop-discipline` adds a note when you under-schedule, refuses
-work-discarding git while a run is live, and lints briefs. When a mod denies a call or adds a note,
-the rule has fired: fix the launch, brief, or git step rather than working around it.
+in code. `sparra-loop-guard` denies host reads of holdout files and evaluator traces
+(`traces/role-run-evaluator-*`), and flags same-model grades. The redacted
+`.sparra/verdicts/role-run-evaluator-<stamp>.verdict.md` stays readable.
+`sparra-loop-discipline` adds a note when you under-schedule, refuses work-discarding git while a
+run is live, and lints briefs. It counts a unit finished once you remove its worktree
+(`role rm-worktree`, `worktree prune --merged --yes`) or merge its `sparra/<unit>` branch. When you
+deliberately run units one at a time, declare it with `/sparra-units max 1` and the
+under-scheduling note stays quiet. When a mod denies a call or adds a note, the rule has fired: fix
+the launch, brief, or git step rather than working around it.
