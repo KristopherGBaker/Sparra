@@ -99,8 +99,8 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Git guard.**
   - **Always refused:** `git checkout --ours/--theirs`, which drops the auto-merged regions of a
     conflicted file, and switching a worktree to main.
-  - **What counts as live:** a `sparra-role` worker is in flight, a conduct `run.json` is non-terminal
-    and was updated in the last 15 minutes, or `.sparra/state.json` was written in the last 2 minutes.
+  - **What counts as live:** a `sparra-role` worker is in flight, a conduct `run.json` (left by the
+    removed `sparra conduct`) is non-terminal and was updated in the last 15 minutes, or `.sparra/state.json` was written in the last 2 minutes.
   - **Refused while live:** `reset --hard`, checking out or restoring files, `clean -f`, and `stash`.
   - **Allowed with a note while live:** commit, merge and push. The note says to check `run.json`
     rather than `ps`.

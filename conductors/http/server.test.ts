@@ -14,6 +14,7 @@ import {
   type RouteDefinition,
   type ServerDeps,
 } from "./server.ts";
+import { registerBridgeRoutes } from "./register.ts";
 
 const TOKEN = "s3cr3t-token-value";
 
@@ -259,6 +260,17 @@ describe("server — cross-cutting behaviors", () => {
     const res = await dispatch(h.listener, { url: "/nope", headers: authHeaders() });
     expect(res.status).toBe(404);
     expect(res.json).toEqual({ error: "not found" });
+  });
+
+  it("the removed conduct routes (POST /conduct, POST /jobs/:id/decision) get the normal 404 over the FULL registered table", async () => {
+    // simp-h1: `sparra conduct` and its bridge endpoints were removed 2026-11-28.
+    const h = makeHarness({ routes: registerBridgeRoutes({}) });
+    const job = h.jobs.createJob({ kind: "build" });
+    for (const url of ["/conduct", `/jobs/${job.id}/decision`]) {
+      const res = await dispatch(h.listener, { method: "POST", url, headers: authHeaders(), body: JSON.stringify({ root: "/x", prompt: "p", seq: 1, answer: "a" }) });
+      expect(res.status, url).toBe(404);
+      expect(res.json, url).toEqual({ error: "not found" });
+    }
   });
 
   it("405 for a wrong method on a known path", async () => {

@@ -161,7 +161,6 @@ describe("normalization bounds every request-influenced field (ring AND sink/fil
   const CTRL = "\x00\n\r";
   const bigJobId = "j!@#/" + "A".repeat(100) + CTRL;
   const bigRoot = "/root" + CTRL + "B".repeat(600) + CTRL;
-  const bigQuestion = "Q" + CTRL + "C".repeat(600) + CTRL;
   const bigKind = "kind" + CTRL + "D".repeat(600) + CTRL;
   const bigPhase = "phase" + CTRL + "E".repeat(600) + CTRL;
   const bigStatus = "status" + CTRL + "F".repeat(600) + CTRL;
@@ -170,7 +169,7 @@ describe("normalization bounds every request-influenced field (ring AND sink/fil
     expect(e.jobId).toBeDefined();
     expect(e.jobId!.length).toBeLessThanOrEqual(64);
     expect(e.jobId).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
-    for (const field of ["root", "question", "kind", "phase", "status"] as const) {
+    for (const field of ["root", "kind", "phase", "status"] as const) {
       const value = e[field] as string;
       expect(value).toBeDefined();
       expect(value.length).toBeLessThanOrEqual(500);
@@ -185,7 +184,6 @@ describe("normalization bounds every request-influenced field (ring AND sink/fil
       type: "job_started",
       jobId: bigJobId,
       root: bigRoot,
-      question: bigQuestion,
       kind: bigKind,
       phase: bigPhase,
       status: bigStatus,
@@ -205,7 +203,6 @@ describe("normalization bounds every request-influenced field (ring AND sink/fil
       type: "job_started",
       jobId: bigJobId,
       root: bigRoot,
-      question: bigQuestion,
       kind: bigKind,
       phase: bigPhase,
       status: bigStatus,
@@ -213,6 +210,16 @@ describe("normalization bounds every request-influenced field (ring AND sink/fil
     const log = new EventLog({ seedLines: [seedLine] });
     const [seeded] = log.since(0).events;
     assertBounded(seeded!);
+  });
+});
+
+describe("an old feed's decision_parked lines (from the removed sparra conduct) are skipped at seed time", () => {
+  it("seeds the job events around it and drops the decision_parked record whole", () => {
+    const before = JSON.stringify({ id: 1, ts: FIXED_TS, type: "job_started", jobId: "j1", kind: "conduct" });
+    const parked = JSON.stringify({ id: 2, ts: FIXED_TS, type: "decision_parked", jobId: "j1", runId: "r", seq: 1, question: "q" });
+    const after = JSON.stringify({ id: 3, ts: FIXED_TS, type: "job_done", jobId: "j1", status: "failed" });
+    const log = new EventLog({ seedLines: [before, parked, after] });
+    expect(log.since(0).events.map((e) => e.id)).toEqual([1, 3]);
   });
 });
 

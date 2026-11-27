@@ -53,7 +53,7 @@ the `sparra` and `sparra-run-mcp` package bins on `PATH`.
   `sparra@sparra-skills`. Start a fresh thread in the target project and ask it to use
   `sparra-loop`. Whenever the `.codex-plugin/plugin.json` cachebuster changes, run
   `make update-codex-plugin` and start another fresh thread.
-- **Remote (HTTP bridge):** trigger `sparra` phases/role-runs/`conduct` runs on another Mac over Tailscale via
+- **Remote (HTTP bridge):** trigger `sparra` phases/role-runs on another Mac over Tailscale via
   `conductors/http` (Bearer token, path allowlist, holdout wall preserved) — see `docs/http-bridge.md`.
 - **Pi:** `make setup-pi` (= `pi install ./conductors/pi`, loads live from the checkout) — the
   package ships the Pi-native
@@ -103,27 +103,6 @@ resumes in dependency order — `passed`, `abandoned` and `budget_exceeded` item
 (a dependency did not pass; never attempted) is re-checked and built once its dependencies pass.
 `--only <id>` warns on unmet dependencies and proceeds (explicit override).
 
-**Headless conductor (`sparra conduct "<prompt>"`).** Drives the whole conductor pattern from ONE
-prompt (no `sparra init` needed): decompose → per-unit contract-negotiate → generate → cross-model
-evaluate → decide, all through the isolated `role run … --json` machinery. Units carry a validated
-`dependsOn`: independents run concurrently, a dependent starts only after its dependencies are
-accepted — stacked on their work (their WIP is committed onto THEIR OWN unit branch, the one implicit
-commit) — and a unit whose dependency wasn't accepted is `blocked` (`blockedBy` names it; `--resume`
-re-runs it once the dependency accepts). Otherwise, by default (no
-`--commit`/`--merge`/`--land`/`--push`) nothing is committed, merged, landed, or pushed — each unit
-just builds on its own `sparra/<name>` worktree. The opt-in landing flags chain: `--commit` →
-`--merge` (integrates accepted branches onto a run/feature branch, never the default branch) →
-`--land` (requires `conduct.landToDefault: true`; fast-forwards the **default branch** only on a
-fully-clean, true-ff run) → `--push` (requires `conduct.push: true`; a plain non-force push after a
-successful land — never fatal on failure). **Resume** a crashed/interrupted run with
-`sparra conduct --resume <runId> [--commit|--merge|--land|--push] [--auto]`. **Inspect with zero
-spend**: `--status <runId> [--attempts]` / `--list`. A decision engine parks judgment points
-(park / park-timeout / `--auto`), answerable via file, TTY, `--decide <runId> <seq> <answer>`, or
-the HTTP bridge. Cross-unit learning appends holdout-safe outcome lines to `.sparra/memory.md` (and structured records to `.sparra/memory.jsonl`).
-Full flag-by-flag reference (brain modes, resume semantics, bridge parity, multi-round re-grades,
-push/land gating details): **[subskills/configure.md](subskills/configure.md)** and
-**[docs/conduct.md](../../docs/conduct.md)**.
-
 **Starting the next feature in the same project:** run `sparra new ["<title>"]`. It archives
 the finished cycle's working set (PLAN, frozen input, workitems, contracts, verdicts, reviews,
 the run's traces) to `.sparra/cycles/<NNNN>-<slug>/`, carries forward `memory.md` / `memory.jsonl` /
@@ -144,12 +123,12 @@ an out-of-repo work dir.
 Seeded on `init`; edit and re-run (picked up live). **Trust gate:** a config that sets a
 command-bearing field (`scriptHooks`, `build.verifyCommands`, `build.env`, `format.command`,
 `measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`) runs nothing —
-every phase/`role run`/`eval`/`conduct`/MCP `run_role` refuses with `config not trusted` — until
+every phase/`role run`/`eval`/MCP `run_role` refuses with `config not trusted` — until
 its hash is approved: `sparra trust` (dry run: fields, values, hash) then `sparra trust --yes`
 (`--revoke` removes it). `init` trusts only a config it writes; a cloned one needs review, and any
 edit to those values needs re-trust. `build.env` rejects security-relevant keys (`PATH`,
-`NODE_OPTIONS`, `LD_*`, `*_API_KEY`, proxies, …). Full per-knob reference + the `sparra conduct`
-flag walkthrough now live in **[subskills/configure.md](subskills/configure.md)**; the complete
+`NODE_OPTIONS`, `LD_*`, `*_API_KEY`, proxies, …). Full per-knob reference
+now lives in **[subskills/configure.md](subskills/configure.md)**; the complete
 knob list is also in `docs/configuration.md`. The few that matter most:
 
 - **`roles.<role>: { backend?, model, effort?, sandbox? }`** — `backend` defaults to `claude`;
@@ -185,12 +164,15 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   `build.refute`, `build.preflightVerify`, `roles.refuter`: a config still carrying them loads with ONE
   `removed config keys ignored: …` warning (safe to delete them); the reflect flags `--check-shipped`,
   `--commits`, `--gold-add`, `--skip-gate` now exit 1 naming the removal.
+- **Removed (2026-11-28)** — the `conduct` section, `roles.conductor` and the conduct hook events
+  (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked`) load with the one
+  removed-config warning; `sparra conduct` exits 1, pointing to `/sparra-loop` or `sparra build`.
 - **TypeSafe Jev knobs** (`envBlockJudge`, `reflect.dedupe`)
   all need `$TYPESAFE_API_KEY` (never in config), are fail-open, and only annotate/suggest — never grade.
   Before proposing a NEW Jev use, read **[docs/jev.md](../../docs/jev.md)**: its design rules, and the
   candidates already tested and rejected (contract overreach, rubber-stamp passes).
 - **`git.autoCommit` / `pullBeforeWork`**, **`build.skills` / `extraReadDirs`**, **`scriptHooks`** —
-  per-item conventional commits, pre-build ff-only sync, agent skills per role, extra read-only
+  per-item conventional commits, pre-build/prototype ff-only sync, agent skills per role, extra read-only
   dirs, and external lifecycle hooks. Harness commits run no repo git hook and never include a
   `.sparra/` control file (left uncommitted with a warning); a skill symlink resolving
   outside its dir is rejected.
@@ -262,7 +244,7 @@ the symptom to a cause. The full per-artifact guide and the failure-signature ta
 **[subskills/diagnose.md](subskills/diagnose.md)** — read it whenever a run stalls, fails,
 goes over budget, or produces a surprising verdict.
 
-First step when you hold ONE commit, item, or unit: **`sparra trace <commit|id|id@runId> [--json]`**
+First step when you hold ONE commit or item: **`sparra trace <commit|id|id@runId> [--json]`**
 (zero-spend, read-only) joins its whole lineage — contract path + `contract sha256:` match vs the
 commit trailer, every ledger round with verdict paths + cost, outcome, total cost, stop report,
 provable session ids (+backend), and the commits carrying its trailer; unprovable pieces are listed
@@ -274,9 +256,8 @@ node -e "const s=require('./.sparra/state.json');console.log('phase',s.phase);fo
 ls .sparra/workitems/items.json .sparra/contracts .sparra/verdicts .sparra/traces
 ```
 Then, by symptom: a `blocked` item (`sparra status` shows `blocked by <id>`) wrote no report —
-diagnose the named dependency instead; a stop-report-bearing terminal NON-PASS item/unit (`budget_exceeded`/`failed`/inconclusive/`abandoned`,
-conduct `exhausted`/`error`) → its **stop report** first — `reports/<run>/<id>.stop.md` (build) or
-`conduct/<run>/<unit>/stop.md` (conduct; its path is on the unit's `run.json` + `conduct --status`):
+diagnose the named dependency instead; a stop-report-bearing terminal NON-PASS item (`budget_exceeded`/`failed`/inconclusive/`abandoned`)
+→ its **stop report** first — `reports/<run>/<id>.stop.md`:
 the stop reason (tripped cap + value / rounds exhausted / error), best score+round, **which round's
 code the workspace holds** (`Workspace holds: round N` — a failed/over-budget build item's workspace
 holds round N, not the last round, after the best-round ratchet restores its best snapshot from

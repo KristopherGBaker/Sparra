@@ -72,19 +72,13 @@ function fakeSpawnFactory(script: Record<string, FakeBehavior>, calls: FakeCall[
   }) as unknown as typeof SpawnFn;
 }
 
-describe("isBeforeEvent — closed policy check over all 7 events", () => {
-  it("is true for exactly onRunStart/onPhaseStart/onUnitStart, false for the other four", () => {
-    const all: ScriptHookEvent[] = [
-      "onRunStart",
-      "onRunComplete",
-      "onPhaseStart",
-      "onPhaseEnd",
-      "onUnitStart",
-      "onUnitComplete",
-      "onDecisionParked",
-    ];
+describe("isBeforeEvent — closed policy check over both events", () => {
+  it("is true for exactly onPhaseStart, false for onPhaseEnd", () => {
+    // The conduct-only events (onPhaseStart/onRunComplete/onPhaseStart/onPhaseEnd/onPhaseEnd)
+    // went with `sparra conduct` (removed 2026-11-28).
+    const all: ScriptHookEvent[] = ["onPhaseStart", "onPhaseEnd"];
     const before = all.filter(isBeforeEvent);
-    expect(before.sort()).toEqual(["onPhaseStart", "onRunStart", "onUnitStart"].sort());
+    expect(before).toEqual(["onPhaseStart"]);
     for (const e of all) {
       if (!before.includes(e)) expect(isBeforeEvent(e)).toBe(false);
     }
@@ -95,7 +89,7 @@ describe("no-op / contrast", () => {
   it("no specs for the event → true no-op: nothing spawned, ok:true, ran:0", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    const outcome = await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory({}, calls) });
+    const outcome = await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory({}, calls) });
     expect(outcome).toEqual({ ok: true, ran: 0 });
     expect(calls.length).toBe(0);
   });
@@ -103,8 +97,8 @@ describe("no-op / contrast", () => {
   it("contrast: a configured event DOES spawn", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: ["echo hi"] };
-    const outcome = await runScriptHooks("onRunStart", {}, cfg, {
+    cfg.scriptHooks = { onPhaseStart: ["echo hi"] };
+    const outcome = await runScriptHooks("onPhaseStart", {}, cfg, {
       spawnFn: fakeSpawnFactory({ "echo hi": { exitCode: 0 } }, calls),
     });
     expect(outcome.ran).toBe(1);
@@ -116,9 +110,9 @@ describe("order, count, tokenization", () => {
   it("runs specs sequentially in listed order; ran counts them; string spec tokenizes on whitespace, argv[0] is the command, no shell", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onUnitComplete: ["cmd a b", { run: "second one" }] };
+    cfg.scriptHooks = { onPhaseEnd: ["cmd a b", { run: "second one" }] };
     const script = { "cmd a b": { exitCode: 0 }, "second one": { exitCode: 0 } };
-    const outcome = await runScriptHooks("onUnitComplete", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls) });
+    const outcome = await runScriptHooks("onPhaseEnd", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls) });
     expect(outcome.ok).toBe(true);
     expect(outcome.ran).toBe(2);
     expect(calls[0]!.argv0).toBe("cmd");
@@ -132,11 +126,11 @@ describe("env contract", () => {
   it("present ctx fields set their SPARRA_HOOK_* var + SPARRA_HOOK_EVENT always; absent fields (unit/status) leave their var unset; question is NOT in env but IS on stdin", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: ["envcheck"] };
+    cfg.scriptHooks = { onPhaseStart: ["envcheck"] };
     const ctx: ScriptHookContext = { root: "/r", phase: "build", runId: "run1", runDir: "/r/dir", question: "proceed?" };
-    await runScriptHooks("onRunStart", ctx, cfg, { spawnFn: fakeSpawnFactory({ envcheck: { exitCode: 0 } }, calls) });
+    await runScriptHooks("onPhaseStart", ctx, cfg, { spawnFn: fakeSpawnFactory({ envcheck: { exitCode: 0 } }, calls) });
     const env = calls[0]!.options.env!;
-    expect(env.SPARRA_HOOK_EVENT).toBe("onRunStart");
+    expect(env.SPARRA_HOOK_EVENT).toBe("onPhaseStart");
     expect(env.SPARRA_HOOK_ROOT).toBe("/r");
     expect(env.SPARRA_HOOK_PHASE).toBe("build");
     expect(env.SPARRA_HOOK_RUN_ID).toBe("run1");
@@ -158,9 +152,9 @@ describe("env contract", () => {
   it("unit/status/decision fields set their vars when present (stringified where numeric)", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onDecisionParked: ["dcheck"] };
+    cfg.scriptHooks = { onPhaseEnd: ["dcheck"] };
     const ctx: ScriptHookContext = { decisionSeq: 3, decisionKind: "budget", unit: "item-001", status: "passed" };
-    await runScriptHooks("onDecisionParked", ctx, cfg, { spawnFn: fakeSpawnFactory({ dcheck: { exitCode: 0 } }, calls) });
+    await runScriptHooks("onPhaseEnd", ctx, cfg, { spawnFn: fakeSpawnFactory({ dcheck: { exitCode: 0 } }, calls) });
     const env = calls[0]!.options.env!;
     expect(env.SPARRA_HOOK_DECISION_SEQ).toBe("3");
     expect(env.SPARRA_HOOK_DECISION_KIND).toBe("budget");
@@ -178,10 +172,10 @@ describe("env contract", () => {
     try {
       const calls: FakeCall[] = [];
       const cfg = defaultConfig();
-      cfg.scriptHooks = { onRunStart: ["leakcheck"] };
+      cfg.scriptHooks = { onPhaseStart: ["leakcheck"] };
       // ctx is EMPTY — neither `unit` nor `question` is present, so neither reserved var should
       // reach the child, regardless of what the parent process happens to be holding.
-      await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory({ leakcheck: { exitCode: 0 } }, calls) });
+      await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory({ leakcheck: { exitCode: 0 } }, calls) });
       const env = calls[0]!.options.env!;
       expect("SPARRA_HOOK_UNIT" in env).toBe(false);
       expect("SPARRA_HOOK_QUESTION" in env).toBe(false);
@@ -201,8 +195,8 @@ describe("env contract", () => {
     try {
       const calls: FakeCall[] = [];
       const cfg = defaultConfig();
-      cfg.scriptHooks = { onUnitStart: ["freshcheck"] };
-      await runScriptHooks("onUnitStart", { unit: "item-009" }, cfg, {
+      cfg.scriptHooks = { onPhaseStart: ["freshcheck"] };
+      await runScriptHooks("onPhaseStart", { unit: "item-009" }, cfg, {
         spawnFn: fakeSpawnFactory({ freshcheck: { exitCode: 0 } }, calls),
       });
       expect(calls[0]!.options.env!.SPARRA_HOOK_UNIT).toBe("item-009");
@@ -217,7 +211,7 @@ describe("stdin JSON", () => {
   it("receives the full context as one JSON line, including question, parsed back field-equal", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onUnitStart: ["stdincheck"] };
+    cfg.scriptHooks = { onPhaseStart: ["stdincheck"] };
     const ctx: ScriptHookContext = {
       root: "/root",
       phase: "build",
@@ -229,7 +223,7 @@ describe("stdin JSON", () => {
       decisionKind: "pivot",
       question: "continue past budget?",
     };
-    await runScriptHooks("onUnitStart", ctx, cfg, { spawnFn: fakeSpawnFactory({ stdincheck: { exitCode: 0 } }, calls) });
+    await runScriptHooks("onPhaseStart", ctx, cfg, { spawnFn: fakeSpawnFactory({ stdincheck: { exitCode: 0 } }, calls) });
     const raw = calls[0]!.stdin();
     expect(raw.endsWith("\n")).toBe(true);
     const parsed = JSON.parse(raw.trim());
@@ -241,8 +235,8 @@ describe("cwd precedence", () => {
   it("spec.cwd wins over ctx.root", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: [{ run: "cwdcheck", cwd: "/spec-cwd" }] };
-    await runScriptHooks("onRunStart", { root: "/ctx-root" }, cfg, {
+    cfg.scriptHooks = { onPhaseStart: [{ run: "cwdcheck", cwd: "/spec-cwd" }] };
+    await runScriptHooks("onPhaseStart", { root: "/ctx-root" }, cfg, {
       spawnFn: fakeSpawnFactory({ cwdcheck: { exitCode: 0 } }, calls),
     });
     expect(calls[0]!.options.cwd).toBe("/spec-cwd");
@@ -251,8 +245,8 @@ describe("cwd precedence", () => {
   it("ctx.root wins when spec.cwd is absent", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: ["cwdcheck"] };
-    await runScriptHooks("onRunStart", { root: "/ctx-root" }, cfg, {
+    cfg.scriptHooks = { onPhaseStart: ["cwdcheck"] };
+    await runScriptHooks("onPhaseStart", { root: "/ctx-root" }, cfg, {
       spawnFn: fakeSpawnFactory({ cwdcheck: { exitCode: 0 } }, calls),
     });
     expect(calls[0]!.options.cwd).toBe("/ctx-root");
@@ -261,23 +255,23 @@ describe("cwd precedence", () => {
   it("falls back to process.cwd() when both spec.cwd and ctx.root are absent", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: ["cwdcheck"] };
-    await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory({ cwdcheck: { exitCode: 0 } }, calls) });
+    cfg.scriptHooks = { onPhaseStart: ["cwdcheck"] };
+    await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory({ cwdcheck: { exitCode: 0 } }, calls) });
     expect(calls[0]!.options.cwd).toBe(process.cwd());
   });
 });
 
-describe("before-event gate (onRunStart/onPhaseStart/onUnitStart)", () => {
+describe("before-event gate (onPhaseStart)", () => {
   it("a required spec that exits non-zero STOPS the list: ok:false, gateFailure names event/command/exitCode, later spec NOT spawned", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: [{ run: "failer", required: true }, { run: "later" }] };
+    cfg.scriptHooks = { onPhaseStart: [{ run: "failer", required: true }, { run: "later" }] };
     const script = { failer: { exitCode: 1 }, later: { exitCode: 0 } };
-    const outcome = await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls) });
+    const outcome = await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls) });
     expect(outcome.ok).toBe(false);
     expect(outcome.ran).toBe(1);
     expect(outcome.gateFailure).toEqual({
-      event: "onRunStart",
+      event: "onPhaseStart",
       command: "failer",
       exitCode: 1,
       signal: null,
@@ -289,10 +283,10 @@ describe("before-event gate (onRunStart/onPhaseStart/onUnitStart)", () => {
   it("contrast: required:false on the same failing spec → ok:true, BOTH specs spawned, warn called", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: [{ run: "failer", required: false }, { run: "later" }] };
+    cfg.scriptHooks = { onPhaseStart: [{ run: "failer", required: false }, { run: "later" }] };
     const script = { failer: { exitCode: 1 }, later: { exitCode: 0 } };
     const warn = vi.fn();
-    const outcome = await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls), warn });
+    const outcome = await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory(script, calls), warn });
     expect(outcome.ok).toBe(true);
     expect(outcome.ran).toBe(2);
     expect(calls.length).toBe(2);
@@ -300,22 +294,10 @@ describe("before-event gate (onRunStart/onPhaseStart/onUnitStart)", () => {
     expect(warn.mock.calls[0]![0]).toContain("failer");
   });
 
-  it("onPhaseStart / onUnitStart behave the same as onRunStart for the gate", async () => {
-    for (const event of ["onPhaseStart", "onUnitStart"] as const) {
-      const calls: FakeCall[] = [];
-      const cfg = defaultConfig();
-      cfg.scriptHooks = { [event]: [{ run: "failer", required: true }, { run: "later" }] };
-      const script = { failer: { exitCode: 1 }, later: { exitCode: 0 } };
-      const outcome = await runScriptHooks(event, {}, cfg, { spawnFn: fakeSpawnFactory(script, calls) });
-      expect(outcome.ok, event).toBe(false);
-      expect(outcome.gateFailure?.event, event).toBe(event);
-      expect(calls.length, event).toBe(1);
-    }
-  });
 });
 
-describe("after-event best-effort (onRunComplete/onPhaseEnd/onUnitComplete/onDecisionParked)", () => {
-  it.each(["onRunComplete", "onPhaseEnd", "onUnitComplete", "onDecisionParked"] as const)(
+describe("after-event best-effort (onPhaseEnd)", () => {
+  it.each(["onPhaseEnd"] as const)(
     "%s: a FAILING required:true spec does NOT gate — ok:true, remaining specs still run, warn called",
     async (event) => {
       const calls: FakeCall[] = [];
@@ -337,9 +319,9 @@ describe("timeout", () => {
   it("kills a never-exiting hook at the deadline and gates a required before-event spec", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onUnitStart: [{ run: "hang", required: true }] };
+    cfg.scriptHooks = { onPhaseStart: [{ run: "hang", required: true }] };
     const script = { hang: { neverExit: true } };
-    const outcome = await runScriptHooks("onUnitStart", {}, cfg, {
+    const outcome = await runScriptHooks("onPhaseStart", {}, cfg, {
       spawnFn: fakeSpawnFactory(script, calls),
       timeoutMs: 15,
     });
@@ -367,10 +349,10 @@ describe("timeout", () => {
   it("the default timeout (no deps.timeoutMs, no spec.timeoutSec) reuses the EXEC_TIMEOUT_MS magnitude", async () => {
     const calls: FakeCall[] = [];
     const cfg = defaultConfig();
-    cfg.scriptHooks = { onRunStart: ["quick"] };
+    cfg.scriptHooks = { onPhaseStart: ["quick"] };
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
-      await runScriptHooks("onRunStart", {}, cfg, { spawnFn: fakeSpawnFactory({ quick: { exitCode: 0 } }, calls) });
+      await runScriptHooks("onPhaseStart", {}, cfg, { spawnFn: fakeSpawnFactory({ quick: { exitCode: 0 } }, calls) });
       const usedDefault = setTimeoutSpy.mock.calls.some((c) => c[1] === EXEC_TIMEOUT_MS);
       expect(usedDefault).toBe(true);
     } finally {
@@ -507,10 +489,10 @@ describe("validateScriptHooks (via loadConfig)", () => {
 
   it("a valid config (string spec + full object spec) passes", async () => {
     const { paths, dir } = await withConfigFile(
-      "scriptHooks:\n  onRunStart:\n    - \"echo start\"\n    - run: notify\n      required: true\n      timeoutSec: 30\n      cwd: /tmp\n"
+      "scriptHooks:\n  onPhaseStart:\n    - \"echo start\"\n    - run: notify\n      required: true\n      timeoutSec: 30\n      cwd: /tmp\n"
     );
     const cfg = await loadConfig(paths);
-    expect(cfg.scriptHooks.onRunStart).toEqual(["echo start", { run: "notify", required: true, timeoutSec: 30, cwd: "/tmp" }]);
+    expect(cfg.scriptHooks.onPhaseStart).toEqual(["echo start", { run: "notify", required: true, timeoutSec: 30, cwd: "/tmp" }]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -533,43 +515,43 @@ describe("validateScriptHooks (via loadConfig)", () => {
   });
 
   it("rejects a non-array event value", async () => {
-    const { paths, dir } = await withConfigFile("scriptHooks:\n  onRunStart: echo hi\n");
-    await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*scriptHooks\.onRunStart must be an array/);
+    const { paths, dir } = await withConfigFile("scriptHooks:\n  onPhaseStart: echo hi\n");
+    await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*scriptHooks\.onPhaseStart must be an array/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("rejects a spec that is neither a string nor an object with a run field", async () => {
-    const { paths, dir } = await withConfigFile("scriptHooks:\n  onRunStart:\n    - 5\n");
-    await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*scriptHooks\.onRunStart\[0\]/);
+    const { paths, dir } = await withConfigFile("scriptHooks:\n  onPhaseStart:\n    - 5\n");
+    await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*scriptHooks\.onPhaseStart\[0\]/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("rejects an object spec with an empty-string run", async () => {
-    const { paths, dir } = await withConfigFile('scriptHooks:\n  onRunStart:\n    - run: ""\n');
+    const { paths, dir } = await withConfigFile('scriptHooks:\n  onPhaseStart:\n    - run: ""\n');
     await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*\.run must be a non-empty string/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("rejects an object spec with no run field at all", async () => {
-    const { paths, dir } = await withConfigFile("scriptHooks:\n  onRunStart:\n    - required: true\n");
+    const { paths, dir } = await withConfigFile("scriptHooks:\n  onPhaseStart:\n    - required: true\n");
     await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*\.run must be a non-empty string/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("rejects a non-boolean required", async () => {
-    const { paths, dir } = await withConfigFile('scriptHooks:\n  onRunStart:\n    - run: x\n      required: "yes"\n');
+    const { paths, dir } = await withConfigFile('scriptHooks:\n  onPhaseStart:\n    - run: x\n      required: "yes"\n');
     await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*\.required must be a boolean/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.each(["0", "-5", '"abc"', "null", ".nan"])("rejects a non-positive/non-finite/non-number timeoutSec (%s)", async (value) => {
-    const { paths, dir } = await withConfigFile(`scriptHooks:\n  onRunStart:\n    - run: x\n      timeoutSec: ${value}\n`);
+    const { paths, dir } = await withConfigFile(`scriptHooks:\n  onPhaseStart:\n    - run: x\n      timeoutSec: ${value}\n`);
     await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*\.timeoutSec must be a positive finite number/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("rejects a non-string cwd", async () => {
-    const { paths, dir } = await withConfigFile("scriptHooks:\n  onRunStart:\n    - run: x\n      cwd: 5\n");
+    const { paths, dir } = await withConfigFile("scriptHooks:\n  onPhaseStart:\n    - run: x\n      cwd: 5\n");
     await expect(loadConfig(paths)).rejects.toThrow(/Invalid .*\.cwd must be a string/);
     fs.rmSync(dir, { recursive: true, force: true });
   });

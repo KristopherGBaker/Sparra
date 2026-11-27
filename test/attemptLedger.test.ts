@@ -8,7 +8,6 @@ import {
   recordAttemptLedger,
   renderAttemptLine,
   buildAttemptLedgerPath,
-  conductAttemptLedgerPath,
   ATTEMPT_LEDGER_BASENAME,
   REASON_CAP,
   type AttemptInput,
@@ -18,9 +17,6 @@ import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig, type SparraConfig, type RoleConfig } from "../src/config.ts";
 import { cmdStatus } from "../src/phases/status.ts";
-import { parseConductReport } from "../src/phases/conduct.ts";
-import { runUnitHybrid, type ConductUnitDeps } from "../src/conduct/unitRunner.ts";
-import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem, Verdict } from "../src/build/types.ts";
 import type { GenerateOutput } from "../src/build/generate.ts";
@@ -372,109 +368,3 @@ describe("cmdStatus --attempts", () => {
   });
 });
 
-// ─────────────────────────── conduct closed-flag rule (A12) ───────────────────────────
-describe("parseConductReport — --attempts closed flag rule", () => {
-  it("accepts --attempts with --status; rejects an out-of-set flag; rejects valued --attempts", () => {
-    const ok = parseConductReport(["conduct"], { status: "run-1", attempts: true });
-    expect(ok.kind).toBe("status");
-    expect((ok as { attempts: boolean }).attempts).toBe(true);
-
-    const bad = parseConductReport(["conduct"], { status: "run-1", commit: true });
-    expect(bad.kind).toBe("usage-error");
-
-    const valued = parseConductReport(["conduct"], { status: "run-1", attempts: "x" });
-    expect(valued.kind).toBe("usage-error");
-
-    const onList = parseConductReport(["conduct"], { list: true, attempts: true });
-    expect(onList.kind).toBe("usage-error");
-  });
-});
-
-// ─────────────────────────── conduct engines (A10) ───────────────────────────
-function summary(over: Partial<ParentSummary> = {}): ParentSummary {
-  return { roleKind: "evaluator", verdict: "fail", weightedTotal: 40, blocking: ["needs work"], costUsd: 0.01, verdictPath: "/v.md", ...over } as ParentSummary;
-}
-function conductDeps(over: Partial<ConductUnitDeps>, sink: AttemptInput[]): ConductUnitDeps {
-  const role = defaultConfig().roles.generator as RoleConfig;
-  const evalSpec = { kind: "eval" } as unknown as RunRoleSpec;
-  const genSpec = { kind: "gen" } as unknown as RunRoleSpec;
-  return {
-    runRole: async (spec) => ((spec as unknown as { kind: string }).kind === "eval" ? summary() : summary({ roleKind: "generator", verdict: "fail" })),
-    specs: {
-      generatorSpecFor: () => genSpec,
-      evaluatorSpec: () => evalSpec,
-      contractGeneratorSpec: {} as RunRoleSpec,
-      contractEvaluatorSpec: {} as RunRoleSpec,
-    } as unknown as ConductUnitDeps["specs"],
-    decide: () => "revise",
-    judge: async () => ({ answer: "abandon", source: "auto-deterministic", via: "auto" }),
-    noteDecision: () => {},
-    writeGeneralizedBrief: async () => "/g.md",
-    strikeAssertion: async () => {},
-    recordRound: (input) => { sink.push(input); },
-    recoveryCaps: { role },
-    generatorRole: role,
-    unit: "unit-001",
-    contractMaxRounds: 2,
-    maxRounds: 2,
-    pivotAfterFailures: 2,
-    requireCrossModel: true,
-    passThreshold: 70,
-    borderlineMargin: 5,
-    resumeContract: { agreed: true, forced: false },
-    ...over,
-  };
-}
-
-describe("conduct runUnitHybrid — per-round ledger (A10)", () => {
-  // Persist the emitted inputs through the real sink to a file so lineage (computed by the sink) is
-  // exercised too — the file path is what run.ts wires in production.
-  async function persist(sink: AttemptInput[], unit = "unit-001") {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "led-c-"));
-    const file = conductAttemptLedgerPath(dir, unit);
-    for (const input of sink) await appendAttempt(file, input);
-    const records = readAttemptLedger(file);
-    fs.rmSync(dir, { recursive: true, force: true });
-    return records;
-  }
-
-  it("hybrid: accept path — records ONLY the two executed rounds (no phantom), final=accept", async () => {
-    const sink: AttemptInput[] = [];
-    let n = 0;
-    const deps = conductDeps(
-      {
-        runRole: async (spec) => {
-          const kind = (spec as unknown as { kind: string }).kind;
-          if (kind === "eval") { n += 1; return summary({ verdict: n >= 2 ? "pass" : "fail", weightedTotal: n >= 2 ? 90 : 40 }); }
-          return summary({ roleKind: "generator" });
-        },
-        decide: () => (n >= 2 ? "accept" : "revise"),
-      },
-      sink,
-    );
-    const res = await runUnitHybrid(deps);
-    expect(res.outcome).toBe("accepted");
-    const records = await persist(sink);
-    // Exactly two EXECUTED rounds — never a fabricated third round.
-    expect(records.map((r) => r.round)).toEqual([1, 2]);
-    expect(records[0]).toMatchObject({ round: 1, kind: "initial", decision: "continue-patch", lineage: 0, parentAttemptId: null });
-    expect(records[1]).toMatchObject({ round: 2, kind: "patch", decision: "accept", lineage: 0, parentAttemptId: "a1" });
-  });
-
-  it("hybrid: abandon-on-exhaustion — final executed round carries the terminal outcome, no phantom", async () => {
-    const sink: AttemptInput[] = [];
-    const deps = conductDeps(
-      { decide: () => "revise", judge: async () => ({ answer: "abandon", source: "auto-deterministic", via: "auto" }) },
-      sink,
-    );
-    const res = await runUnitHybrid(deps);
-    expect(res.outcome).toBe("abandoned");
-    const records = await persist(sink);
-    // maxRounds=2 → exactly rounds 1 and 2 (no fabricated round 3 for the exhaustion decision).
-    expect(records.map((r) => r.round)).toEqual([1, 2]);
-    expect(records[1]).toMatchObject({ round: 2, decision: "abandon" });
-    // Every record corresponds to a round that actually generated+evaluated (has a score).
-    for (const r of records) expect(r.score).not.toBeNull();
-  });
-
-});

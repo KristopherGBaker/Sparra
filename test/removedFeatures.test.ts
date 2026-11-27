@@ -18,11 +18,8 @@ import { loadCtx, loadCtxForRole, type Ctx } from "../src/context.ts";
 import { commandBearingSubset, configTrustHash, recordTrust } from "../src/trust.ts";
 import { dispatchPhase, runCli } from "../src/cli.ts";
 import { cmdStatus } from "../src/phases/status.ts";
-import { cmdConductList, cmdConductStatus, parseConductFlags } from "../src/phases/conduct.ts";
-import type { ConductRunState } from "../src/conduct/types.ts";
-import { resolveDecision } from "../src/conduct/decisionEngine.ts";
-import { buildDecisionRequest } from "../src/conduct/decision.ts";
-import { resumeConduct, runConduct, type ConductOptions } from "../src/conduct/run.ts";
+import { DEFAULT_PROMPTS, promptDrift } from "../src/prompts.ts";
+import { SPARRA_GITIGNORE } from "../src/paths.ts";
 import { buildAttemptLedgerPath, readAttemptLedger } from "../src/build/attemptLedger.ts";
 import type { ParentSummary, RunRoleSpec } from "../conductors/core/index.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
@@ -67,6 +64,23 @@ const ALL_REMOVED_KEYS = [
   "build.preflightVerify",
   "roles.refuter",
 ];
+/** simp-h1 (2026-11-28): the rest of the `conduct` section, `roles.conductor`, the conduct-only hook events. */
+const CONDUCT_REMOVED_KEYS = [
+  "conduct.brain",
+  "conduct.decisions",
+  "conduct.landToDefault",
+  "conduct.push",
+  "conduct",
+  "roles.conductor",
+  "scriptHooks.onRunStart",
+  "scriptHooks.onRunComplete",
+  "scriptHooks.onUnitStart",
+  "scriptHooks.onUnitComplete",
+  "scriptHooks.onDecisionParked",
+];
+/** The value at a dotted path, or undefined. */
+const at = (obj: unknown, p: string): unknown =>
+  p.split(".").reduce<unknown>((cur, s) => (cur && typeof cur === "object" ? (cur as Record<string, unknown>)[s] : undefined), obj);
 
 let out: string[] = [];
 let savedLog: string | undefined;
@@ -102,12 +116,9 @@ async function projectWith(yaml: string): Promise<{ dir: string; paths: Paths }>
 
 describe("defaultConfig and SparraConfig no longer carry the removed knobs", () => {
   it("none of the six removed keys is in defaultConfig()", () => {
-    const def = defaultConfig() as unknown as Record<string, Record<string, unknown>>;
-    for (const { path: p } of REMOVED_CONFIG_KEYS) {
-      const [section, key] = p.split(".") as [string, string];
-      expect(def[section]).not.toHaveProperty(key);
-    }
-    expect(REMOVED_CONFIG_KEYS.map((k) => k.path).sort()).toEqual([...ALL_REMOVED_KEYS].sort());
+    const def = defaultConfig();
+    for (const { path: p } of REMOVED_CONFIG_KEYS) expect(at(def, p), p).toBeUndefined();
+    expect(REMOVED_CONFIG_KEYS.map((k) => k.path).sort()).toEqual([...ALL_REMOVED_KEYS, ...CONDUCT_REMOVED_KEYS].sort());
   });
 });
 
@@ -118,10 +129,7 @@ describe("a config carrying removed keys loads with ONE warning", () => {
       const cfg = await loadConfig(paths);
       expect(removedWarnings()).toHaveLength(1);
       for (const k of ALL_REMOVED_KEYS) expect(removedWarnings()[0]).toContain(k);
-      for (const { path: p } of REMOVED_CONFIG_KEYS) {
-        const [section, key] = p.split(".") as [string, string];
-        expect((cfg as unknown as Record<string, Record<string, unknown>>)[section]).not.toHaveProperty(key);
-      }
+      for (const { path: p } of REMOVED_CONFIG_KEYS) expect(at(cfg, p), p).toBeUndefined();
       // Surviving siblings in the same blocks are untouched.
       expect(cfg.roles.evaluator).toEqual(defaultConfig().roles.evaluator);
       expect(cfg.build.maxRoundsPerItem).toBe(defaultConfig().build.maxRoundsPerItem);
@@ -329,80 +337,16 @@ describe("old state.json / attempt ledger / run.json written by removed features
         path.join(runDir, "unit-001", "attempts.jsonl"),
         JSON.stringify({ attemptId: "a1", parentAttemptId: null, lineage: 0, round: 1, kind: "initial", decision: "abandon", score: 40, verdict: "fail", verdictPath: null, reason: "abandoned", cost: null, at: "2026-10-01T00:00:00.000Z" }) + "\n",
       );
-      const ctx = await loadCtxForRole(dir, { deferAutoProbe: true });
-      out = [];
-      await cmdConductStatus(ctx, "run-old", { attempts: true });
-      expect(process.exitCode ?? 0).toBe(0);
-      const text = out.join("");
-      expect(text).toContain("run run-old [completed]");
-      expect(text).toContain("unit-001 [abandoned]");
-      expect(text).toContain("abandon");
-      expect(text).not.toMatch(/shadow|jev-1\.13\.0/);
-
-      out = [];
-      await cmdConductList(ctx, {});
-      expect(process.exitCode ?? 0).toBe(0);
-      expect(out.join("")).toContain("run-old");
-      expect(out.join("")).not.toMatch(/shadow/);
+      // `sparra conduct` itself is gone (2026-11-28): the leftover run.json is simply left on disk.
+      await loadCtxForRole(dir, { deferAutoProbe: true });
+      expect(fs.existsSync(path.join(runDir, "run.json"))).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
-describe("a new conduct decision record carries no `shadow` key (default config)", () => {
-  it("resolveDecision (auto) returns a resolution with no shadow", async () => {
-    const dir = tmp();
-    try {
-      const req = buildDecisionRequest({ seq: 1, unit: "u", kind: "unit-exhausted", nowMs: 0, timeoutSec: 1 });
-      const res = await resolveDecision(req, { surface: "auto", runDir: dir, nowMs: () => 0, sleep: async () => {} });
-      expect(res).not.toHaveProperty("shadow");
-      expect(req.options).toContain(res.answer);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("a real runConduct decision written to run.json has no shadow key and is otherwise the usual record", async () => {
-    const dir = tmp();
-    try {
-      const ctx = await loadCtxForRole(dir, { probeAuto: async () => {} });
-      ctx.config.build.maxRoundsPerItem = 2;
-      const summary = (o: Partial<ParentSummary>): ParentSummary => ({ roleKind: "generator", backend: "stub", model: "stub-1", ok: true, errors: [], tokens: 0, costUsd: 0, ...o });
-      const argVal = (args: string[], flag: string) => args[args.indexOf(flag) + 1];
-      const runRole = async (spec: RunRoleSpec): Promise<ParentSummary> => {
-        const i = spec.args.indexOf("--kind");
-        const kind = i >= 0 ? spec.args[i + 1]! : spec.args[0] === "eval" ? "evaluator" : "?";
-        if (kind === "contract-generator") {
-          fs.writeFileSync(argVal(spec.args, "--contract")!, "C");
-          return summary({ roleKind: "contract-generator", outPath: argVal(spec.args, "--contract") });
-        }
-        if (kind === "contract-evaluator") return summary({ roleKind: "contract-evaluator", contractAgreed: true });
-        if (kind === "generator") return summary({ roleKind: "generator", filesChanged: 1 });
-        return summary({ roleKind: "evaluator", verdict: "fail", sameModelGrade: false });
-      };
-      const decomposer = async (_p: RunSessionParams): Promise<RunResult> => ({
-        ok: true, subtype: "success", sessionId: "d", costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
-        resultText: "```json\n" + JSON.stringify([{ id: "unit-001", title: "Unit 1", summary: "Do it.", rationale: "because" }]) + "\n```",
-      });
-      const opts: ConductOptions = { prompt: "build a thing", maxUnits: 1, concurrency: 1, dryRun: false, brain: "hybrid", surface: "auto", timeoutSec: 1800 };
-      const res = await runConduct(ctx, opts, { runRole, runSessionFn: decomposer, brain: null, now: () => 0, sleep: async () => {}, pollMs: 0 });
-      const onDisk = JSON.parse(fs.readFileSync(path.join(res.runDir, "run.json"), "utf8")) as ConductRunState;
-      const decisions = onDisk.units[0]!.decisions ?? [];
-      expect(decisions.length).toBeGreaterThan(0);
-      for (const d of decisions) {
-        expect(d).not.toHaveProperty("shadow");
-        expect(d.status).toBe("resolved");
-        expect(d.options).toContain(d.chosen);
-      }
-      expect(fs.readFileSync(path.join(res.runDir, "run.json"), "utf8")).not.toContain('"shadow"');
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-// ─────────────────────────────── simp-e2: `conduct --brain llm` removed ───────────────────────────────
+// ─────────────────────────────── simp-h1: `sparra conduct` removed ───────────────────────────────
 
 /** Every `removed config …` warning line (keys AND values share the one warning). */
 const anyRemovedWarnings = () => out.join("").split("\n").filter((l) => l.includes("removed config"));
@@ -421,178 +365,184 @@ function treeOf(dir: string): string[] {
   return acc.sort();
 }
 
-describe("simp-e2: conduct.brain — `hybrid` loads unchanged, the removed `llm` loads as hybrid with ONE warning", () => {
-  it("`conduct.brain: hybrid` (every project's config) loads with NO removed-config warning", async () => {
-    const { dir, paths } = await projectWith("conduct:\n  brain: hybrid\n  decisions: { surface: park-timeout, timeoutSec: 1800 }\n");
-    try {
-      const cfg = await loadConfig(paths);
-      expect(cfg.conduct.brain).toBe("hybrid");
-      expect(anyRemovedWarnings()).toEqual([]);
-      out = [];
-      await loadCtxForRole(dir, { deferAutoProbe: true });
-      expect(anyRemovedWarnings()).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+const TEMPLATE_CONDUCT_YAML =
+  "conduct:\n  brain: hybrid\n  decisions: { surface: park-timeout, timeoutSec: 1800 }\n  landToDefault: false\n  push: false\n" +
+  "roles:\n  conductor: { model: sonnet, effort: medium }\n";
 
-  it("`conduct.brain: llm` loads, resolves to hybrid, and logs EXACTLY one warning naming it; sibling conduct keys survive", async () => {
-    const { dir, paths } = await projectWith("conduct:\n  brain: llm\n  decisions: { surface: auto, timeoutSec: 42 }\n");
-    try {
-      const cfg = await loadConfig(paths);
-      expect(cfg.conduct.brain).toBe("hybrid");
-      expect(cfg.conduct.decisions).toEqual({ surface: "auto", timeoutSec: 42 });
-      const lines = anyRemovedWarnings();
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain("conduct.brain: llm");
-      expect(lines[0]).toContain("hybrid");
-      // A value removal is not reported as a removed KEY.
-      expect(removedWarnings()).toEqual([]);
-
-      for (const load of [() => loadCtx(dir), () => loadCtxForRole(dir, { deferAutoProbe: true })]) {
+describe("simp-h1: `conduct` + `roles.conductor` go through the one removed-config mechanism", () => {
+  it("the template conduct section + roles.conductor (and the earlier-removed brain: llm) load with NO warning", async () => {
+    for (const yaml of [TEMPLATE_CONDUCT_YAML, "conduct:\n  brain: llm\n", "conduct:\n"]) {
+      const { dir, paths } = await projectWith(yaml);
+      try {
         out = [];
-        const ctx = await load();
-        expect(ctx.config.conduct.brain).toBe("hybrid");
-        expect(anyRemovedWarnings()).toHaveLength(1);
+        const cfg = await loadConfig(paths);
+        expect(cfg).not.toHaveProperty("conduct");
+        expect(cfg.roles).not.toHaveProperty("conductor");
+        expect(anyRemovedWarnings()).toEqual([]);
+        out = [];
+        await loadCtxForRole(dir, { deferAutoProbe: true });
+        expect(anyRemovedWarnings()).toEqual([]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("removed keys AND `brain: llm` together still produce ONE warning line naming both", async () => {
-    const { dir, paths } = await projectWith(ALL_REMOVED_YAML.replace("conduct:\n", "conduct:\n  brain: llm\n"));
-    try {
-      const cfg = await loadConfig(paths);
-      expect(cfg.conduct.brain).toBe("hybrid");
-      const lines = anyRemovedWarnings();
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain("conduct.brain: llm");
-      for (const k of ALL_REMOVED_KEYS) expect(lines[0]).toContain(k);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+  it("conduct.push: true / a non-default roles.conductor.model / an unknown conduct key each load with exactly ONE warning naming it", async () => {
+    for (const [yaml, name] of [
+      [TEMPLATE_CONDUCT_YAML.replace("push: false", "push: true"), "conduct.push"],
+      [TEMPLATE_CONDUCT_YAML.replace("model: sonnet", "model: opus"), "roles.conductor"],
+      ["conduct:\n  maxUnits: 3\n", "conduct"],
+    ] as const) {
+      const { dir, paths } = await projectWith(yaml);
+      try {
+        out = [];
+        const cfg = await loadConfig(paths);
+        expect(cfg).not.toHaveProperty("conduct");
+        expect(cfg.roles).not.toHaveProperty("conductor");
+        const lines = anyRemovedWarnings();
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatch(new RegExp(`\\b${name.replace(".", "\\.")}\\b`));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
-  it("only the exact removed value is dropped: another brain value is left to the existing merge, no removed warning", async () => {
-    const { dir, paths } = await projectWith("conduct:\n  brain: LLM\n");
-    try {
-      const cfg = await loadConfig(paths);
-      expect(cfg.conduct.brain as string).toBe("LLM");
-      expect(anyRemovedWarnings()).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("`brain: llm` is not command-bearing: the trust hash is identical with or without it", () => {
-    const withLlm = YAML.parse("conduct:\n  brain: llm\nbuild:\n  verifyCommands: [npm test]\n");
+  it("none of them is command-bearing: the trust hash is identical with and without them", () => {
+    const withConduct = YAML.parse(`${TEMPLATE_CONDUCT_YAML.replace("push: false", "push: true")}build:\n  verifyCommands: [npm test]\n`);
     const without = YAML.parse("build:\n  verifyCommands: [npm test]\n");
-    const a = configTrustHash(commandBearingSubset(withLlm));
+    const a = configTrustHash(commandBearingSubset(withConduct));
     expect(a).not.toBeNull();
     expect(a).toBe(configTrustHash(commandBearingSubset(without)));
   });
+
+  it("SparraConfig/defaultConfig carry no conduct section and no conductor role; DEFAULT_PROMPTS has no conductor", () => {
+    expect(defaultConfig()).not.toHaveProperty("conduct");
+    expect(defaultConfig().roles).not.toHaveProperty("conductor");
+    expect(DEFAULT_PROMPTS).not.toHaveProperty("conductor");
+  });
 });
 
-describe("simp-e2: `sparra conduct --brain` — hybrid parses, the removed llm fails before any work", () => {
-  it("parseConductFlags: --brain hybrid parses as before; absent leaves it to config", () => {
-    const hybrid = parseConductFlags("do a thing", { brain: "hybrid" });
-    expect(hybrid.ok).toBe(true);
-    expect(hybrid.ok && hybrid.opts.brain).toBe("hybrid");
-    const absent = parseConductFlags("do a thing", {});
-    expect(absent.ok && absent.opts.brain).toBeUndefined();
-  });
-
-  it("parseConductFlags: --brain llm is rejected with a 'removed' error; an unknown mode keeps the generic error", () => {
-    const llm = parseConductFlags("do a thing", { brain: "llm" });
-    expect(llm.ok).toBe(false);
-    expect(!llm.ok && llm.error).toMatch(/--brain llm was removed/);
-    const bogus = parseConductFlags("do a thing", { brain: "turbo" });
-    expect(!bogus.ok && bogus.error).toMatch(/--brain must be "hybrid"/);
-    expect(!bogus.ok && bogus.error).not.toMatch(/removed/);
-    expect(parseConductFlags("do a thing", { brain: true }).ok).toBe(false);
-  });
-
+describe("simp-h1: `sparra conduct` (any form) exits 1 before any session, worktree or file write", () => {
   for (const argv of [
-    ["conduct", "build a thing", "--brain", "llm"],
-    ["conduct", "build a thing", "--brain", "llm", "--dry-run"],
-    ["conduct", "--resume", "conduct-x", "--brain", "llm"],
+    ["conduct", "x"],
+    ["conduct", "--status"],
+    ["conduct", "--status", "conduct-x"],
+    ["conduct", "--decide", "conduct-x", "1", "finalize"],
+    ["conduct", "--resume", "conduct-x"],
+    ["conduct", "--list"],
+    ["conduct", "--bogus-flag"],
+    ["conduct", "x", "--brain", "llm"],
   ]) {
-    it(`through the real CLI: \`${argv.join(" ")}\` exits 1 with the removal error and writes NOTHING`, async () => {
+    it(`\`${argv.join(" ")}\` → exit 1 naming /sparra-loop and sparra build; nothing written`, async () => {
       const dir = tmp();
       try {
-        const before = treeOf(dir);
         await runCli([...argv, "--root", dir]);
         expect(process.exitCode).toBe(1);
-        expect(out.join("")).toMatch(/--brain llm was removed/);
-        // No scaffold, no run dir, no worktree, no scratch — the tree is unchanged (still empty).
-        expect(treeOf(dir)).toEqual(before);
-        expect(before).toEqual([]);
+        const text = out.join("");
+        expect(text).toMatch(/sparra conduct` was removed/);
+        expect(text).toContain("/sparra-loop");
+        expect(text).toContain("sparra build");
+        expect(treeOf(dir)).toEqual([]);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     });
   }
 
-  it("contrast: `--brain hybrid` through the real CLI is NOT rejected by the removed-mode check", async () => {
+  it("sparra --help no longer lists conduct", async () => {
+    await runCli(["help"]);
+    expect(out.join("")).not.toMatch(/^\s+conduct\b/m);
+    expect(out.join("")).not.toMatch(/--brain|--decide/);
+  });
+});
+
+describe("simp-h1: leftover conduct data and prompt overrides stay harmless", () => {
+  it("a .sparra/prompts/conductor.md override is ignored: prompts load + `prompts status` runs without listing conductor", async () => {
     const dir = tmp();
     try {
-      // No prompt → the ordinary prompt-required usage error, proving `--brain hybrid` passed the check.
-      await runCli(["conduct", "--brain", "hybrid", "--root", dir]);
-      expect(process.exitCode).toBe(1);
-      expect(out.join("")).toMatch(/a prompt is required/);
-      expect(out.join("")).not.toMatch(/was removed/);
+      const paths = new Paths(dir);
+      await paths.ensureScaffold();
+      await StateStore.create(paths, "greenfield").save();
+      fs.mkdirSync(path.dirname(paths.promptFile("conductor")), { recursive: true });
+      fs.writeFileSync(paths.promptFile("conductor"), "old conductor brain prompt\n");
+      const drift = await promptDrift(paths);
+      expect(drift.map((d) => d.role)).not.toContain("conductor");
+      out = [];
+      await runCli(["prompts", "status", "--root", dir]);
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(out.join("")).not.toContain("conductor");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("the help text advertises --brain hybrid only", async () => {
-    await runCli(["help"]);
-    const help = out.join("");
-    expect(help).toContain("[--brain hybrid]");
-    expect(help).not.toMatch(/--brain <hybrid\|llm>|llm = brain drives/);
+  it("an existing .sparra/conduct/<run>/run.json keeps its bytes and mtime through build, status, trace and the removed conduct exit", async () => {
+    const dir = tmp();
+    try {
+      const paths = new Paths(dir);
+      await paths.ensureScaffold();
+      // Unfrozen → `sparra build` stops at its "requires a frozen plan" check: no model, no session.
+      await StateStore.create(paths, "greenfield").save();
+      const runJson = path.join(paths.dir, "conduct", "conduct-old", "run.json");
+      fs.mkdirSync(path.dirname(runJson), { recursive: true });
+      fs.writeFileSync(runJson, JSON.stringify({ runId: "conduct-old", units: [{ id: "u1" }] }));
+      const before = { bytes: fs.readFileSync(runJson, "utf8"), mtime: fs.statSync(runJson).mtimeMs };
+      for (const argv of [["build"], ["status"], ["trace", "u1"], ["conduct", "--resume", "conduct-old"], ["conduct", "--status", "conduct-old"]]) {
+        await runCli([...argv, "--root", dir]);
+        process.exitCode = 0;
+      }
+      expect(fs.readFileSync(runJson, "utf8")).toBe(before.bytes);
+      expect(fs.statSync(runJson).mtimeMs).toBe(before.mtime);
+      // The Sparra-owned .sparra/.gitignore allowlist still ignores the leftover conduct dir.
+      expect(SPARRA_GITIGNORE).not.toMatch(/^!conduct/m);
+      expect(SPARRA_GITIGNORE).toMatch(/^\*$/m);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
-describe("simp-e2: a pre-removal run.json with `brain: \"llm\"` resumes as hybrid", () => {
-  it("resumeConduct re-runs the pending unit on the hybrid path and records brain=hybrid", async () => {
-    const dir = tmp();
+describe("simp-h1: the conduct-only scriptHooks events go through the one removed-config mechanism", () => {
+  const HOOK_YAML = "scriptHooks:\n  onPhaseStart: ['echo phase']\n  onRunStart: ['echo run']\n  onDecisionParked: ['echo parked']\n";
+
+  it("a config naming them loads; each is dropped from the merged config and named in the ONE warning (never silent)", async () => {
+    const { dir, paths } = await projectWith(HOOK_YAML);
     try {
-      const ctx = await loadCtxForRole(dir, { probeAuto: async () => {} });
-      const runId = "conduct-LEGACY-LLM";
-      const runDir = path.join(ctx.paths.dir, "conduct", runId);
-      const unitDir = path.join(runDir, "unit-001");
-      fs.mkdirSync(unitDir, { recursive: true });
-      fs.writeFileSync(path.join(unitDir, "brief.md"), "# brief\n");
-      fs.writeFileSync(path.join(unitDir, "contract.md"), "1. it works\n");
-      const legacy = {
-        runId, prompt: "p", status: "running", createdAt: "2026-07-01T00:00:00.000Z", updatedAt: "2026-07-01T00:00:00.000Z",
-        maxUnits: 1, concurrency: 1, dryRun: false, brain: "llm", decisionSurface: "auto",
-        units: [{ id: "unit-001", title: "U1", outcome: "pending", briefPath: path.join(unitDir, "brief.md"), contractPath: path.join(unitDir, "contract.md"), contractAgreed: true, dependsOn: [] }],
-      };
-      fs.writeFileSync(path.join(runDir, "run.json"), JSON.stringify(legacy));
-      const kinds: string[] = [];
-      const runRole = async (spec: RunRoleSpec): Promise<ParentSummary> => {
-        const i = spec.args.indexOf("--kind");
-        const kind = i >= 0 ? spec.args[i + 1]! : "evaluator";
-        kinds.push(kind);
-        const base: ParentSummary = { roleKind: kind as ParentSummary["roleKind"], backend: "stub", model: "stub-1", ok: true, errors: [], tokens: 0, costUsd: 0 };
-        return kind === "evaluator" ? { ...base, verdict: "pass", weightedTotal: 95, sameModelGrade: false } : base;
-      };
-      const res = await resumeConduct(ctx, runId, { surface: "auto" }, {
-        runRole,
-        brain: null,
-        ensureUnitWorktreeFn: (async (_c: unknown, name: string, src: string) => ({ dir: `/wt/${name}`, branch: `sparra/${name}`, src, created: false })) as never,
-      });
-      expect(res.status).toBe("resumed");
-      const st = res.status === "resumed" ? res.state : undefined;
-      expect(st!.brain).toBe("hybrid");
-      expect(st!.units[0]!.outcome).toBe("accepted");
-      // The hybrid path re-entered at generate (contract reused) — a generator + an evaluator ran.
-      expect(kinds).toEqual(["generator", "evaluator"]);
-      const onDisk = JSON.parse(fs.readFileSync(path.join(runDir, "run.json"), "utf8")) as ConductRunState;
-      expect(onDisk.brain).toBe("hybrid");
+      const cfg = await loadConfig(paths);
+      expect(cfg.scriptHooks).toEqual({ onPhaseStart: ["echo phase"] });
+      const lines = anyRemovedWarnings();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("scriptHooks.onRunStart");
+      expect(lines[0]).toContain("scriptHooks.onDecisionParked");
+      out = [];
+      await loadConfig(paths);
+      // Even an empty list is named — a command-bearing key is never dropped silently.
+      const { paths: p2, dir: d2 } = await projectWith("scriptHooks:\n  onUnitComplete: []\n");
+      out = [];
+      await loadConfig(p2);
+      expect(anyRemovedWarnings()[0]).toContain("scriptHooks.onUnitComplete");
+      fs.rmSync(d2, { recursive: true, force: true });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the trust hash is over the config AS WRITTEN (unchanged, still covers the removed hooks); a trusted config stays trusted", async () => {
+    const parsed = YAML.parse(HOOK_YAML);
+    const h = configTrustHash(commandBearingSubset(parsed));
+    // trust.ts is untouched by this change: the as-written subset still carries the removed events,
+    // so the hash differs from the onPhaseStart-only config and equals the pre-removal value.
+    expect(commandBearingSubset(parsed)).toEqual({ scriptHooks: parsed.scriptHooks });
+    expect(h).not.toBe(configTrustHash(commandBearingSubset(YAML.parse("scriptHooks:\n  onPhaseStart: ['echo phase']\n"))));
+    expect(h).toBe("sha256:ba92d005895d9794dc0b8ebff59a73e35b8055d5c8bbe651f4eea85d4591d0d8");
+    const { dir } = await projectWith(HOOK_YAML);
+    try {
+      await expect(loadCtx(dir)).rejects.toThrow(/trust/i);
+      recordTrust(h!);
+      const ctx = await loadCtx(dir);
+      expect(ctx.config.scriptHooks).toEqual({ onPhaseStart: ["echo phase"] });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -695,12 +645,11 @@ describe("simp-g1: retired knobs load through the one removed/retired mechanism"
     }
   });
 
-  it("conduct.brain: llm still warns as before and resolves to defaultConfig()", async () => {
+  it("conduct.brain: llm (removed with the whole conduct section, simp-h1) is dropped silently and resolves to defaultConfig()", async () => {
     const { dir, paths } = await projectWith("conduct:\n  brain: llm\n");
     try {
       expect(await loadConfig(paths)).toEqual(defaultConfig());
-      expect(configWarnings()).toHaveLength(1);
-      expect(configWarnings()[0]).toContain("conduct.brain: llm (using the default, hybrid)");
+      expect(configWarnings()).toEqual([]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -6,8 +6,8 @@ distinct from a **backend** (`src/sdk/backends/*`), which is a model that *plays
 is the host that *orchestrates the roles*.
 
 The loop is conducted by a host **agent** — Claude Code (first-class) or Codex (experimental) via the
-`sparra-loop` skill, or a Pi session via its bundled `sparra-loop` skill + `sparra_role` tool — or
-headlessly by `sparra conduct` (see [`../docs/conduct.md`](../docs/conduct.md)). `conductors/` holds
+`sparra-loop` skill, or a Pi session via its bundled `sparra-loop` skill + `sparra_role` tool
+(the headless `sparra conduct` was removed 2026-11-28; `sparra build` is the autonomous engine). `conductors/` holds
 the host-agnostic pieces those hosts share, plus the **Pi** adapter and the **HTTP bridge** (see
 [`../docs/explorations/alternative-conductor-hosts.md`](../docs/explorations/alternative-conductor-hosts.md)
 for why Pi). opencode remains a possible future host that would reuse the same core.
@@ -15,9 +15,9 @@ for why Pi). opencode remains a possible future host that would reuse the same c
 > **Removed 2026-11-27:** the programmatic loop that used to live here — `conductors/core/loop.ts`
 > (`runBuildCycle`), `contract.ts` (`negotiateContract`/`runUnit`) and `scheduler.ts`
 > (`runUnitsConcurrently`) — together with its two consumers, the HTTP bridge's full-unit `POST /unit`
-> endpoint and the Pi `/sparra-loop` command. A strong host agent running `/sparra-loop`, or
-> `sparra conduct`'s default `hybrid` brain, covers what they did. `sparra conduct` was their last
-> user, so the cycle primitives it still runs on now live in `src/conduct/cycle.ts`.
+> endpoint and the Pi `/sparra-loop` command. A strong host agent running `/sparra-loop` covers what
+> they did. **Removed 2026-11-28:** `sparra conduct`, their last user, together with the cycle
+> primitives it ran on and the bridge's `POST /conduct` + `POST /jobs/:id/decision`.
 
 ## `conductors/core` — host-agnostic core
 
@@ -102,7 +102,7 @@ Then, two ways to use it inside Pi:
 
 An HTTP transport over the same `conductors/core`: a `node:http` service (Tailscale-only bind, Bearer
 token, path allowlist, holdout wall preserved over `/role`) so a remote agent can trigger `sparra`
-phases, `sparra conduct` runs (`POST /conduct`) and single role-runs on a machine it has no shell on.
+phases and single role-runs on a machine it has no shell on (`POST /conduct` went with `sparra conduct`, removed 2026-11-28).
 See [`conductors/http/README.md`](http/README.md) (setup/curl examples) and
 [`docs/http-bridge.md`](../docs/http-bridge.md) (endpoint table, job model, mutation lock).
 

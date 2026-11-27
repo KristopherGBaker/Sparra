@@ -15,9 +15,8 @@
  *     results).
  *   - **Controller** — one function per user-visible flow (`refreshHealth`, `refreshProjects`,
  *     `triggerPhase`, `triggerRole`, `pollJob`, `pollEvents`, `cancelJob`, `showRoleResult`,
- *     `setToken`, `clearToken`, `handleAuthError`, `handleLock`), plus the console
- *     posture state (`normalizeMode`/`initConsoleMode`/`setConsoleMode`, the `selectTarget` choke
- *     point, the per-target prompt drafts, and `launchConduct`'s empty-prompt guard). Each takes an
+ *     `setToken`, `clearToken`, `handleAuthError`, `handleLock`), plus the console state
+ *     (`createConsoleState` and the `selectTarget` choke point). Each takes an
  *     injected `{fetchImpl, storage, view}` and pushes results through `view` — never the browser API
  *     directly. `dashboard.html`'s real `view` adapter is the only place those writes happen.
  */
@@ -40,10 +39,8 @@ export const API_ENDPOINTS = Object.freeze([
   Object.freeze({ method: "POST", path: "/resume" }),
   Object.freeze({ method: "POST", path: "/init" }),
   Object.freeze({ method: "POST", path: "/freeze" }),
-  Object.freeze({ method: "POST", path: "/conduct" }),
   Object.freeze({ method: "GET", path: "/jobs/:id" }),
   Object.freeze({ method: "POST", path: "/jobs/:id/cancel" }),
-  Object.freeze({ method: "POST", path: "/jobs/:id/decision" }),
   Object.freeze({ method: "POST", path: "/role" }),
 ]);
 
@@ -228,18 +225,10 @@ export async function refreshHealth(deps) {
   dispatch(deps, result, (data) => deps.view.renderHealth({ ok: !!(data && data.ok) }));
 }
 
-/** `GET /projects` → `view.renderProjects(projects)`. In conduct mode the project load REBUILDS the
- *  deck (a fresh prompt textarea replaces the boot-focused one), so — AFTER the rebuild — restore focus
- *  to the hero prompt via `view.focusPrompt`, keeping the deck autofocus durable across the async load.
- *  In full cycle the deck is hidden, so focus is NOT pulled to it. */
+/** `GET /projects` → `view.renderProjects(projects)`. */
 export async function refreshProjects(deps) {
   const result = await apiCall("GET", "/projects", { token: currentToken(deps), fetchImpl: deps.fetchImpl });
-  dispatch(deps, result, (data) => {
-    deps.view.renderProjects((data && data.projects) || []);
-    if (deps.state && deps.state.mode === "conduct" && deps.view && typeof deps.view.focusPrompt === "function") {
-      deps.view.focusPrompt();
-    }
-  });
+  dispatch(deps, result, (data) => deps.view.renderProjects((data && data.projects) || []));
 }
 
 /** Per-phase request-body builders — pinned EXACTLY to the contract's schemas. Unknown/extra
@@ -276,161 +265,31 @@ export async function triggerPhase(deps, phase, params) {
   });
 }
 
-/**
- * Build the `POST /conduct` body from ONLY the schema's fields — `root` is always sent; EXACTLY ONE of
- * `prompt` (fresh run) or `resume` (`<runId>`, continue a persisted run) is included per the card's
- * mode. `commit`/`merge`/`land`/`push` are opt-in booleans, sent only when ON (omitted when off), and
- * form a one-directional landing-tier CHAIN — each shallower flag is implied by every deeper one
- * (`push` ⇒ `land` ⇒ `merge` ⇒ `commit`), the same chain the CLI itself owns: `push` is sent only when
- * ON; `land` is sent when `land` OR `push` is ON; `merge` is sent when `merge` OR `land` OR `push` is
- * ON; `commit` is sent when `commit` OR `merge` OR `land` OR `push` is ON. The coupling lives in ONE
- * place and is never sticky — turning a deeper toggle back off drops it (and anything it alone was
- * implying) from the body again; a shallower flag reverts to the operator's own toggle once nothing
- * deeper is on. Run-shaping fields (`mode`/`maxUnits`/`concurrency`/`budget`/`maxTurns`) are fresh-run
- * only — the caller omits them on a resume (the server 400s them alongside `resume`). An unknown/extra
- * `params` key is never forwarded.
- */
-function buildConductBody(p) {
-  // The landing-tier chain: derive each flag from its own toggle OR any DEEPER toggle, so the coupling
-  // lives in ONE place and reverts cleanly when a deeper toggle turns off (never a sticky forced flag).
-  const push = !!p.push;
-  const land = !!(p.land || push);
-  const merge = !!(p.merge || land);
-  const commit = !!(p.commit || merge);
-  return {
-    root: p.root,
-    ...(p.prompt ? { prompt: p.prompt } : {}),
-    ...(p.resume ? { resume: p.resume } : {}),
-    ...(p.auto !== undefined ? { auto: p.auto } : {}),
-    ...(commit ? { commit: true } : {}),
-    ...(merge ? { merge: true } : {}),
-    ...(land ? { land: true } : {}),
-    ...(push ? { push: true } : {}),
-    ...(p.mode !== undefined ? { mode: p.mode } : {}),
-    ...(p.maxUnits !== undefined ? { maxUnits: p.maxUnits } : {}),
-    ...(p.concurrency !== undefined ? { concurrency: p.concurrency } : {}),
-    ...(p.budget !== undefined ? { budget: p.budget } : {}),
-    ...(p.maxTurns !== undefined ? { maxTurns: p.maxTurns } : {}),
-  };
-}
-
-/**
- * Trigger a `sparra conduct` run (`POST /conduct`) for the given `params` (from the target card's
- * conduct controls). On success (`202 {jobId}`) records the job like any phase; a 409/401 routes
- * through {@link dispatch}.
- */
-export async function triggerConduct(deps, params) {
-  const body = buildConductBody(params || {});
-  const result = await apiCall("POST", "/conduct", { token: currentToken(deps), body, fetchImpl: deps.fetchImpl });
-  dispatch(deps, result, (data) => {
-    deps.view.recordJob({ phase: "conduct", root: body.root, jobId: data && data.jobId });
-  });
-}
-
-// --- console posture: mode, selection, prompt drafts, launch guard -------------------------------
+// --- console state + selection ------------------------------------------------------------------
 //
-// The Bridge Console has two operating postures: `conduct` (the default — a full-width Conduct Deck
-// above slimmed selector-only target cards) and `full cycle` (the expert per-card phase surface). The
-// mode, the selected target, and the per-target prompt drafts are controller state so `dashboard.test.ts`
-// can drive them without a browser; the boot/view layer holds one `state` (built from
-// {@link createConsoleState}) and backs the persistence seam with browser storage. Nothing here reaches
-// for the DOM or browser storage directly.
+// The selected target is controller state so `dashboard.test.ts` can drive it without a browser; the
+// boot/view layer holds one `state` (built from {@link createConsoleState}). (The `conduct` posture —
+// its deck, mode switch and prompt drafts — went with `sparra conduct`, removed 2026-11-28.)
 
-/** The two valid operating postures. `conduct` is the default front door; `full cycle` is the expert
- *  checkpointed phase surface. This is the closed set every persisted/incoming value is validated against. */
-export const CONSOLE_MODES = Object.freeze(["conduct", "full cycle"]);
-
-/** The default posture when nothing (or something invalid) is persisted. */
-export const DEFAULT_CONSOLE_MODE = "conduct";
-
-/** Coerce any value to a valid mode: only the two exact encodings in {@link CONSOLE_MODES} are accepted;
- *  everything else (undefined, a stale/renamed value, `"banana"`) falls back to {@link DEFAULT_CONSOLE_MODE}. */
-export function normalizeMode(value) {
-  return CONSOLE_MODES.includes(value) ? value : DEFAULT_CONSOLE_MODE;
-}
-
-/** Fresh console-posture state: the singular deck's mode, the selected target root, and the per-target
- *  prompt drafts (so each target keeps its own prompt across selection switches even though the deck is
- *  singular). The boot layer spreads this into its `state` alongside jobs/feed state. */
+/** Fresh console state: the selected target root. The boot layer spreads this into its `state`
+ *  alongside jobs/feed state. */
 export function createConsoleState() {
-  return {
-    mode: DEFAULT_CONSOLE_MODE,
-    selectedRoot: undefined,
-    promptDrafts: new Map(), // root -> in-progress prompt text (survives target switches)
-  };
+  return { selectedRoot: undefined };
 }
 
-/** Initialize the mode from the injected persistence seam (`storage.getMode`, backed by browser storage
- *  in the boot layer), validated through {@link normalizeMode}, then drive the view once. Empty/invalid
- *  storage → `conduct`. Returns the resolved mode. */
-export function initConsoleMode(deps) {
-  const raw = deps.storage && typeof deps.storage.getMode === "function" ? deps.storage.getMode() : undefined;
-  const mode = normalizeMode(raw);
-  if (deps.state) deps.state.mode = mode;
-  if (deps.view && typeof deps.view.renderMode === "function") deps.view.renderMode(mode);
-  return mode;
-}
-
-/** Switch the operating posture: validate `value`, persist it through the seam (`storage.setMode`), and
- *  drive a re-render (`view.renderMode`) so the deck shows ONLY in conduct mode and the per-card action
- *  surface ONLY in full cycle. Returns the resolved mode. */
-export function setConsoleMode(deps, value) {
-  const mode = normalizeMode(value);
-  if (deps.state) deps.state.mode = mode;
-  if (deps.storage && typeof deps.storage.setMode === "function") deps.storage.setMode(mode);
-  if (deps.view && typeof deps.view.renderMode === "function") deps.view.renderMode(mode);
-  return mode;
-}
-
-/** The ONE selection choke point both UI surfaces route through (the rail card click AND the deck's
- *  target selector). Updates the selected root, then re-renders BOTH surfaces — the rail cards
- *  (selection highlight) and the deck (target chips + the bound prompt draft) — so the two never drift. */
+/** The ONE selection choke point the target cards route through: updates the selected root, then
+ *  re-renders the cards (selection highlight + the selected card's phase surface). */
 export function selectTarget(deps, root) {
   if (deps.state) deps.state.selectedRoot = root;
   if (deps.view && typeof deps.view.renderTargets === "function") deps.view.renderTargets();
-  if (deps.view && typeof deps.view.renderDeck === "function") deps.view.renderDeck();
-}
-
-/** Save the in-progress prompt text for a target root (so switching targets and back restores it). */
-export function setPromptDraft(state, root, text) {
-  if (!state || !state.promptDrafts || root === undefined) return;
-  state.promptDrafts.set(root, typeof text === "string" ? text : "");
-}
-
-/** Read the saved prompt draft for a target root (`""` when none). Each target keeps its own. */
-export function getPromptDraft(state, root) {
-  if (!state || !state.promptDrafts || root === undefined) return "";
-  return state.promptDrafts.get(root) || "";
-}
-
-/** The empty-prompt launch guard: a prompt that is missing or only whitespace is NOT launchable. */
-export function isBlankPrompt(prompt) {
-  return typeof prompt !== "string" || prompt.trim().length === 0;
-}
-
-/**
- * Launch a conduct run from the deck, guarding the empty prompt: a blank/whitespace-only prompt fires
- * NOTHING (zero network calls) and surfaces a visible reason via `view.showPromptRequired`; a non-empty
- * prompt goes straight through {@link triggerConduct} (exactly one POST `/conduct`). Returns
- * `{launched}` so a caller/test can assert which path ran.
- */
-export async function launchConduct(deps, params) {
-  const p = params || {};
-  if (isBlankPrompt(p.prompt)) {
-    if (deps.view && typeof deps.view.showPromptRequired === "function") deps.view.showPromptRequired();
-    return { launched: false };
-  }
-  await triggerConduct(deps, p);
-  return { launched: true };
 }
 
 /**
  * Read the trimmed value of the input matching `selector` SCOPED to the target card that owns
  * `el` (the clicked control) — walk up to the enclosing `.target` card via `closest`, then read
- * THAT card's own field. This is what makes the conduct prompt/resume affordances multi-target
- * safe: with several allowlisted targets rendered, a page-global lookup off the shared root
- * would always read the FIRST card's field, so clicking the second card's "resume run" button would
- * silently send the FIRST card's runId. Returns `""` when the card or field is absent.
+ * THAT card's own field. This is what makes per-card controls multi-target safe: with several
+ * allowlisted targets rendered, a page-global lookup off the shared root would always read the
+ * FIRST card's field. Returns `""` when the card or field is absent.
  *
  * DOM-free by the same rule as the rest of this module: it touches ONLY the element passed in (via
  * `closest`/`querySelector`), never any browser global — so a test can drive it with a plain fake
@@ -452,66 +311,36 @@ export async function triggerRole(deps, params) {
   dispatch(deps, result, (data) => showRoleResult(deps, data));
 }
 
-/** The ONLY fields a parked decision surfaces to the decision card — an ALLOWLIST, so a raw request
- *  field (or holdout text) can never reach the view even if the server projection ever regressed. */
-const PENDING_DECISION_FIELDS = ["seq", "unit", "kind", "question", "options", "default", "expiresAt"];
-
-/** Project ONE `pendingDecisions` entry down to exactly {@link PENDING_DECISION_FIELDS} (allowlist
- *  copy, never a spread). */
-function projectPendingDecision(d) {
-  const out = {};
-  if (d === null || typeof d !== "object") return out;
-  for (const field of PENDING_DECISION_FIELDS) {
-    if (hasOwn(d, field)) out[field] = d[field];
-  }
-  return out;
-}
-
-/** Re-project a job's `pendingDecisions` array (defense in depth over the server's projection) so the
- *  view only ever sees allowlisted decision fields; other job fields (status, the already-redacted
- *  log) pass through as today. */
-function projectJobForView(job) {
-  if (job === null || typeof job !== "object") return job;
-  if (!Array.isArray(job.pendingDecisions)) return job;
-  return { ...job, pendingDecisions: job.pendingDecisions.map(projectPendingDecision) };
-}
-
 /**
  * Rehydrate the whole job feed from the server's in-memory listing (`GET /jobs`, newest-first) — the
- * page-load path that lets a job triggered in another tab/session (or before a reload) reappear. Each
- * listing entry is re-projected through {@link projectJobForView} (defense in depth on
- * `pendingDecisions`, identical to `pollJob`), then handed to `view.rehydrateJobs` which repopulates
- * the feed through the SAME `planJobFeed`/`applyJobFeed` appliers (so an identical rehydrate is a DOM
- * no-op) and resumes the 1.5s poll for any `running` jobs. A non-array body degrades to an empty feed.
+ * page-load path that lets a job triggered in another tab/session (or before a reload) reappear. The
+ * listing is handed to `view.rehydrateJobs` which repopulates the feed through the SAME
+ * `planJobFeed`/`applyJobFeed` appliers (so an identical rehydrate is a DOM no-op) and resumes the 1.5s
+ * poll for any `running` jobs. A non-array body degrades to an empty feed.
  */
 export async function rehydrateJobs(deps) {
   const result = await apiCall("GET", "/jobs", { token: currentToken(deps), fetchImpl: deps.fetchImpl });
-  dispatch(deps, result, (data) => {
-    const jobs = Array.isArray(data) ? data.map(projectJobForView) : [];
-    deps.view.rehydrateJobs(jobs);
-  });
+  dispatch(deps, result, (data) => deps.view.rehydrateJobs(Array.isArray(data) ? data : []));
 }
 
-/** Poll `GET /jobs/:id` → `view.renderJob(job)` (status, the already-redacted phase log verbatim, and
- *  — for a conduct job — the holdout-safe projected `pendingDecisions`; no raw decision field crosses). */
+/** Poll `GET /jobs/:id` → `view.renderJob(job)` (status + the already-redacted phase log verbatim). */
 export async function pollJob(deps, jobId) {
   const result = await apiCall("GET", `/jobs/${jobId}`, { token: currentToken(deps), fetchImpl: deps.fetchImpl });
-  dispatch(deps, result, (data) => deps.view.renderJob(projectJobForView(data)));
+  dispatch(deps, result, (data) => deps.view.renderJob(data));
 }
 
 // --- events feed (cursor-delta, ALL jobs in one request) ----------------------------------------
 //
 // `GET /events?since=<cursor>` (`conductors/http/events.ts`'s `EventLog`) carries lifecycle
-// TRANSITIONS — `job_started`/`job_done`/`decision_parked` — across every job the bridge has seen,
-// including one triggered remotely or from another tab. It does NOT carry the streaming phase log or
-// the full holdout-safe `pendingDecisions` projection (`options`/`unit`/`kind`/`default`/`expiresAt`) —
-// that stays on `GET /jobs/:id`, polled only for the currently-selected RUNNING job's detail stage. This
-// is the feed-level replacement for the old per-running-job `GET /jobs/:id` sweep once per tick.
+// TRANSITIONS — `job_started`/`job_done` — across every job the bridge has seen, including one
+// triggered remotely or from another tab. It does NOT carry the streaming phase log — that stays on
+// `GET /jobs/:id`, polled only for the currently-selected RUNNING job's detail stage. This is the
+// feed-level replacement for the old per-running-job `GET /jobs/:id` sweep once per tick.
 
 /** The exact event types {@link pollEvents}/{@link applyEvents} recognize — mirrors `EventLog`'s
- *  `BridgeEvent["type"]` union. Anything else (a future type a stale client doesn't know) is skipped,
- *  never thrown. */
-const EVENT_TYPES = new Set(["job_started", "job_done", "decision_parked"]);
+ *  `BridgeEvent["type"]` union. Anything else (a future type a stale client doesn't know, or an old
+ *  feed's `decision_parked`) is skipped, never thrown. */
+const EVENT_TYPES = new Set(["job_started", "job_done"]);
 
 /**
  * Poll `GET /events?since=<state.eventCursor>` — ONE request per tick covering every job. On success,
@@ -560,19 +389,13 @@ export async function pollEvents(deps) {
  * Fold one `/events` delta batch onto the tracked job `Map` (`prevJobs`, `jobId -> Job`) + its display
  * order (`prevOrder`, most-recent-first `jobId[]`). Returns a NEW `{jobs, order}` — never mutates the
  * inputs. Every event kind is applied IDEMPOTENTLY, so re-applying the same batch (e.g. the `since=0`
- * seed batch atop an identical `GET /jobs` rehydration snapshot) never double-counts a row or a pending
- * marker:
+ * seed batch atop an identical `GET /jobs` rehydration snapshot) never double-counts a row:
  *   - `job_started` — an id absent from `prevJobs` gets a minimal running row
  *     (`{id, kind, root, status:"running"}`); an already-tracked id just has its `status` ensured
- *     `"running"` (a no-op, same object, if it already is) — every other field (log, pendingDecisions)
- *     is left untouched.
+ *     `"running"` (a no-op, same object, if it already is) — every other field (log) is left untouched.
  *   - `job_done` — sets the job's `status` to the event's OWN `status` verbatim (whatever the job store
  *     recorded — `succeeded"`/`"failed"`/`"canceled"`). An id never seen before still gets a minimal
  *     terminal row rather than being dropped.
- *   - `decision_parked` — attaches a `{seq, question}` marker into the job's `pendingDecisions` (deduped
- *     by `seq`, so a re-apply replaces rather than duplicates), so the feed's pending-decision badge
- *     (`pendingCount`) reflects it even before the next `GET /jobs/:id` poll fills in the full
- *     `options`/`unit`/`kind`/`default`/`expiresAt` fields for the open job's decision card.
  *   - anything else — an unrecognized `type`, or an event missing `jobId` — is silently skipped, never
  *     thrown, so a stale client tolerates a future event type / an out-of-order or malformed entry.
  */
@@ -593,40 +416,10 @@ export function applyEvents(prevJobs, prevOrder, events) {
     } else if (ev.type === "job_done") {
       const status = typeof ev.status === "string" && ev.status.length > 0 ? ev.status : "succeeded";
       jobs.set(id, existing ? { ...existing, status } : { id, kind: ev.kind, root: ev.root, status });
-    } else if (ev.type === "decision_parked") {
-      const base = existing || { id, kind: ev.kind, root: ev.root, status: "running" };
-      const prior = Array.isArray(base.pendingDecisions) ? base.pendingDecisions : [];
-      const filtered = prior.filter((d) => !(d && d.seq === ev.seq));
-      jobs.set(id, { ...base, pendingDecisions: [...filtered, { seq: ev.seq, question: ev.question }] });
     }
     if (!order.includes(id)) order = [id, ...order];
   }
   return { jobs, order };
-}
-
-/**
- * Answer a parked conduct decision (`POST /jobs/:id/decision`) with `{seq, answer, note?}` from the
- * decision card. On success refreshes the job (so the answered decision drops out of `pendingDecisions`
- * on the next projection); a 404/409/400/401 routes through {@link dispatch}. The body carries ONLY
- * the schema's fields — no extra card state leaks into the request.
- */
-export async function submitDecision(deps, jobId, params) {
-  const p = params || {};
-  const body = { seq: p.seq, answer: p.answer, ...(p.note !== undefined && p.note !== "" ? { note: p.note } : {}) };
-  const result = await apiCall("POST", `/jobs/${jobId}/decision`, {
-    token: currentToken(deps),
-    body,
-    fetchImpl: deps.fetchImpl,
-  });
-  // Handle the failure paths exactly like {@link dispatch}, but AWAIT the success refresh so the
-  // answered decision is reflected (dropped from `pendingDecisions`) before this call settles.
-  if (result.authError) return handleAuthError(deps);
-  if (result.locked) return handleLock(deps, result.data && result.data.jobId);
-  if (!result.ok) {
-    if (deps.view && typeof deps.view.showError === "function") deps.view.showError(result);
-    return;
-  }
-  await pollJob(deps, jobId);
 }
 
 /** `POST /jobs/:id/cancel` → `view.renderJob(job)` (now `status: "canceled"`). */
@@ -735,11 +528,11 @@ export function applyJobFeed(applier, prevRows, nextRows, opts = {}) {
  * the skeleton), a `shellSig` (everything EXCEPT the volatile elapsed counter and the log body), a
  * `logSig` (the log text), and an `elapsed` string. Returns `{mount, shell, elapsed, log}`:
  *   - `mount`   — the displayed subject changed (different job / mode) → rebuild the stage skeleton.
- *   - `shell`   — the head/metrics/decision/terminal-head markup changed (or we mounted).
+ *   - `shell`   — the head/metrics/terminal-head markup changed (or we mounted).
  *   - `elapsed` — the elapsed counter ticked (its own node, `textContent` only); also true on a shell
  *                 write, since that recreates the elapsed node.
  *   - `log`     — the log CONTENT changed (its own persistent node) — NEVER forced by a shell write,
- *                 so a status/decision-only update leaves the log node untouched (identity preserved).
+ *                 so a status-only update leaves the log node untouched (identity preserved).
  */
 export function planStage(prev, next, opts = {}) {
   const equal = opts.equal || defaultSignatureEqual;

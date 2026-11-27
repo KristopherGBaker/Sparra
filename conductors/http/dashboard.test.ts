@@ -12,8 +12,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   API_ENDPOINTS,
-  CONSOLE_MODES,
-  DEFAULT_CONSOLE_MODE,
   apiCall,
   applyEvents,
   applyJobFeed,
@@ -22,14 +20,9 @@ import {
   cancelJob,
   cardScopedValue,
   createConsoleState,
-  getPromptDraft,
   handleAuthError,
   handleLock,
-  initConsoleMode,
-  isBlankPrompt,
-  launchConduct,
   logAtBottom,
-  normalizeMode,
   planJobFeed,
   planStage,
   pollEvents,
@@ -40,11 +33,7 @@ import {
   refreshProjects,
   resolveLogScroll,
   selectTarget,
-  setConsoleMode,
-  setPromptDraft,
   showRoleResult,
-  submitDecision,
-  triggerConduct,
   triggerPhase,
   triggerRole,
 } from "./dashboard.client.js";
@@ -79,27 +68,8 @@ function fakeView() {
     showReauth: vi.fn(),
     showLockToast: vi.fn(),
     showError: vi.fn(),
-    // console-posture surfaces (deck/mode/selection)
-    renderMode: vi.fn(),
+    // selection surface
     renderTargets: vi.fn(),
-    renderDeck: vi.fn(),
-    focusPrompt: vi.fn(),
-    showPromptRequired: vi.fn(),
-  };
-}
-
-/** A fake mode store backing the injected persistence seam (`getMode`/`setMode`) — the boot layer backs
- *  this with `localStorage`; a test can seed it and assert writes without a browser. */
-function fakeModeStore(initial?: string) {
-  let mode: string | undefined = initial;
-  return {
-    getMode: vi.fn(() => mode),
-    setMode: vi.fn((m: string) => {
-      mode = m;
-    }),
-    getToken: vi.fn(() => undefined),
-    setToken: vi.fn(),
-    clearToken: vi.fn(),
   };
 }
 
@@ -136,7 +106,8 @@ describe("API_ENDPOINTS / buildRequest / apiCall — the allowlist choke-point",
   // now consumed by the dashboard: `pollEvents` fetches it once per poll tick and folds the delta into
   // the tracked job state (see `applyEvents` below), replacing the old per-running-job `GET /jobs/:id`
   // sweep. `GET /jobs/:id` itself is KEPT — polled only for the currently-selected RUNNING job's detail
-  // stage (streaming phase log + full `pendingDecisions` projection), neither of which `/events` carries.
+  // stage (the streaming phase log, which `/events` does not carry). `POST /conduct` and
+  // `POST /jobs/:id/decision` went with `sparra conduct` (removed 2026-11-28).
   it("lists exactly the documented endpoints", () => {
     const set = API_ENDPOINTS.map((e: { method: string; path: string }) => `${e.method} ${e.path}`).sort();
     expect(set).toEqual(
@@ -150,13 +121,16 @@ describe("API_ENDPOINTS / buildRequest / apiCall — the allowlist choke-point",
         "POST /resume",
         "POST /init",
         "POST /freeze",
-        "POST /conduct",
         "GET /jobs/:id",
         "POST /jobs/:id/cancel",
-        "POST /jobs/:id/decision",
         "POST /role",
       ].sort(),
     );
+  });
+
+  it("the removed POST /conduct and POST /jobs/:id/decision are NOT allowlisted (buildRequest refuses them)", () => {
+    expect(() => buildRequest("POST", "/conduct", { token: TOKEN })).toThrow();
+    expect(() => buildRequest("POST", "/jobs/job-1/decision", { token: TOKEN })).toThrow();
   });
 
   it("builds a plain GET with Bearer for an allowlisted endpoint", () => {
@@ -345,79 +319,9 @@ describe("triggerPhase — request schema pinned per phase, Bearer on every call
   });
 });
 
-// --- conduct trigger + decision card flow (U3) ---------------------------------------------------
+// --- multi-target card scoping (regression: a page-global lookup read the first card) -----------
 
-describe("triggerConduct — body built only from schema fields; records job", () => {
-  it("POST /conduct — exact body (only present fields), Bearer, records a conduct job", async () => {
-    const seen: Array<{ url: string; init: RequestInit }> = [];
-    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
-      seen.push({ url, init });
-      return jsonResponse(202, { jobId: "cjob-1" });
-    });
-    const storage = fakeStorage(TOKEN);
-    const view = fakeView();
-    // Include an UNKNOWN extra field — it must NOT be forwarded (body built from schema fields only).
-    await triggerConduct({ fetchImpl, storage, view }, { root: "/a", prompt: "build X", auto: true, mode: "hybrid", maxUnits: 3, budget: 5, evil: "x" });
-    expect(seen).toHaveLength(1);
-    expect(seen[0]!.url).toBe("/conduct");
-    expect((seen[0]!.init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", prompt: "build X", auto: true, mode: "hybrid", maxUnits: 3, budget: 5 });
-    expect(view.recordJob).toHaveBeenCalledWith({ phase: "conduct", root: "/a", jobId: "cjob-1" });
-  });
-
-  it("minimal params → only {root, prompt}", async () => {
-    const seen: Array<{ init: RequestInit }> = [];
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      seen.push({ init });
-      return jsonResponse(202, { jobId: "cjob-2" });
-    });
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, { root: "/a", prompt: "hi" });
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", prompt: "hi" });
-  });
-
-  it("a 409 (target busy) routes to the lock toast, not recordJob", async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(409, { error: "busy", jobId: "holder" }));
-    const view = fakeView();
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view }, { root: "/a", prompt: "x" });
-    expect(view.showLockToast).toHaveBeenCalledWith("holder");
-    expect(view.recordJob).not.toHaveBeenCalled();
-  });
-
-  it("commit/merge ride the body ONLY when toggled ON (omitted when off)", async () => {
-    const bodyFor = async (params: Record<string, unknown>) => {
-      let sent: unknown;
-      const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-        sent = JSON.parse(init.body as string);
-        return jsonResponse(202, { jobId: "c" });
-      });
-      await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, params);
-      return sent;
-    };
-    // OFF: no commit/merge keys at all.
-    expect(await bodyFor({ root: "/a", prompt: "p" })).toEqual({ root: "/a", prompt: "p" });
-    // ON: exactly the toggled flags.
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: true })).toEqual({ root: "/a", prompt: "p", commit: true });
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: true, merge: true })).toEqual({ root: "/a", prompt: "p", commit: true, merge: true });
-    // A false toggle is omitted, not sent as `false`.
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: false, merge: false })).toEqual({ root: "/a", prompt: "p" });
-  });
-
-  it("a resume runId builds a {resume,…} body (no prompt; resume-compatible fields only)", async () => {
-    const seen: Array<{ init: RequestInit }> = [];
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      seen.push({ init });
-      return jsonResponse(202, { jobId: "cr" });
-    });
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, {
-      root: "/a", resume: "run-42", auto: true, commit: true,
-    });
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ root: "/a", resume: "run-42", auto: true, commit: true });
-  });
-});
-
-// --- multi-target card scoping (regression: resume read the page-global first card) ------------
-
-describe("cardScopedValue — resume/prompt read the CLICKED card, not the page-global first card", () => {
+describe("cardScopedValue — per-card controls read the CLICKED card, not the page-global first card", () => {
   /** Build a fake `.target` card whose fields carry per-card values, plus the clicked buttons that
    *  live inside it. Only `closest`/`querySelector` are modelled — exactly what `cardScopedValue`
    *  uses — so this is a faithful stand-in for a rendered card without a full DOM. */
@@ -431,406 +335,57 @@ describe("cardScopedValue — resume/prompt read the CLICKED card, not the page-
     return { card, button };
   }
 
-  it("resolves the resume runId scoped to the owning card (each card independent)", () => {
-    const first = fakeCard({ ".conduct-resume-id": "run-FIRST" });
-    const second = fakeCard({ ".conduct-resume-id": "run-SECOND" });
-    expect(cardScopedValue(first.button, ".conduct-resume-id")).toBe("run-FIRST");
-    expect(cardScopedValue(second.button, ".conduct-resume-id")).toBe("run-SECOND");
+  it("resolves the role kind scoped to the owning card (each card independent)", () => {
+    const first = fakeCard({ ".role-kind-select": "evaluator" });
+    const second = fakeCard({ ".role-kind-select": "reviewer" });
+    expect(cardScopedValue(first.button, ".role-kind-select")).toBe("evaluator");
+    expect(cardScopedValue(second.button, ".role-kind-select")).toBe("reviewer");
   });
 
   it("trims and returns '' when the card or field is absent", () => {
-    const card = fakeCard({ ".conduct-resume-id": "  run-42  " });
-    expect(cardScopedValue(card.button, ".conduct-resume-id")).toBe("run-42");
+    const card = fakeCard({ ".role-kind-select": "  generator  " });
+    expect(cardScopedValue(card.button, ".role-kind-select")).toBe("generator");
     // a button not inside any .target card → '' (no throw)
-    expect(cardScopedValue({ closest: () => null }, ".conduct-resume-id")).toBe("");
+    expect(cardScopedValue({ closest: () => null }, ".role-kind-select")).toBe("");
     // a card missing this particular field → ''
-    expect(cardScopedValue(fakeCard({}).button, ".conduct-resume-id")).toBe("");
-  });
-
-  it("the SECOND target card's resume action sends ITS OWN runId in the /conduct body (behavioral)", async () => {
-    // Two allowlisted targets are rendered; only the SECOND card's runId is filled/clicked.
-    const first = fakeCard({ ".conduct-resume-id": "run-FIRST" });
-    const second = fakeCard({ ".conduct-resume-id": "run-SECOND" });
-    const bodies: Array<Record<string, unknown>> = [];
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      bodies.push(JSON.parse(init.body as string));
-      return jsonResponse(202, { jobId: "cr" });
-    });
-    const deps = { fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() };
-
-    // Reproduce exactly what dashboard.html's `runConductResume(el)` does for the SECOND card's
-    // button: resolve the runId scoped to that card, then POST /conduct with resume-only fields.
-    const resume = cardScopedValue(second.button, ".conduct-resume-id");
-    await triggerConduct(deps, { root: "/second", resume, auto: false });
-
-    expect(bodies).toHaveLength(1);
-    // `auto` rides along exactly as `runConductResume` sends it (resume-compatible field); the runId
-    // is the SECOND card's, which is the point of this test.
-    expect(bodies[0]).toEqual({ root: "/second", resume: "run-SECOND", auto: false });
-    // The old page-global `document.querySelector('.conduct-resume-id')` bug would have sent the
-    // FIRST card's runId — assert we did NOT.
-    expect(bodies[0]!.resume).not.toBe("run-FIRST");
-    // sanity: the first card genuinely holds a DIFFERENT id (fixture is non-vacuous).
-    expect(cardScopedValue(first.button, ".conduct-resume-id")).toBe("run-FIRST");
+    expect(cardScopedValue(fakeCard({}).button, ".role-kind-select")).toBe("");
   });
 });
 
-// --- console posture: mode / selection / drafts / launch guard (U4 two-mode redesign) ------------
-
-describe("console mode — closed set, default conduct, invalid-value fallback (A1)", () => {
-  it("exposes exactly the two valid postures with conduct as default", () => {
-    expect([...CONSOLE_MODES]).toEqual(["conduct", "full cycle"]);
-    expect(DEFAULT_CONSOLE_MODE).toBe("conduct");
-  });
-
-  it("normalizeMode accepts ONLY the two encodings, else falls back to conduct", () => {
-    expect(normalizeMode("conduct")).toBe("conduct");
-    expect(normalizeMode("full cycle")).toBe("full cycle");
-    for (const bad of ["banana", "", "Conduct", "full-cycle", "fullcycle", undefined, null, 3, {}]) {
-      expect(normalizeMode(bad as unknown as string)).toBe("conduct");
-    }
-  });
-
-  it("init with EMPTY storage → conduct; with an INVALID seed (\"banana\") → conduct", () => {
-    const view1 = fakeView();
-    const state1 = createConsoleState();
-    const mode1 = initConsoleMode({ storage: fakeModeStore(undefined), view: view1, state: state1 });
-    expect(mode1).toBe("conduct");
-    expect(state1.mode).toBe("conduct");
-    expect(view1.renderMode).toHaveBeenCalledWith("conduct");
-
-    const view2 = fakeView();
-    const state2 = createConsoleState();
-    const mode2 = initConsoleMode({ storage: fakeModeStore("banana"), view: view2, state: state2 });
-    expect(mode2).toBe("conduct");
-    expect(view2.renderMode).toHaveBeenCalledWith("conduct");
-  });
-});
-
-describe("console mode — persistence + toggle drives rendering (A2)", () => {
-  it("init RESTORES a persisted full-cycle value", () => {
-    const view = fakeView();
-    const state = createConsoleState();
-    const mode = initConsoleMode({ storage: fakeModeStore("full cycle"), view, state });
-    expect(mode).toBe("full cycle");
-    expect(state.mode).toBe("full cycle");
-    expect(view.renderMode).toHaveBeenCalledWith("full cycle");
-  });
-
-  it("toggling WRITES the new value to storage AND drives a re-render with the new mode", () => {
-    const storage = fakeModeStore("conduct");
-    const view = fakeView();
-    const state = createConsoleState();
-    const mode = setConsoleMode({ storage, view, state }, "full cycle");
-    expect(mode).toBe("full cycle");
-    expect(state.mode).toBe("full cycle");
-    expect(storage.setMode).toHaveBeenCalledWith("full cycle"); // persisted
-    expect(view.renderMode).toHaveBeenCalledWith("full cycle"); // rendered
-  });
-
-  it("an invalid toggle value is coerced to conduct before persisting/rendering", () => {
-    const storage = fakeModeStore("full cycle");
-    const view = fakeView();
-    const state = createConsoleState();
-    const mode = setConsoleMode({ storage, view, state }, "banana");
-    expect(mode).toBe("conduct");
-    expect(storage.setMode).toHaveBeenCalledWith("conduct");
-    expect(view.renderMode).toHaveBeenCalledWith("conduct");
-  });
-});
-
-describe("selectTarget — the ONE selection choke point drives BOTH surfaces (A7)", () => {
-  it("updates the selected root and re-renders the rail cards AND the deck", () => {
+describe("selectTarget — the ONE selection choke point (A7)", () => {
+  it("updates the selected root and re-renders the rail cards", () => {
     const view = fakeView();
     const state = createConsoleState();
     selectTarget({ view, state }, "/tmp/proj-b");
     expect(state.selectedRoot).toBe("/tmp/proj-b");
     expect(view.renderTargets).toHaveBeenCalled(); // rail card selection
-    expect(view.renderDeck).toHaveBeenCalled(); // deck target selector
-  });
-});
-
-describe("per-target prompt drafts survive target switches (A6)", () => {
-  it("A→type→B→type→back-to-A restores A's exact text (not one shared buffer)", () => {
-    const state = createConsoleState();
-    // select A, type A's draft
-    selectTarget({ view: fakeView(), state }, "/tmp/proj-a");
-    setPromptDraft(state, "/tmp/proj-a", "add dark mode");
-    // select B, type a DIFFERENT draft
-    selectTarget({ view: fakeView(), state }, "/tmp/proj-b");
-    setPromptDraft(state, "/tmp/proj-b", "fix the login bug");
-    // switch back to A — A's text is intact, B's too
-    selectTarget({ view: fakeView(), state }, "/tmp/proj-a");
-    expect(getPromptDraft(state, "/tmp/proj-a")).toBe("add dark mode");
-    expect(getPromptDraft(state, "/tmp/proj-b")).toBe("fix the login bug");
-    // a never-typed target has an empty draft
-    expect(getPromptDraft(state, "/tmp/proj-c")).toBe("");
-  });
-});
-
-describe("empty-prompt launch guard — non-degenerate triple (A5)", () => {
-  it("whitespace-only prompt disables launch (ZERO fetch); the SAME state with text fires EXACTLY ONE POST /conduct", async () => {
-    const calls: string[] = [];
-    const fetchImpl = vi.fn(async (url: string) => {
-      calls.push(url);
-      return jsonResponse(202, { jobId: "cjob-1" });
-    });
-    const view = fakeView();
-    const deps = { fetchImpl, storage: fakeStorage(TOKEN), view };
-
-    // whitespace-only prompt: predicate blank, no fetch, a visible reason surfaces
-    expect(isBlankPrompt("  \n  ")).toBe(true);
-    const blank = await launchConduct(deps, { root: "/tmp/proj-a", prompt: "  \n  " });
-    expect(blank).toEqual({ launched: false });
-    expect(calls).toHaveLength(0);
-    expect(view.showPromptRequired).toHaveBeenCalled();
-
-    // same deck state, now a non-empty prompt: enabled, exactly one POST /conduct
-    expect(isBlankPrompt("add dark mode")).toBe(false);
-    const ok = await launchConduct(deps, { root: "/tmp/proj-a", prompt: "add dark mode" });
-    expect(ok).toEqual({ launched: true });
-    expect(calls).toEqual(["/conduct"]);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("POST /conduct body — full-control + minimal deep-equal fixtures (A3, A4)", () => {
-  async function bodyFor(params: Record<string, unknown>) {
-    let sent: unknown;
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      sent = JSON.parse(init.body as string);
-      return jsonResponse(202, { jobId: "c" });
-    });
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, params);
-    return sent;
-  }
-
-  it("full-control (non-default brain) → body DEEP-EQUALS exactly the fixture, no extra keys", async () => {
-    expect(
-      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 }),
-    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, budget: 2.5, maxTurns: 40 });
-  });
-
-  it("minimal request → body deep-equals {root, prompt} only", async () => {
-    expect(await bodyFor({ root: "/tmp/proj-a", prompt: "fix login" })).toEqual({ root: "/tmp/proj-a", prompt: "fix login" });
-  });
-
-  it("resume path → only {root, resume, auto?, commit?, merge?, land?, push?} — no prompt, no run-shaping fields (A4)", async () => {
-    expect(await bodyFor({ root: "/tmp/proj-a", resume: "run-42", auto: false })).toEqual({ root: "/tmp/proj-a", resume: "run-42", auto: false });
-  });
-
-  it("full-control WITH land+push → body deep-equals the fixture including land:true, push:true", async () => {
-    expect(
-      await bodyFor({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 }),
-    ).toEqual({ root: "/tmp/proj-a", prompt: "add dark mode", mode: "hybrid", maxUnits: 3, auto: true, commit: true, merge: true, land: true, push: true, budget: 2.5, maxTurns: 40 });
-  });
-
-  it("resume WITH push → body deep-equals {root, resume, auto, commit:true, merge:true, land:true, push:true} (chain implied)", async () => {
-    expect(await bodyFor({ root: "/tmp/proj-a", resume: "run-42", auto: false, push: true })).toEqual({
-      root: "/tmp/proj-a",
-      resume: "run-42",
-      auto: false,
-      commit: true,
-      merge: true,
-      land: true,
-      push: true,
-    });
-  });
-});
-
-describe("merge ⇒ commit coupling with a defined, non-sticky reverse transition (A19)", () => {
-  async function bodyFor(params: Record<string, unknown>) {
-    let sent: unknown;
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      sent = JSON.parse(init.body as string);
-      return jsonResponse(202, { jobId: "c" });
-    });
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, params);
-    return sent;
-  }
-
-  it("merge ON with commit toggle OFF → body carries commit:true AND merge:true", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: false, merge: true })).toEqual({ root: "/a", prompt: "p", commit: true, merge: true });
-  });
-
-  it("then merge toggled OFF (commit still off) → body carries NEITHER commit nor merge (never left forced on)", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: false, merge: false })).toEqual({ root: "/a", prompt: "p" });
-  });
-
-  it("contrast: commit ON + merge OFF → commit:true, no merge key", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: true, merge: false })).toEqual({ root: "/a", prompt: "p", commit: true });
-  });
-});
-
-describe("full landing-tier chain coupling (push ⇒ land ⇒ merge ⇒ commit), non-sticky reverse (assertion 3)", () => {
-  async function bodyFor(params: Record<string, unknown>) {
-    let sent: unknown;
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      sent = JSON.parse(init.body as string);
-      return jsonResponse(202, { jobId: "c" });
-    });
-    await triggerConduct({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, params);
-    return sent;
-  }
-
-  it("push ON alone → body carries commit:true, merge:true, land:true, push:true (all four implied)", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", push: true })).toEqual({
-      root: "/a", prompt: "p", commit: true, merge: true, land: true, push: true,
-    });
-  });
-
-  it("land ON alone → body carries commit:true, merge:true, land:true, NO push key", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", land: true })).toEqual({
-      root: "/a", prompt: "p", commit: true, merge: true, land: true,
-    });
-  });
-
-  it("push ON then cleared (land still ON) → push key drops; land/merge/commit remain", async () => {
-    // Simulates the toggle sequence: first push is ON, then the operator turns push OFF but leaves land ON.
-    expect(await bodyFor({ root: "/a", prompt: "p", land: true, push: true })).toEqual({
-      root: "/a", prompt: "p", commit: true, merge: true, land: true, push: true,
-    });
-    expect(await bodyFor({ root: "/a", prompt: "p", land: true, push: false })).toEqual({
-      root: "/a", prompt: "p", commit: true, merge: true, land: true,
-    });
-  });
-
-  it("all landing toggles cleared → NONE of commit/merge/land/push ride along (never sticky)", async () => {
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: false, merge: false, land: false, push: false })).toEqual({
-      root: "/a", prompt: "p",
-    });
-  });
-
-  it("a PREVIOUSLY-tracked deeper toggle absent from the new call does not leak — clearing push+land in a fresh call with only commit ON yields commit:true only", async () => {
-    // Probe: a call that carries only `commit` (land/push simply absent, not explicitly false) must not
-    // resurrect them — absence behaves the same as false, never sticky from a prior invocation.
-    expect(await bodyFor({ root: "/a", prompt: "p", commit: true })).toEqual({ root: "/a", prompt: "p", commit: true });
-  });
-});
-
-describe("boot autofocus is DURABLE across the async /projects load (A20a)", () => {
-  it("conduct mode: after projects load rebuilds the deck, focus is restored to the hero prompt (AFTER the rebuild)", async () => {
-    const order: string[] = [];
-    const view = fakeView();
-    view.renderProjects = vi.fn(() => order.push("renderProjects"));
-    view.focusPrompt = vi.fn(() => order.push("focusPrompt"));
-    const state = createConsoleState(); // default conduct
-    const fetchImpl = vi.fn(async () => jsonResponse(200, { projects: [{ root: "/a", phase: "build", next: "x" }] }));
-    await refreshProjects({ fetchImpl, storage: fakeStorage(TOKEN), view, state });
-    expect(view.renderProjects).toHaveBeenCalledTimes(1);
-    expect(view.focusPrompt).toHaveBeenCalledTimes(1);
-    // focus lands AFTER the deck is rebuilt, so the FINAL (loaded) textarea owns focus — not the
-    // transient boot-time one that renderProjects replaced.
-    expect(order).toEqual(["renderProjects", "focusPrompt"]);
-  });
-
-  it("full-cycle mode: the hidden deck prompt does NOT steal focus on project load", async () => {
-    const view = fakeView();
-    const state = { ...createConsoleState(), mode: "full cycle" };
-    const fetchImpl = vi.fn(async () => jsonResponse(200, { projects: [{ root: "/a", phase: "build", next: "x" }] }));
-    await refreshProjects({ fetchImpl, storage: fakeStorage(TOKEN), view, state });
-    expect(view.renderProjects).toHaveBeenCalledTimes(1);
-    expect(view.focusPrompt).not.toHaveBeenCalled();
   });
 });
 
 describe("DOM-free proven behaviorally (A13a)", () => {
-  it("runs in a plain Node env (no document) yet every console-posture flow works", async () => {
+  it("runs in a plain Node env (no document) yet the console-state flows work", async () => {
     // Precondition: vitest's plain Node env has no DOM — any direct document/window/localStorage/
     // sessionStorage access on an executed path would throw ReferenceError and fail this test. (Read via
     // `globalThis` so the assertion type-checks without pulling in the DOM lib.)
     expect(typeof (globalThis as Record<string, unknown>).document).toBe("undefined");
 
-    const storage = fakeModeStore("full cycle");
     const view = fakeView();
     const state = createConsoleState();
-    expect(initConsoleMode({ storage, view, state })).toBe("full cycle");
-    expect(setConsoleMode({ storage, view, state }, "conduct")).toBe("conduct");
     selectTarget({ view, state }, "/tmp/proj-a");
-    setPromptDraft(state, "/tmp/proj-a", "draft text");
-    expect(getPromptDraft(state, "/tmp/proj-a")).toBe("draft text");
+    expect(state.selectedRoot).toBe("/tmp/proj-a");
 
     const fetchImpl = vi.fn(async () => jsonResponse(202, { jobId: "j" }));
-    await launchConduct({ fetchImpl, storage: fakeStorage(TOKEN), view }, { root: "/tmp/proj-a", prompt: "go" });
+    await triggerPhase({ fetchImpl, storage: fakeStorage(TOKEN), view }, "build", { root: "/tmp/proj-a" });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });
 
-describe("pollJob — pendingDecisions drive the view, projected (no raw field crosses)", () => {
-  it("a job with pendingDecisions is projected to the allowlist fields before renderJob", async () => {
-    const fetchImpl = vi.fn(async () =>
-      jsonResponse(200, {
-        id: "cjob-1",
-        kind: "conduct",
-        status: "running",
-        log: "",
-        createdAt: 1,
-        pendingDecisions: [
-          // a planted extra field must be dropped by the client projection too:
-          { seq: 1, unit: "unit-001", kind: "unit-exhausted", question: "Q?", options: ["finalize", "abandon"], default: "finalize", expiresAt: "z", secret: "CLIENT-LEAK" },
-        ],
-      }),
-    );
-    const view = fakeView();
-    await pollJob({ fetchImpl, storage: fakeStorage(TOKEN), view }, "cjob-1");
-    expect(view.renderJob).toHaveBeenCalledTimes(1);
-    const arg = view.renderJob.mock.calls[0]![0] as { status: string; pendingDecisions: Array<Record<string, unknown>> };
-    expect(arg.status).toBe("running");
-    expect(arg.pendingDecisions).toEqual([
-      { seq: 1, unit: "unit-001", kind: "unit-exhausted", question: "Q?", options: ["finalize", "abandon"], default: "finalize", expiresAt: "z" },
-    ]);
-    expect(JSON.stringify(arg.pendingDecisions)).not.toContain("CLIENT-LEAK");
-  });
-
-  it("a job without pendingDecisions passes through unchanged", async () => {
+describe("pollJob — the job drives the view", () => {
+  it("a job passes through unchanged", async () => {
     const fetchImpl = vi.fn(async () => jsonResponse(200, { id: "j", kind: "build", status: "running", log: "", createdAt: 1 }));
     const view = fakeView();
     await pollJob({ fetchImpl, storage: fakeStorage(TOKEN), view }, "j");
     expect(view.renderJob).toHaveBeenCalledWith({ id: "j", kind: "build", status: "running", log: "", createdAt: 1 });
-  });
-});
-
-describe("submitDecision — posts {seq, answer, note?} and refreshes", () => {
-  it("posts to /jobs/:id/decision with the exact body, then re-polls the job on success", async () => {
-    const seen: Array<{ url: string; init: RequestInit }> = [];
-    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
-      seen.push({ url, init });
-      if (url === "/jobs/cjob-1/decision") return jsonResponse(200, { ok: true, seq: 1, chosen: "abandon" });
-      return jsonResponse(200, { id: "cjob-1", kind: "conduct", status: "running", log: "", createdAt: 1, pendingDecisions: [] });
-    });
-    const view = fakeView();
-    await submitDecision({ fetchImpl, storage: fakeStorage(TOKEN), view }, "cjob-1", { seq: 1, answer: "abandon", note: "why" });
-    expect(seen[0]!.url).toBe("/jobs/cjob-1/decision");
-    expect(seen[0]!.init.method).toBe("POST");
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ seq: 1, answer: "abandon", note: "why" });
-    // refresh happened (a second call to GET /jobs/:id), and the answered job re-rendered.
-    expect(seen[1]!.url).toBe("/jobs/cjob-1");
-    expect(view.renderJob).toHaveBeenCalled();
-  });
-
-  it("an empty note is omitted from the body", async () => {
-    const seen: Array<{ init: RequestInit }> = [];
-    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
-      seen.push({ init });
-      if (url.endsWith("/decision")) return jsonResponse(200, { ok: true });
-      return jsonResponse(200, { id: "j", status: "running", pendingDecisions: [] });
-    });
-    await submitDecision({ fetchImpl, storage: fakeStorage(TOKEN), view: fakeView() }, "j", { seq: 2, answer: "finalize", note: "" });
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({ seq: 2, answer: "finalize" });
-  });
-
-  it("a 409 (already resolved) routes to the lock toast; a 401 clears the token", async () => {
-    const fetch409 = vi.fn(async () => jsonResponse(409, { error: "already resolved", jobId: "j" }));
-    const view409 = fakeView();
-    await submitDecision({ fetchImpl: fetch409, storage: fakeStorage(TOKEN), view: view409 }, "j", { seq: 1, answer: "finalize" });
-    expect(view409.showLockToast).toHaveBeenCalled();
-
-    const fetch401 = vi.fn(async () => jsonResponse(401, { error: "unauthorized" }));
-    const storage = fakeStorage(TOKEN);
-    const view401 = fakeView();
-    await submitDecision({ fetchImpl: fetch401, storage, view: view401 }, "j", { seq: 1, answer: "finalize" });
-    expect(storage.clearToken).toHaveBeenCalled();
-    expect(view401.showReauth).toHaveBeenCalled();
   });
 });
 
@@ -1082,150 +637,61 @@ describe("the real served page (real dashboard.html + dashboard.client.js, real 
     expect(body).toMatch(/function triggerRole\(/);
   });
 
-  it("exposes a conduct trigger (prompt + mode + auto + max-units) wired to the real controller", () => {
+  it("the removed conduct surface is gone: no deck, mode switch, conduct trigger or decision card", () => {
     const body = servedBody();
-    expect(body).toMatch(/data-action=["']run-conduct["']/);
-    expect(body).toContain("conduct-prompt");
-    expect(body).toContain("conduct-mode-select");
-    expect(body).toMatch(/data-action=["']toggle-conduct-auto["']/);
-    expect(body).toMatch(/data-action=["']step-units["']/);
-    // the page's run-conduct wiring calls the exported controller, not a bespoke fetch.
-    expect(body).toMatch(/function triggerConduct\(/);
-    expect(body).not.toMatch(/\son(?:click|change)\s*=/i); // still no inline handlers
-  });
-
-  it("exposes the conduct commit/merge/land/push toggles + a resume affordance in the trigger card", () => {
-    const body = servedBody();
-    expect(body).toMatch(/data-action=["']toggle-conduct-commit["']/);
-    expect(body).toMatch(/data-action=["']toggle-conduct-merge["']/);
-    expect(body).toMatch(/data-action=["']toggle-conduct-land["']/);
-    expect(body).toMatch(/data-action=["']toggle-conduct-push["']/);
-    // Both new toggles carry the same role/aria-checked wiring as the existing ones.
-    expect(body).toMatch(/data-action="toggle-conduct-land"[^>]*role="switch"[^>]*aria-checked=/);
-    expect(body).toMatch(/data-action="toggle-conduct-push"[^>]*role="switch"[^>]*aria-checked=/);
-    // resume affordance: a runId input + a run-conduct-resume action, both wired to the real controller.
-    expect(body).toMatch(/data-action=["']run-conduct-resume["']/);
-    expect(body).toContain("conduct-resume-id");
-    expect(body).toMatch(/function runConductResume\(/);
-    expect(body).not.toMatch(/\son(?:click|change)\s*=/i); // still no inline handlers
+    for (const gone of [
+      'id="deck"',
+      'class="mode-switch"',
+      "data-mode=",
+      "run-conduct",
+      "toggle-conduct-",
+      "conduct-prompt",
+      "answer-decision",
+      "decision-card",
+      "badge-awaiting",
+      "pendingDecisions",
+      "localStorage",
+      "/conduct",
+      "/decision",
+    ]) {
+      expect(body).not.toContain(gone);
+    }
+    for (const fn of ["triggerConduct", "launchConduct", "submitDecision", "setConsoleMode", "initConsoleMode", "renderDeck"]) {
+      expect(body).not.toMatch(new RegExp(`function ${fn}\\(`));
+    }
   });
 
   it("per-card reads (role kind) go through the card-scoped helper, NOT a page-global querySelector", () => {
     const body = servedBody();
-    // The conduct prompt/resume now live in the singular full-width deck (read by id), so there is no
-    // page-global `.conduct-prompt`/`.conduct-resume-id` lookup that could read the wrong card.
-    expect(body).not.toMatch(/document\.querySelector\(\s*['"]\.conduct-resume-id['"]\s*\)/);
-    expect(body).not.toMatch(/document\.querySelector\(\s*['"]\.conduct-prompt['"]\s*\)/);
-    // The remaining per-card control (the full-cycle role-kind select) is read scoped to the clicked
+    // The per-card control (the role-kind select) is read scoped to the clicked
     // card via the helper (walks up to `.target` via `closest`), never a page-global first match.
     expect(body).not.toMatch(/document\.querySelector\(\s*['"]\.role-kind-select['"]\s*\)/);
     expect(body).toMatch(/function cardScopedValue\(/);
     expect(body).toMatch(/cardScopedValue\(\s*el\s*,\s*['"]\.role-kind-select['"]\s*\)/);
   });
 
-  it("exposes the decision card + answer flow (answer-decision data-action → submitDecision) with an awaiting badge", () => {
+  it("every card carries the phase surface (build/reflect/…/role + fresh toggle) via targetActions (A9)", () => {
     const body = servedBody();
-    expect(body).toMatch(/data-action=["']answer-decision["']/);
-    expect(body).toContain("decision-card");
-    expect(body).toContain("badge-awaiting"); // distinct pending visual state
-    // the answer flow uses the real controller (POST /jobs/:id/decision), not a bespoke fetch.
-    expect(body).toMatch(/function submitDecision\(/);
-  });
-
-  // ---- two-mode redesign: header mode switch + conduct deck + slim cards ----
-
-  it("carries the header mode switch (conduct | full cycle), default conduct, backed by the controller", () => {
-    const body = servedBody();
-    expect(body).toContain('class="mode-switch"');
-    expect(body).toMatch(/data-action=["']set-mode["'][^>]*data-mode=["']conduct["']/);
-    expect(body).toMatch(/data-action=["']set-mode["'][^>]*data-mode=["']full cycle["']/);
-    // the app container defaults to conduct posture; the switch calls the real controller.
-    expect(body).toMatch(/data-mode=["']conduct["']/);
-    expect(body).toMatch(/function setConsoleMode\(/);
-    expect(body).toMatch(/function initConsoleMode\(/);
-    expect(body).not.toMatch(/\son(?:click|change)\s*=/i); // still no inline handlers
-  });
-
-  it("the deck exists, is hidden ONLY in full-cycle mode, and carries the pipeline strip tokens (A10)", () => {
-    const body = servedBody();
-    expect(body).toContain('id="deck"');
-    // deck hidden only in the expert full-cycle posture (data-mode attribute selector).
-    expect(body).toMatch(/\[data-mode=["']full cycle["']\]\s*\.deck\s*\{[^}]*display:\s*none/);
-    // the pipeline strip renders the real sequence tokens, in order.
-    for (const token of ["decompose", "contract", "generate", "evaluate", "decide"]) {
-      expect(body).toContain(token);
-    }
-    expect(body).toContain("pipeline");
-  });
-
-  it("the deck is the conduct front door: hero prompt, brain select, target chips, launch + resume", () => {
-    const body = servedBody();
-    expect(body).toContain("deck-prompt");
-    expect(body).toContain("conduct-prompt");
-    expect(body).toContain("deck-chip"); // target selector chips synced with the rail
-    expect(body).toContain("conduct-mode-select");
-    expect(body).toMatch(/data-action=["']run-conduct["']/);
-    expect(body).toMatch(/data-action=["']run-conduct-resume["']/);
-    expect(body).toContain("conduct-resume-id");
-    // launch is disabled-with-reason when the prompt is blank (guard wired to the controller).
-    expect(body).toMatch(/function launchConduct\(/);
-    expect(body).toContain("deck-reason");
-    // the deck routes selection through the ONE choke point (chip → chooseTarget → selectTarget).
-    expect(body).toMatch(/function selectTarget\(/);
-  });
-
-  it("conduct-mode cards are slim selectors (no action buttons); full-cycle reveals the phase surface (A9)", () => {
-    const body = servedBody();
-    // the phase-action block is emitted by a dedicated helper, only when full cycle is active.
     expect(body).toMatch(/function targetActions\(/);
-    expect(body).toMatch(/fullCycle\s*\?\s*targetActions\(t\)\s*:\s*''/);
-    // full-cycle actions still exist in the source (build/reflect/…/role + fresh toggle).
+    expect(body).toMatch(/\$\{targetActions\(t\)\}/);
     expect(body).toMatch(/data-action=["']trigger["'][^>]*data-phase=["']build["']/);
     expect(body).toMatch(/data-action=["']run-role["']/);
     expect(body).toMatch(/data-action=["']toggle-fresh["']/);
-    // conduct-mode cards slim down via the data-mode selector (no visible actions).
-    expect(body).toMatch(/\[data-mode=["']conduct["']\]\s*\.target\s*\.actions\s*\{[^}]*display:\s*none/);
+    expect(body).toMatch(/function selectTarget\(/);
   });
 
-  it("jobs feed + detail stage render OUTSIDE the mode-conditional branches (present in BOTH modes, A11)", () => {
+  it("jobs feed + detail stage are always in the markup (A11)", () => {
     const body = servedBody();
-    // the grid (targets rail + jobs feed + stage) is not gated by data-mode — only the deck and the
-    // card variant are. The feed/stage containers are always in the markup.
     expect(body).toContain('id="jobList"');
     expect(body).toContain('id="stage"');
-    // no CSS hides the feed/stage per mode.
-    expect(body).not.toMatch(/\[data-mode=[^\]]*\]\s*#jobList\s*\{[^}]*display:\s*none/);
-    expect(body).not.toMatch(/\[data-mode=[^\]]*\]\s*#stage\s*\{[^}]*display:\s*none/);
   });
 
-  it("UI qualities: autofocus, theme tokens, narrow-width handling, reduced-motion, visible focus (A20)", () => {
+  it("UI qualities: theme tokens, narrow-width handling, reduced-motion, visible focus (A20)", () => {
     const body = servedBody();
-    // (a) the prompt receives focus on conduct-mode entry/boot AND the focus survives the async
-    // /projects load: refreshProjects re-focuses via the view's focusPrompt seam after the rebuild.
-    expect(body).toMatch(/function focusDeckPrompt\(/);
-    expect(body).toMatch(/if \(mode === ["']conduct["']\) focusDeckPrompt\(\)/);
-    expect(body).toMatch(/focusPrompt\(\)\s*\{\s*focusDeckPrompt\(\)/);
-    expect(body).toMatch(/deps\.view\.focusPrompt\(\)/);
-    // (b) deck/mode CSS uses the shared theme tokens and the light theme covers it.
-    expect(body).toMatch(/\.deck-prompt\s*\{[^}]*var\(--/);
-    expect(body).toMatch(/\.mode-switch\b[^{]*\{[^}]*var\(--/);
     expect(body).toMatch(/:root\[data-theme=["']light["']\]/);
-    // (c) narrow-width handling for the deck (media query + wrap, no fixed px width forcing overflow).
     expect(body).toMatch(/@media\s*\(max-width:\s*820px\)/);
-    const deckRules = body.match(/\.deck[\w-]*\s*\{[^}]*\}/g) ?? [];
-    for (const rule of deckRules) expect(rule).not.toMatch(/\bwidth\s*:\s*\d+px/);
-    // (d) animations/transitions gated by prefers-reduced-motion.
     expect(body).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-    // (e) visible keyboard focus on the switch + deck controls (focus-visible), no bare outline:none.
-    expect(body).toMatch(/\.mode-switch button:focus-visible\s*\{[^}]*outline/);
     expect(body).toMatch(/:focus-visible\s*\{[^}]*outline/);
-  });
-
-  it("the mode posture is persisted via localStorage in the boot layer (grep hit)", () => {
-    const body = servedBody();
-    expect(body).toContain("localStorage");
-    expect(body).toMatch(/getMode\s*\(\)/);
-    expect(body).toMatch(/setMode\s*\(/);
   });
 });
 
@@ -1499,9 +965,9 @@ describe("the real served page consults the change-detection helpers (no ad-hoc 
 // --- rehydrateJobs controller (GET /jobs → view.rehydrateJobs) ----------------------------------
 
 describe("rehydrateJobs — the GET /jobs listing → feed rehydration controller", () => {
-  it("fetches GET /jobs and hands the projected listing to view.rehydrateJobs", async () => {
+  it("fetches GET /jobs and hands the listing to view.rehydrateJobs", async () => {
     const serverJobs = [
-      { id: "j2", kind: "conduct", status: "running", createdAt: 3, pendingDecisions: [{ seq: 1, unit: "u", kind: "k", question: "Q", options: ["a", "b"], default: "a", expiresAt: "z", secret: "SHOULD-BE-DROPPED" }] },
+      { id: "j2", kind: "reflect", status: "running", createdAt: 3 },
       { id: "j1", kind: "build", status: "succeeded", createdAt: 1 },
     ];
     let calledUrl = "";
@@ -1514,10 +980,7 @@ describe("rehydrateJobs — the GET /jobs listing → feed rehydration controlle
     expect(calledUrl).toBe("/jobs");
     expect(view.rehydrateJobs).toHaveBeenCalledOnce();
     const handed = view.rehydrateJobs.mock.calls[0]![0] as any[]; // eslint-disable-line @typescript-eslint/no-explicit-any
-    expect(handed.map((j) => j.id)).toEqual(["j2", "j1"]);
-    // pendingDecisions were re-projected (defense in depth): the planted extra field is gone.
-    expect(JSON.stringify(handed)).not.toContain("SHOULD-BE-DROPPED");
-    expect(handed[0].pendingDecisions[0]).toEqual({ seq: 1, unit: "u", kind: "k", question: "Q", options: ["a", "b"], default: "a", expiresAt: "z" });
+    expect(handed).toEqual(serverJobs);
   });
 
   it("a 401 routes to re-auth (never populates the feed)", async () => {
@@ -1680,30 +1143,15 @@ describe("applyEvents — pure reducer folding an /events delta onto tracked job
     expect(jobs.get("j-cancel")!.status).toBe("canceled");
   });
 
-  it("decision_parked attaches a {seq, question} marker into pendingDecisions (feed badge reflects it)", () => {
-    const base = new Map([["j1", { id: "j1", kind: "conduct", root: "/r", status: "running" }]]);
-    const { jobs } = applyEvents(base, ["j1"], [{ type: "decision_parked", jobId: "j1", seq: 3, question: "merge?" }]);
-    expect(jobs.get("j1")!.pendingDecisions).toEqual([{ seq: 3, question: "merge?" }]);
-  });
-
-  it("decision_parked is additive to an existing FULL pendingDecisions entry from a /jobs/:id projection", () => {
-    const base = new Map([
-      [
-        "j1",
-        {
-          id: "j1",
-          kind: "conduct",
-          root: "/r",
-          status: "running",
-          pendingDecisions: [{ seq: 1, unit: "u", kind: "k", question: "first?", options: ["a", "b"], default: "a", expiresAt: "z" }],
-        },
-      ],
+  it("an old feed's decision_parked event (removed with sparra conduct) is skipped — no row, no state change", () => {
+    const base = new Map([["j1", { id: "j1", kind: "build", root: "/r", status: "running" }]]);
+    const { jobs, order } = applyEvents(base, ["j1"], [
+      { type: "decision_parked", jobId: "j1", seq: 3, question: "merge?" },
+      { type: "decision_parked", jobId: "j9", seq: 1, question: "q" },
     ]);
-    const { jobs } = applyEvents(base, ["j1"], [{ type: "decision_parked", jobId: "j1", seq: 2, question: "second?" }]);
-    expect(jobs.get("j1")!.pendingDecisions).toEqual([
-      { seq: 1, unit: "u", kind: "k", question: "first?", options: ["a", "b"], default: "a", expiresAt: "z" },
-      { seq: 2, question: "second?" },
-    ]);
+    expect(jobs.get("j1")).toEqual({ id: "j1", kind: "build", root: "/r", status: "running" });
+    expect(jobs.has("j9")).toBe(false);
+    expect(order).toEqual(["j1"]);
   });
 
   it("an unrecognized event type, or an event missing jobId, is tolerated (no throw, no state change)", () => {
@@ -1725,7 +1173,6 @@ describe("applyEvents — pure reducer folding an /events delta onto tracked job
     const events = [
       { type: "job_started", jobId: "new-1", kind: "build", root: "/r" },
       { type: "job_done", jobId: "done-1", status: "succeeded" },
-      { type: "decision_parked", jobId: "j1", seq: 1, question: "Q?" },
     ];
     const once = applyEvents(new Map(), [], events);
     const twice = applyEvents(once.jobs, once.order, events);
@@ -1735,19 +1182,13 @@ describe("applyEvents — pure reducer folding an /events delta onto tracked job
 
   it("is idempotent atop a rehydrateJobs snapshot: the since=0 seed batch never double-counts", () => {
     // Simulate: GET /jobs rehydration already populated a job, then the since=0 GET /events batch
-    // reports the SAME job's lifecycle — applying it must not create a duplicate row or pending marker.
-    const rehydrated = new Map([
-      ["j1", { id: "j1", kind: "conduct", root: "/r", status: "running", pendingDecisions: [{ seq: 1, unit: "u", kind: "k", question: "Q?", options: ["a"], default: "a", expiresAt: "z" }] }],
-    ]);
+    // reports the SAME job's lifecycle — applying it must not create a duplicate row.
+    const rehydrated = new Map([["j1", { id: "j1", kind: "build", root: "/r", status: "running", log: "x" }]]);
     const order = ["j1"];
-    const seedBatch = [
-      { type: "job_started", jobId: "j1", kind: "conduct", root: "/r" },
-      { type: "decision_parked", jobId: "j1", seq: 1, question: "Q?" },
-    ];
+    const seedBatch = [{ type: "job_started", jobId: "j1", kind: "build", root: "/r" }];
     const { jobs, order: order2 } = applyEvents(rehydrated, order, seedBatch);
     expect(order2).toEqual(["j1"]); // no duplicate row
-    expect(jobs.get("j1")!.pendingDecisions).toHaveLength(1); // marker replaced, not duplicated
-    expect(jobs.get("j1")!.status).toBe("running");
+    expect(jobs.get("j1")).toEqual({ id: "j1", kind: "build", root: "/r", status: "running", log: "x" });
   });
 
   it("does not mutate its inputs (prevJobs Map / prevOrder array both left untouched)", () => {
@@ -1764,7 +1205,7 @@ describe("events batch flows through the SAME blink-free planJobFeed/applyJobFee
     // eslint-disable-line @typescript-eslint/no-explicit-any
     return order.map((id) => {
       const j = jobs.get(id);
-      return { id, sig: JSON.stringify({ status: j.status, pending: (j.pendingDecisions || []).length }), html: `<div>${id}</div>` };
+      return { id, sig: JSON.stringify({ status: j.status }), html: `<div>${id}</div>` };
     });
   }
 
@@ -1818,7 +1259,6 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
   interface VMOpts {
     token?: string;
     hash?: string;
-    mode?: string;
     respond: (url: string, method: string) => { status: number; data: unknown };
   }
 
@@ -1884,7 +1324,6 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
     const sessionData = new Map<string, string>();
     if (opts.token !== undefined) sessionData.set("sparra-bridge-token", opts.token);
     const localData = new Map<string, string>();
-    if (opts.mode !== undefined) localData.set("sparra-bridge-mode", opts.mode);
     const mkStore = (m: Map<string, string>) => ({
       getItem(k: string) { return m.has(k) ? m.get(k) : null; },
       setItem(k: string, v: string) { m.set(k, String(v)); },
@@ -1937,7 +1376,7 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
   const EPILOGUE =
-    "\n;globalThis.__vm = { state, view, storage, boot, submitAuth, selectJob, restoreHashSelection, rehydrateJobs, ensurePolling, controllerDeps, renderDeck, runConduct, runConductResume };";
+    "\n;globalThis.__vm = { state, view, storage, boot, submitAuth, selectJob, restoreHashSelection, rehydrateJobs, ensurePolling, controllerDeps };";
 
   async function boot(opts: VMOpts) {
     const env = makeEnv(opts);
@@ -1954,7 +1393,7 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
       return {
         status: 200,
         data: [
-          { id: "job-c", kind: "conduct", root: "/r", status: "running", createdAt: 3000, pendingDecisions: [{ seq: 1, unit: "u", kind: "k", question: "Q?", options: ["a", "b"], default: "a", expiresAt: "z" }] },
+          { id: "job-c", kind: "build", root: "/r", status: "running", createdAt: 3000 },
           { id: "job-b", kind: "reflect", root: "/r", status: "succeeded", createdAt: 2000 },
           { id: "job-a", kind: "build", root: "/r", status: "failed", createdAt: 1000 },
         ],
@@ -1967,12 +1406,12 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
   it("(7a) stored token → boot fetches GET /jobs and populates the real feed via applyJobFeed", async () => {
     const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
     expect(env.fetchCalls.some((c) => c.url === "/jobs" && c.method === "GET")).toBe(true);
-    // The feed reflects server order (newest-first as served) and status/awaiting badges.
+    // The feed reflects server order (newest-first as served) and status badges.
     const feedHtml = env.getEl("jobList").innerHTML as string;
     expect(feedHtml.indexOf("job-c")).toBeGreaterThanOrEqual(0);
     expect(feedHtml.indexOf("job-c")).toBeLessThan(feedHtml.indexOf("job-b"));
     expect(feedHtml.indexOf("job-b")).toBeLessThan(feedHtml.indexOf("job-a"));
-    expect(feedHtml).toContain("badge-awaiting"); // job-c is parked
+    expect(feedHtml).toContain("badge-running");
     expect(feedHtml).toContain("badge-succeeded");
     expect(feedHtml).toContain("badge-failed");
     expect(api.state.jobOrder).toEqual(["job-c", "job-b", "job-a"]);
@@ -2008,7 +1447,7 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
     };
     const { env, api } = await boot({ token: TOKEN, respond });
     expect(api.state.jobOrder).toEqual([]);
-    api.view.rehydrateJobs([{ id: "elsewhere-1", kind: "conduct", root: "/r", status: "running", createdAt: 5 }]);
+    api.view.rehydrateJobs([{ id: "elsewhere-1", kind: "build", root: "/r", status: "running", createdAt: 5 }]);
     await flush();
     expect(api.state.jobOrder).toContain("elsewhere-1");
     expect(env.getEl("jobList").innerHTML).toContain("elsewhere-1");
@@ -2022,8 +1461,8 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
     const respond: VMOpts["respond"] = (url) => {
       if (url === "/health") return { status: 200, data: { ok: true } };
       if (url === "/projects") return { status: 200, data: { projects: [] } };
-      if (url === "/jobs") return { status: 200, data: [{ id: "job-c", kind: "conduct", root: "/r", status: "running", createdAt: 3000 }] };
-      if (url === "/jobs/job-c") return { status: 200, data: { id: "job-c", kind: "conduct", root: "/r", status: jobcStatus, log: "" } };
+      if (url === "/jobs") return { status: 200, data: [{ id: "job-c", kind: "build", root: "/r", status: "running", createdAt: 3000 }] };
+      if (url === "/jobs/job-c") return { status: 200, data: { id: "job-c", kind: "build", root: "/r", status: jobcStatus, log: "" } };
       if (url.startsWith("/events")) return { status: 200, data: { events: [], cursor: 0 } };
       return { status: 404, data: {} };
     };
@@ -2149,7 +1588,7 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
       if (url.startsWith("/events")) {
         if (!eventsFired) {
           eventsFired = true;
-          return { status: 200, data: { events: [{ type: "job_started", jobId: "remote-1", kind: "conduct", root: "/other" }], cursor: 1 } };
+          return { status: 200, data: { events: [{ type: "job_started", jobId: "remote-1", kind: "build", root: "/other" }], cursor: 1 } };
         }
         return { status: 200, data: { events: [], cursor: 1 } };
       }
@@ -2174,10 +1613,9 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
     expect(gone.env.getEl("jobList").innerHTML).toContain("job-a"); // feed still rendered
   });
 
-  it("(12) hashchange switches selection; every selection path writes #job=<id>; mode persistence untouched", async () => {
-    const { env, api } = await boot({ token: TOKEN, hash: "#job=job-b", mode: "full cycle", respond: RUNNING_FEED });
+  it("(12) hashchange switches selection; every selection path writes #job=<id>", async () => {
+    const { env, api } = await boot({ token: TOKEN, hash: "#job=job-b", respond: RUNNING_FEED });
     expect(api.state.selectedJobId).toBe("job-b");
-    const modeBefore = env.localData.get("sparra-bridge-mode");
 
     // Browser back/forward to another job id.
     env.location.hash = "#job=job-a";
@@ -2192,96 +1630,17 @@ describe("served boot path in node:vm — rehydration, deep-link, poll (assertio
     api.view.recordJob({ phase: "build", root: "/r", jobId: "fresh-job" });
     expect(env.location.hash).toBe("#job=fresh-job");
 
-    // Persisted operating mode is unchanged by any hash operation.
-    expect(env.localData.get("sparra-bridge-mode")).toBe(modeBefore);
-    expect(env.localData.get("sparra-bridge-mode")).toBe("full cycle");
+    // No hash operation writes browser localStorage (the removed conduct posture was its only use).
+    expect(env.localData.size).toBe(0);
   });
 
-  describe("conduct deck land/push toggles: flip state, drive the coupling display, ride payloads", () => {
-    it("toggling land/push flips state.conductLand/conductPush and re-renders the deck", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      expect(api.state.conductLand).toBe(false);
-      expect(api.state.conductPush).toBe(false);
-      const before = env.writes.count;
-      api.state.conductLand = !api.state.conductLand;
-      api.renderDeck();
-      expect(api.state.conductLand).toBe(true);
-      expect(env.writes.count).toBeGreaterThan(before);
-
-      api.state.conductPush = !api.state.conductPush;
-      api.renderDeck();
-      expect(api.state.conductPush).toBe(true);
-    });
-
-    it("push ON lights land/merge/commit toggles as 'on' in the rendered deck (derived display chain)", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      api.state.conductPush = true;
-      api.renderDeck();
-      const html = env.getEl("deck").innerHTML as string;
-      const on = (action: string) => new RegExp(`data-action="toggle-conduct-${action}"[^>]*aria-checked="true"`).test(html);
-      expect(on("push")).toBe(true);
-      expect(on("land")).toBe(true);
-      expect(on("merge")).toBe(true);
-      expect(on("commit")).toBe(true);
-    });
-
-    it("land ON (push off) lights land/merge/commit but leaves push OFF", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      api.state.conductLand = true;
-      api.renderDeck();
-      const html = env.getEl("deck").innerHTML as string;
-      const checked = (action: string) => new RegExp(`data-action="toggle-conduct-${action}"[^>]*aria-checked="(true|false)"`).exec(html)?.[1];
-      expect(checked("land")).toBe("true");
-      expect(checked("merge")).toBe("true");
-      expect(checked("commit")).toBe("true");
-      expect(checked("push")).toBe("false");
-    });
-
-    it("all toggles OFF → none of commit/merge/land/push render as 'on'", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      api.renderDeck();
-      const html = env.getEl("deck").innerHTML as string;
-      const checked = (action: string) => new RegExp(`data-action="toggle-conduct-${action}"[^>]*aria-checked="(true|false)"`).exec(html)?.[1];
-      for (const action of ["commit", "merge", "land", "push"]) expect(checked(action)).toBe("false");
-    });
-
-    it("runConduct (fresh) includes land/push in the launched payload", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      api.state.selectedRoot = "/r";
-      api.state.promptDrafts.set("/r", "do a thing");
-      api.state.conductLand = true;
-      api.state.conductPush = true;
-      const sentBodies: string[] = [];
-      const origFetch = env.globals.fetch;
-      env.globals.fetch = async (url: string, init: any) => {
-        if (url === "/conduct" && init && init.body) sentBodies.push(init.body);
-        return origFetch(url, init);
-      };
-      api.runConduct({ dataset: { root: "/r" } });
-      await flush();
-      expect(sentBodies).toHaveLength(1);
-      const body = JSON.parse(sentBodies[0]!);
-      expect(body).toMatchObject({ root: "/r", prompt: "do a thing", land: true, push: true, merge: true, commit: true });
-    });
-
-    it("runConductResume includes land/push in the resume payload body", async () => {
-      const { env, api } = await boot({ token: TOKEN, respond: RUNNING_FEED });
-      api.state.selectedRoot = "/r";
-      api.state.conductResumeId = "run-77";
-      api.state.conductLand = true;
-      api.state.conductPush = true;
-      const sentBodies: string[] = [];
-      const origFetch = env.globals.fetch;
-      env.globals.fetch = async (url: string, init: any) => {
-        if (url === "/conduct" && init && init.body) sentBodies.push(init.body);
-        return origFetch(url, init);
-      };
-      api.runConductResume({ dataset: { root: "/r" } });
-      await flush();
-      expect(sentBodies).toHaveLength(1);
-      const body = JSON.parse(sentBodies[0]!);
-      expect(body).toMatchObject({ root: "/r", resume: "run-77", land: true, push: true, merge: true, commit: true });
-    });
+  it("boot renders the target cards with their phase surface (no deck, no mode switch)", async () => {
+    const respond: VMOpts["respond"] = (url) =>
+      url === "/projects" ? { status: 200, data: { projects: [{ root: "/r", phase: "build", next: "x" }] } } : RUNNING_FEED(url, "GET");
+    const { env } = await boot({ token: TOKEN, respond });
+    const cards = env.getEl("targetList").innerHTML as string;
+    expect(cards).toContain('data-phase="build"');
+    expect(cards).toContain('data-action="run-role"');
   });
 });
 /* eslint-enable @typescript-eslint/no-explicit-any */

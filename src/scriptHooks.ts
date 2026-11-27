@@ -18,7 +18,7 @@ import { warn as logWarn } from "./util/log.ts";
  * reserved key from the parent env copy BEFORE layering the ctx-derived vars back on, so a
  * stale parent-held value can never leak through for a field this call's ctx omits).
  *
- * Failure policy (the opt-in gate): "before" events (onRunStart/onPhaseStart/onUnitStart) can
+ * Failure policy (the opt-in gate): the "before" event (onPhaseStart) can
  * GATE the lifecycle step — a `required: true` hook that exits non-zero or times out stops the
  * rest of that event's hooks and reports a `gateFailure` for the caller to act on. Every other
  * event is best-effort: a failure only warns and the run continues (`required` on an AFTER event
@@ -77,7 +77,7 @@ export interface ScriptHookOutcome {
 
 /** "Before" events can gate their lifecycle step on a `required` hook failing; every other event
  *  is best-effort. One source of truth for the policy — testable directly. */
-const BEFORE_EVENTS: readonly ScriptHookEvent[] = ["onRunStart", "onPhaseStart", "onUnitStart"];
+const BEFORE_EVENTS: readonly ScriptHookEvent[] = ["onPhaseStart"];
 
 export function isBeforeEvent(event: ScriptHookEvent): boolean {
   return (BEFORE_EVENTS as readonly string[]).includes(event);

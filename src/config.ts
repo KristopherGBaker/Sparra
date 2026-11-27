@@ -67,16 +67,10 @@ export type PermissionPreset = "auto" | "acceptEdits" | "plan" | "safe-auto" | "
 /**
  * Harness lifecycle points a user script may hook. NOT to be confused with `src/sdk/hooks.ts`,
  * the unrelated Claude Agent SDK per-tool-call permission decider — different concept, kept
- * under the distinct `scriptHooks` name to avoid colliding with it.
+ * under the distinct `scriptHooks` name to avoid colliding with it. (The run/unit/decision events
+ * fired only from the removed `sparra conduct`; they are {@link REMOVED_CONFIG_KEYS} now.)
  */
-export type ScriptHookEvent =
-  | "onRunStart"
-  | "onRunComplete"
-  | "onPhaseStart"
-  | "onPhaseEnd"
-  | "onUnitStart"
-  | "onUnitComplete"
-  | "onDecisionParked";
+export type ScriptHookEvent = "onPhaseStart" | "onPhaseEnd";
 
 /**
  * One hook: either a bare command string (argv-tokenized on whitespace, no shell), or an object
@@ -87,7 +81,7 @@ export type ScriptHookSpec =
   | {
       /** The command; argv-tokenized on whitespace, no shell. */
       run: string;
-      /** Only meaningful on a "before" event (onRunStart/onPhaseStart/onUnitStart): a
+      /** Only meaningful on the "before" event (onPhaseStart): a
        *  non-zero exit or timeout GATES the lifecycle step. Default false. */
       required?: boolean;
       /** Per-hook timeout override (seconds). Default falls back to the runner's constant. */
@@ -133,9 +127,6 @@ export interface SparraConfig {
      *  PLAN; the harness executes it. */
     committer: RoleConfig;
     reflector: RoleConfig;
-    /** The CONDUCTOR brain (`sparra conduct` hybrid mode): consulted at judgment points. Sees ONLY
-     *  holdout-safe `ParentSummary`-derived material. Default claude/sonnet/medium; user-overridable like any role. */
-    conductor: RoleConfig;
   };
 
   permission: {
@@ -497,57 +488,6 @@ export interface SparraConfig {
   batch: { K: number };
 
   /**
-   * The `sparra conduct` conductor-intelligence knobs (U2): the brain mode + the decision engine.
-   */
-  conduct: {
-    /**
-     * Conductor brain mode — `hybrid`, the only mode: the deterministic loop runs, and the LLM
-     * conductor (`roles.conductor`) is consulted at the five judgment points (contract
-     * non-convergence, unit exhaustion, cross-model gate collapse, budget/limit recovery, borderline
-     * accept). The turn-by-turn `llm` mode was removed 2026-11-27: a config still setting
-     * `brain: llm` loads with one warning and runs as hybrid (`REMOVED_CONFIG_VALUES`).
-     */
-    brain: "hybrid";
-    /** The decision engine: how a judgment point surfaces to a human (or resolves itself). */
-    decisions: {
-      /**
-       * park         → write `<seq>.request.json` and WAIT for `<seq>.decision.json` (or a TTY answer).
-       * park-timeout → park, but after `timeoutSec` the brain (or the deterministic policy when the
-       *                brain is unavailable) decides and records the rationale. (default)
-       * auto         → never park; the brain decides everything (CLI `--auto` forces this per run).
-       */
-      surface: "park" | "park-timeout" | "auto";
-      /** Seconds a parked decision waits before auto-resolving under `park-timeout`. Default 1800. */
-      timeoutSec: number;
-    };
-    /**
-     * Opt-in DOUBLE GATE for `sparra conduct --land`: even with `--land` on the CLI, landing to the
-     * repo's DEFAULT branch is refused (a hard, actionable error naming this knob) unless it is also
-     * `true` here. `--land` (implies `--merge`, which implies `--commit`) fast-forwards the default
-     * branch to the accepted run branch's tip, but ONLY when the run started on the default branch,
-     * the run is FULLY clean (every unit terminal ACCEPTED, no unresolved parked decision, no unit's
-     * merge-to-run-branch parked), and the run branch is a TRUE fast-forward of the (re-resolved)
-     * default tip — any miss parks a `land-blocked` decision instead of ever touching the default
-     * branch. Never a merge commit, never `--force`. `--land` itself never pushes anywhere — pushing
-     * the now-landed default branch to its upstream is the separate opt-in below (`push`). Default
-     * `false` — today's behavior (`--merge` stops at the run/feature branch) is unchanged unless you
-     * opt in HERE **and** pass `--land`.
-     */
-    landToDefault: boolean;
-    /**
-     * Opt-in DOUBLE GATE for `sparra conduct --push`: even with `--push` on the CLI (which implies
-     * `--land`, which implies `--merge`/`--commit`), pushing the landed default branch to its
-     * configured upstream is refused (a hard, actionable error naming this knob) unless it is also
-     * `true` here. After a SUCCESSFUL `--land`, a plain, non-force `git push` (never `--force`, no
-     * `--ff-only` — git rejects a non-fast-forward update by default) advances the default branch's
-     * remote to the just-landed tip. A push failure (offline, a divergent/non-ff remote, no upstream
-     * configured) is always NON-FATAL — the completed land is never rolled back — and `run.json`
-     * records the outcome (`pushed`) durably either way. Default `false` — today's behavior (`--land`
-     * stops at a local fast-forward) is unchanged unless you opt in HERE **and** pass `--push`.
-     */
-    push: boolean;
-  };
-  /**
    * Subfolder (relative to the project root) for the human-facing docs Sparra
    * manages — PLAN.md, CODEBASE_MAP.md, CHANGELOG.md, HOLDOUT.md. "" keeps them
    * at the root (default); e.g. "docs" puts them under docs/. Set at
@@ -556,8 +496,7 @@ export interface SparraConfig {
   docsDir: string;
 
   /**
-   * User-configurable external scripts run at harness lifecycle points (whole run, phase
-   * boundaries, per-unit, decision-parked). Opt-in default `{}` — an absent/empty
+   * User-configurable external scripts run at phase boundaries (`onPhaseStart`/`onPhaseEnd`). Opt-in default `{}` — an absent/empty
    * `scriptHooks` key is a strict no-op (config-less behavior unchanged). See
    * `src/scriptHooks.ts` (`runScriptHooks`) and docs/configuration.md.
    */
@@ -663,7 +602,6 @@ export function defaultConfig(): SparraConfig {
       reviewer: role("opus", "high"),
       committer: role("haiku", "low"),
       reflector: role("opus", "high"),
-      conductor: role("sonnet", "medium"),
     },
     permission: {
       mode: "auto",
@@ -747,12 +685,6 @@ export function defaultConfig(): SparraConfig {
       envBlockJudge: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" },
     },
     batch: { K: 3 },
-    conduct: {
-      brain: "hybrid",
-      decisions: { surface: "park-timeout", timeoutSec: 1800 },
-      landToDefault: false,
-      push: false,
-    },
     docsDir: "",
     scriptHooks: {},
     // "recent" = today's most-recent memory.md injection, byte-identical; "relevant" opts into retrieval.
@@ -805,9 +737,12 @@ export async function readConfigSource(paths: Paths): Promise<unknown> {
 export function configFromParsed(parsed: unknown, configPath: string): SparraConfig {
   const def = defaultConfig();
   if (parsed === undefined) return def;
-  validateBuildEnv(parsed, configPath);
-  validateScriptHooks(parsed, configPath);
-  return deepMerge(def, withoutRemovedConfig(parsed, configPath, def));
+  // Removed keys are dropped FIRST, so a removed scriptHooks event is warned about, not rejected as
+  // unknown. The trust hash (`src/trust.ts`) is computed over `parsed` as written, never this copy.
+  const current = withoutRemovedConfig(parsed, configPath);
+  validateBuildEnv(current, configPath);
+  validateScriptHooks(current, configPath);
+  return deepMerge(def, current);
 }
 
 /** A removed key, addressed by a dotted path of any depth (`build.refute`). */
@@ -822,29 +757,40 @@ export interface RemovedConfigKey {
 const disabledBlock = (value: unknown): boolean => isMap(value) && value.enabled === false;
 const equalTo = (expected: unknown) => (value: unknown): boolean => isDeepStrictEqual(value, expected);
 
+/** An empty leftover block (`conduct:` with nothing under it once its known keys are dropped). */
+const emptyBlock = (value: unknown): boolean => value === null || (isMap(value) && Object.keys(value).length === 0);
+/** A removed COMMAND-BEARING key: never dropped silently. */
+const never = (): boolean => false;
+
 /**
- * Config keys whose features were removed (2026-11-27). Existing project configs still carry them, so
- * they load and are dropped before the merge; one at its template value is dropped silently, any
- * other is named in the ONE warning. None is command-bearing, so the trust hash (`src/trust.ts`)
- * never sees them.
+ * Config keys whose features were removed (2026-11-27; the whole `sparra conduct` section,
+ * `roles.conductor` and the conduct-only `scriptHooks` events 2026-11-28). Existing project configs
+ * still carry them, so they load and are dropped before the merge; one at its template value is
+ * dropped silently, any other is named in the ONE warning. Entries apply in order, so the `conduct.*`
+ * keys go first and the trailing `conduct` entry sees only what is left (silent when nothing is). The
+ * `scriptHooks.*` events ARE command-bearing, so they always warn; the trust hash (`src/trust.ts`) is
+ * computed over the config as written, so dropping them here never changes it.
  */
 export const REMOVED_CONFIG_KEYS: readonly RemovedConfigKey[] = [
   { path: "conduct.shadowJudge", silentIf: disabledBlock },
+  // `llm` was the brain removed first (2026-11-27); both values are template-era, so both are silent.
+  { path: "conduct.brain", silentIf: (v) => v === "hybrid" || v === "llm" },
+  { path: "conduct.decisions", silentIf: equalTo({ surface: "park-timeout", timeoutSec: 1800 }) },
+  { path: "conduct.landToDefault", silentIf: equalTo(false) },
+  { path: "conduct.push", silentIf: equalTo(false) },
+  { path: "conduct", silentIf: emptyBlock },
   { path: "reflect.shippedCheck", silentIf: equalTo({ commits: 30, threshold: 0.8, concurrency: 8 }) },
   { path: "reflect.ratchet", silentIf: disabledBlock },
   { path: "build.refute", silentIf: disabledBlock },
   { path: "build.preflightVerify", silentIf: equalTo(false) },
   { path: "roles.refuter", silentIf: equalTo({ model: "sonnet", effort: "high" }) },
-];
-
-/**
- * Config VALUES whose modes were removed (2026-11-27): the key survives but that value no longer
- * exists (`conduct.brain: llm` — `hybrid` is the only brain). A config still setting one loads; the
- * value is dropped before the merge, so the key's default applies, and it is named in the same ONE
- * warning as {@link REMOVED_CONFIG_KEYS}. None is command-bearing.
- */
-export const REMOVED_CONFIG_VALUES: readonly { path: string; value: string }[] = [
-  { path: "conduct.brain", value: "llm" },
+  { path: "roles.conductor", silentIf: equalTo({ model: "sonnet", effort: "medium" }) },
+  // Fired only by `sparra conduct` (`sparra build` fires none of them — only onPhaseStart/onPhaseEnd).
+  { path: "scriptHooks.onRunStart", silentIf: never },
+  { path: "scriptHooks.onRunComplete", silentIf: never },
+  { path: "scriptHooks.onUnitStart", silentIf: never },
+  { path: "scriptHooks.onUnitComplete", silentIf: never },
+  { path: "scriptHooks.onDecisionParked", silentIf: never },
 ];
 
 /**
@@ -914,14 +860,12 @@ function withoutPath(obj: Record<string, unknown>, segs: readonly string[]): Rec
 
 const shown = (value: unknown): string => (isMap(value) || Array.isArray(value) ? JSON.stringify(value) : String(value));
 
-/** `parsed` without any {@link REMOVED_CONFIG_KEYS}, {@link REMOVED_CONFIG_VALUES} or
- *  {@link RETIRED_CONFIG_KNOBS} — the ONE place old config shapes are handled; warns once naming
- *  every dropped entry the user actually chose. */
-function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraConfig): unknown {
+/** `parsed` without any {@link REMOVED_CONFIG_KEYS} or {@link RETIRED_CONFIG_KNOBS} — the ONE place
+ *  old config shapes are handled; warns once naming every dropped entry the user actually chose. */
+function withoutRemovedConfig(parsed: unknown, configPath: string): unknown {
   if (!isMap(parsed)) return parsed;
   let out = parsed;
   const keys: string[] = [];
-  const values: string[] = [];
   const retired: string[] = [];
   for (const { path, silentIf } of REMOVED_CONFIG_KEYS) {
     const segs = path.split(".");
@@ -929,12 +873,6 @@ function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraCo
     if (value === ABSENT) continue;
     out = withoutPath(out, segs);
     if (!silentIf(value)) keys.push(path);
-  }
-  for (const { path, value: removed } of REMOVED_CONFIG_VALUES) {
-    const segs = path.split(".");
-    if (valueAt(out, segs) !== removed) continue;
-    out = withoutPath(out, segs);
-    values.push(`${path}: ${removed} (using the default, ${shown(valueAt(def, segs))})`);
   }
   for (const { path, value: fixed } of RETIRED_CONFIG_KNOBS) {
     const segs = path.split(".");
@@ -945,7 +883,6 @@ function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraCo
   }
   const parts = [
     ...(keys.length > 0 ? [`removed config keys ignored: ${keys.join(", ")}`] : []),
-    ...(values.length > 0 ? [`removed config values ignored: ${values.join(", ")}`] : []),
     ...(retired.length > 0 ? [`retired config knobs ignored: ${retired.join(", ")}`] : []),
   ];
   if (parts.length > 0) warn(`${configPath}: ${parts.join("; ")} — delete them from the config.`);
@@ -976,15 +913,7 @@ function validateBuildEnv(parsed: unknown, configPath: string): void {
 }
 
 /** Closed set of allowed `scriptHooks` event names — the single source of truth for validation. */
-const SCRIPT_HOOK_EVENTS: readonly ScriptHookEvent[] = [
-  "onRunStart",
-  "onRunComplete",
-  "onPhaseStart",
-  "onPhaseEnd",
-  "onUnitStart",
-  "onUnitComplete",
-  "onDecisionParked",
-];
+const SCRIPT_HOOK_EVENTS: readonly ScriptHookEvent[] = ["onPhaseStart", "onPhaseEnd"];
 
 /** Validate one `ScriptHookSpec` (string or `{run, required?, timeoutSec?, cwd?}`). Returns a
  *  human-readable reason string on failure, or null when valid. */

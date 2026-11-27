@@ -6,15 +6,13 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
-import { buildUnitRoleSpecs } from "../src/conduct/roleSpecs.ts";
-import type { RoleConfig } from "../src/config.ts";
 import type { RunRoleSpec } from "../conductors/core/index.ts";
-import type { ContractRoundContext, RoundContext } from "../src/conduct/cycle.ts";
 import { runSparraRoleForTool } from "../conductors/pi/roleRunner.ts";
 import { buildRoleSpec } from "../conductors/http/handlers/role.ts";
 
 /**
- * `test/argvAcceptance.test.ts` — proves every conduct spec builder's argv is ACCEPTED by the real
+ * `test/argvAcceptance.test.ts` — proves every role-run spec builder's argv (the bridge `/role`
+ * handler, the Pi role-run builder) is ACCEPTED by the real
  * CLI parser + pre-model role-run validation layer, in-process and spend-free, via the seam in
  * `test/helpers/argvAcceptance.ts`. Includes the mutation-check for the historical missing-`--brief`
  * bug. Zero subprocess/model calls; the only FS writes are the revision-brief a builder legitimately
@@ -34,41 +32,11 @@ beforeAll(() => {
   fs.writeFileSync(briefPath, "# Brief\nDo the thing.\n");
   fs.writeFileSync(contractPath, "# Contract\nAGREED\n");
   fs.writeFileSync(holdoutPath, "holdout assertions\n");
-  round2 = { round: 2, feedback: ["fix the parser"], pivoting: false, priorVerdictPaths: [contractPath] };
-  cround2 = { round: 2, priorCritiquePaths: [contractPath] };
 });
 
 afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
-
-const role = (model: string, backend = "claude"): RoleConfig => ({ backend, model });
-
-function specParams(overrides?: { holdoutPath?: string; budget?: number; maxTurns?: number }) {
-  return {
-    roles: {
-      contractGenerator: role("sonnet"),
-      contractEvaluator: role("opus"),
-      generator: role("sonnet"),
-      evaluator: role("opus"),
-    },
-    workspace: tmp,
-    unitDir: tmp,
-    briefPath,
-    contractPath,
-    unitWorktree: "unit-001",
-    unitId: "unit-001",
-    sparraBin: "/does/not/matter/sparra.mjs",
-    ...overrides,
-  };
-}
-
-const round1: RoundContext = { round: 1, feedback: [], pivoting: false };
-const round2Pivot: RoundContext = { round: 2, feedback: ["try again"], pivoting: true };
-const cround1: ContractRoundContext = { round: 1, priorCritiquePaths: [] };
-// Path-bearing contexts are built in beforeAll — the fixture paths don't exist at module-eval time.
-let round2: RoundContext;
-let cround2: ContractRoundContext;
 
 /** Assert an argv is accepted; on failure surface the seam's reason for a readable diagnostic. */
 function expectAccepted(argv: string[], label: string): void {
@@ -181,57 +149,6 @@ describe("seam — U2 F2 `--report` (evaluator-only) (assertion 8)", () => {
   });
 });
 
-describe("roleSpecs.ts — every builder variant accepted (assertion 6)", () => {
-  let specs: ReturnType<typeof buildUnitRoleSpecs>;
-  beforeAll(() => {
-    specs = buildUnitRoleSpecs(specParams());
-  });
-
-  it("contract-generator fresh (round 1)", () => {
-    expectAccepted(specs.contractGeneratorSpec(cround1).args, "contractGeneratorSpec fresh");
-  });
-
-  it("contract-generator revision (round 2, priorCritiquePaths non-empty)", () => {
-    expectAccepted(specs.contractGeneratorSpec(cround2).args, "contractGeneratorSpec revision");
-  });
-
-  it("contract-evaluator (fresh + re-critique)", () => {
-    expectAccepted(specs.contractEvaluatorSpec(cround1).args, "contractEvaluatorSpec fresh");
-    expectAccepted(specs.contractEvaluatorSpec(cround2).args, "contractEvaluatorSpec re-critique");
-  });
-
-  it("generator (round 1 + round>1 with feedback)", () => {
-    expectAccepted(specs.generatorSpec(round1).args, "generatorSpec r1");
-    expectAccepted(specs.generatorSpec(round2).args, "generatorSpec r2 feedback");
-  });
-
-  it("generatorSpecFor escalation (explicit role + generalized brief override)", () => {
-    const escalated = role("opus");
-    expectAccepted(specs.generatorSpecFor(escalated, round2Pivot).args, "generatorSpecFor escalation");
-    expectAccepted(
-      specs.generatorSpecFor(escalated, round1, briefPath).args,
-      "generatorSpecFor generalized-brief override",
-    );
-  });
-
-  it("evaluator ± holdout ± prior-blocking ± caps", () => {
-    // no holdout, no prior-blocking, no caps
-    expectAccepted(specs.evaluatorSpec(round1).args, "evaluatorSpec bare");
-    // prior-blocking (round 2 threads priorVerdictPaths → --prior-blocking)
-    expectAccepted(specs.evaluatorSpec(round2).args, "evaluatorSpec prior-blocking");
-    // holdout + caps
-    const withHoldoutCaps = buildUnitRoleSpecs(
-      specParams({ holdoutPath, budget: 0, maxTurns: 40 }),
-    );
-    expectAccepted(withHoldoutCaps.evaluatorSpec(round1).args, "evaluatorSpec holdout+caps");
-    expectAccepted(withHoldoutCaps.evaluatorSpec(round2).args, "evaluatorSpec holdout+caps+prior-blocking");
-    // caps thread onto the negotiation roles too
-    expectAccepted(withHoldoutCaps.contractGeneratorSpec(cround1).args, "contractGeneratorSpec caps");
-    expectAccepted(withHoldoutCaps.contractEvaluatorSpec(cround1).args, "contractEvaluatorSpec caps");
-    expectAccepted(withHoldoutCaps.generatorSpec(round1).args, "generatorSpec caps");
-  });
-});
-
 describe("Pi roleRunner buildSpec — generic passthrough exercised (assertion 5)", () => {
   it("emits parser-acceptable argv for a representative `role run` input", async () => {
     let captured: RunRoleSpec | undefined;
@@ -270,8 +187,8 @@ describe("bridge role handler builder — every emitted argv accepted (assertion
 
 describe("mutation-check — the historical missing-`--brief` bug is REJECTED (assertions 3, 8)", () => {
   it("a contract-evaluator argv WITHOUT --brief is rejected, naming the brief rule", () => {
-    // The exact historical bad argv: `contractEvaluatorSpec` shipped without `--brief` and the first
-    // real conduct run crashed at contract negotiation. The seam must catch it.
+    // The exact historical bad argv: a contract-evaluator spec shipped without `--brief` and the first
+    // real run crashed at contract negotiation. The seam must catch it.
     const badArgv = [
       "role",
       "run",

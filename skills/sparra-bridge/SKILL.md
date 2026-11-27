@@ -5,7 +5,7 @@ description: >-
   Tailscale-only service that lets you trigger `sparra` phases and role-runs on a Mac
   you don't have a shell on. Use whenever you need to hit the bridge's endpoints:
   check a remote build's status, list allowlisted projects, kick off / resume / reflect
-  a build, run one cross-model role or a whole `sparra conduct` loop, poll a
+  a build, run one cross-model role, poll a
   job's log, or cancel one — with the holdout wall preserved across the network. Trigger
   on "the Sparra bridge", "trigger a build on the other Mac", "GET /projects", a
   `SPARRA_BRIDGE_TOKEN`/`bridge.yaml`, a `100.x`/tailnet Sparra endpoint, or a `{jobId}`
@@ -35,18 +35,17 @@ poll-until-done). Source it or crib from it: `source skills/sparra-bridge/script
 
 ## Two rules that shape every call
 
-1. **Phase triggers are ASYNC.** `/init /freeze /build /reflect /resume /conduct` return `202 {jobId}`
+1. **Phase triggers are ASYNC.** `/init /freeze /build /reflect /resume` return `202 {jobId}`
    immediately and run in the background. **Poll `GET /jobs/:id`** until `status` is terminal
    (`succeeded` | `failed` | `canceled`) and read its `log`. List every tracked job newest-first with
    `GET /jobs` (`bridge jobs`) — the same per-job projection minus `log`; jobs are in-memory since
    bridge boot. Watching MULTIPLE jobs at once? `GET /events?since=<cursor>` (`bridge events
    [cursor]`) returns every NEW `job_started`/`job_done` across ALL jobs in one request, instead of
    polling each job's `GET /jobs/:id` individually — still poll the specific job's `GET /jobs/:id` for
-   its `log`/`pendingDecisions`. A `/conduct` job may PARK a decision: while
-   `status` stays `running`, `GET /jobs/:id` carries `pendingDecisions:[{seq,…}]` — answer one with
-   `POST /jobs/:id/decision {seq, answer}` (`bridge decide <jobId> <seq> <answer>`) and it unparks.
-   `/plan`, `/conduct`'s decision route, `/role`, and the `GET`s are synchronous (they return
-   the result directly). (The full-unit `/unit` endpoint was removed — it 404s; use `/conduct`.)
+   its `log`.
+   `/plan`, `/role`, and the `GET`s are synchronous (they return
+   the result directly). (The full-unit `/unit` endpoint was removed — it 404s; `POST /conduct` and
+   `POST /jobs/:id/decision` went with `sparra conduct` on 2026-11-28 and 404 too.)
 2. **The holdout wall holds over HTTP.** `/role` returns a redacted `ParentSummary` — never a raw
    transcript, verdict dump, trace dir, or holdout text. There
    is **no file-read endpoint**. Do not try to fetch raw artifacts; there is no HTTP way to, by design.
@@ -82,15 +81,6 @@ curl -s -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" \
 curl -s -X POST -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" -H "Content-Type: application/json" \
   -d '{"root":"/Users/me/proj","budget":5,"maxTurns":80}' "$SPARRA_BRIDGE_URL/build"   # 202 {jobId}
 # /reflect {root,apply?}  /resume {root}  /init {root,mode?,docs?}  /freeze {root}  likewise
-# /conduct fresh {root,prompt,auto?,commit?,merge?,land?,push?,mode?,maxUnits?,concurrency?,budget?,maxTurns?} -> {jobId}
-#   OR resume {root,resume,auto?,commit?,merge?,land?,push?} (EXACTLY ONE of prompt|resume). The four
-#   landing flags form a chain the CLI owns (push=>land=>merge=>commit, forwarded verbatim, never
-#   synthesized by the bridge): commit/merge self-land onto the unit/run branch; land fast-forwards the
-#   target's default branch to the run branch's tip; push then pushes that landed default branch to its
-#   upstream remote. land/push additionally require conduct.landToDefault/conduct.push=true in the
-#   TARGET's own config — the CLI hard-errors otherwise, surfaced through the normal job-failure path
-#   (the bridge does no gating of its own). A resumed run re-announces. A parked decision surfaces as
-#   pendingDecisions on GET /jobs/:id — answer via POST /jobs/:id/decision {seq,answer,note?}
 ```
 
 **Run one role (sync → summary; holdout-safe)**:
@@ -110,9 +100,9 @@ curl -s -X POST -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" "$SPARRA_BRIDGE_
 **Events feed (cursor-delta, across ALL jobs)** — `GET /events` (`bridge events [since]`):
 ```bash
 curl -s -H "Authorization: Bearer $SPARRA_BRIDGE_TOKEN" "$SPARRA_BRIDGE_URL/events?since=0"
-# {events:[{id,ts,type:"job_started"|"job_done"|"decision_parked",jobId?,root?,kind?,status?,…}], cursor}
+# {events:[{id,ts,type:"job_started"|"job_done",jobId?,root?,kind?,status?,…}], cursor}
 # Save `cursor` and pass it back as `since` next poll — cheaper than enumerating jobs + GET /jobs/:id
-# each. `decision_parked` ({runId,seq,question?,kind?}) is emitted when a conduct job parks a decision.
+# each.
 ```
 
 ## The job-watch loop (for the async phase endpoints)
@@ -135,8 +125,9 @@ with Sparra's own already-redacted phase log.
 - **Trigger + watch a build:** `POST /build` → `bridge watch <jobId>` → on `failed`, read `.log`.
 - **Cross-model second opinion:** `POST /role kind:evaluator` with a `contractPath` (+ `holdoutPath`,
   `worktree:true`) on a backend/model different from whoever generated → read the `ParentSummary`.
-- **Full remote loop:** `POST /conduct {root, prompt}` → `bridge watch <jobId>` → answer any parked
-  decision with `POST /jobs/:id/decision`. (The old single-unit `POST /unit` was removed — it 404s.)
+- **Drive a loop remotely:** chain `POST /role` calls (contract-evaluator → generator → evaluator),
+  deciding between them yourself. (`POST /unit`, `POST /conduct` and `POST /jobs/:id/decision` were
+  removed — they 404.)
 - **Headless plan→build:** `POST /init` → (author `PLAN.md`, then `POST /plan {root,content}` iff the
   operator set `allowRemotePlan:true`) → `POST /freeze` → `POST /build` → watch. If `/plan` 403s, the
   human owns the freeze gate — coordinate out-of-band.

@@ -10,7 +10,6 @@ import { describeRealBin } from "./helpers/judgeEnv.ts";
 import { loadCtxForRole } from "../src/context.ts";
 import { parse } from "../src/util/args.ts";
 import { cmdTrace, parseTraceArgs } from "../src/phases/trace.ts";
-import { defaultUnitWorktreeDir } from "../src/build/unitWorktree.ts";
 import {
   contractHashOf,
   hasTrailerLine,
@@ -411,16 +410,15 @@ describe("trace — id resolution + ambiguity (A5)", () => {
     expect(r.target.resolvedVia).toBe("id@run");
   });
 
-  it("an id that is a build item in one run AND a conduct unit in another → ambiguous, both kinds listed", async () => {
+  it("a leftover .sparra/conduct run naming the same id is never a candidate (conduct removed) → the build item resolves", async () => {
     const root = fixture();
     put(root, ".sparra/runs/run-1/u1/attempts.jsonl", jsonl([ledgerRec(1)]));
     put(root, ".sparra/conduct/run-c/run.json", JSON.stringify({ runId: "run-c", units: [{ id: "u1", title: "t", outcome: "accepted", briefPath: "/b" }] }));
-    const amb = await trace(root, ["u1"], deps(fakeGit().git));
-    expect(amb.code).toBe(1);
-    expect(amb.stderr).toContain("u1@run-1 (build item)");
-    expect(amb.stderr).toContain("u1@run-c (conduct unit)");
-    const r = await traceJson(root, "u1@run-c", deps(fakeGit().git));
-    expect(r.kind).toBe("conduct-unit");
+    const r = await traceJson(root, "u1", deps(fakeGit().git));
+    expect(r.kind).toBe("build-item");
+    expect(r.runId).toBe("run-1");
+    const viaRun = await trace(root, ["u1@run-c"], deps(fakeGit().git));
+    expect(viaRun.code).toBe(1); // falls to git, unresolvable
   });
 
   it("u1@run-9 (no such run) → falls to git → exit 1 naming the target", async () => {
@@ -472,95 +470,74 @@ describe("trace — a reused id never borrows newer metadata (A6)", () => {
   });
 });
 
-// ── conduct-unit join + session attribution (A8) ────────────────────────────────────────────────
+// ── an old `sparra conduct` commit (conduct removed 2026-11-28) (A8) ────────────────────────────
 
-function conductFixture(root: string): { w1: string; w2: string; runDir: string } {
-  const runDir = path.join(root, ".sparra/conduct/run-a");
-  const w1 = defaultUnitWorktreeDir(root, "w1");
-  const w2 = defaultUnitWorktreeDir(root, "w2");
-  fs.mkdirSync(w1, { recursive: true });
-  fs.mkdirSync(w2, { recursive: true });
-  const brief = put(root, ".sparra/conduct/run-a/unit-001/brief.md", "brief body\n");
-  const contract = put(root, ".sparra/conduct/run-a/unit-001/contract.md", CONTRACT);
-  const stop = put(root, ".sparra/conduct/run-a/unit-001/stop.md", "stop body\n");
-  put(
-    root,
-    ".sparra/conduct/run-a/run.json",
-    JSON.stringify({
-      runId: "run-a",
-      prompt: "p",
-      status: "completed",
-      units: [
-        {
-          id: "unit-001", title: "Unit one", outcome: "exhausted", cost: 0.5, briefPath: brief, contractPath: contract,
-          stopReport: stop, worktree: "w1", branch: "sparra/w1", committedSha: "c".repeat(40),
-        },
-        { id: "unit-002", title: "Unit two", outcome: "accepted", briefPath: path.join(runDir, "unit-002/brief.md"), worktree: "w2" },
-      ],
-    }),
-  );
-  put(root, ".sparra/conduct/run-a/unit-001/attempts.jsonl", jsonl([ledgerRec(1), ledgerRec(2, { decision: "abandon" })]));
-  // A symlink to w1 (the generator's recorded cwd goes through it → realpath must resolve it).
-  const link = path.join(path.dirname(root), "w1-link");
-  fs.symlinkSync(w1, link);
-  const rec = (sessionId: string, role: string, backend: string, cwd: string) =>
-    jsonl([{ role, backend, model: "m", sessionId, traceSeq: 0, cwd, startedAt: "t" }]);
-  put(root, ".sparra/traces/role-run-generator-A/sessions.jsonl", rec("gen-A", "role-run-generator", "codex", link));
-  put(root, ".sparra/traces/role-run-evaluator-A/sessions.jsonl", rec("eval-A", "role-run-evaluator", "claude", w1));
-  put(root, ".sparra/traces/role-run-generator-B/sessions.jsonl", rec("gen-B", "role-run-generator", "codex", w2));
-  put(root, ".sparra/traces/role-run-evaluator-B/sessions.jsonl", rec("eval-B", "role-run-evaluator", "claude", w2));
-  put(root, ".sparra/traces/role-run-contract-generator-C/sessions.jsonl", rec("cg-C", "role-run-contract-generator", "claude", root));
-  put(root, ".sparra/traces/role-run-contract-evaluator-C/sessions.jsonl", rec("ce-C", "role-run-contract-evaluator", "codex", root));
-  put(root, ".sparra/traces/role-run-evaluator-Z/sessions.jsonl", rec("eval-Z", "role-run-evaluator", "claude", root));
-  return { w1, w2, runDir };
+const CONDUCT_RUN = "conduct-2026-07-14T07-44-21";
+const CONDUCT_TRAILER = `Sparra-Unit: u1 · conduct ${CONDUCT_RUN} · score 90`;
+
+/** A leftover conduct run dir with a full unit entry — trace must neither read nor need it. */
+function leftoverConductRun(root: string, runJson = JSON.stringify({ runId: CONDUCT_RUN, units: [{ id: "u1", title: "Unit one", outcome: "accepted", cost: 0.5 }] })): string {
+  return put(root, `.sparra/conduct/${CONDUCT_RUN}/run.json`, runJson);
 }
 
-const NOTE = "sessions: contract-generator/contract-evaluator roles run at the repo root — not attributable from on-disk records";
+describe("trace — an old conduct commit reports the commit + trailer; conduct pieces go in missing (A8)", () => {
+  const s = "8".repeat(40);
+  const git = () =>
+    fakeGit({
+      refs: { HEAD: s },
+      messages: { [s]: `feat: x\n\n${CONDUCT_TRAILER}` },
+      grep: { [`Sparra-Unit: u1 · conduct ${CONDUCT_RUN}`]: [{ sha: s, subject: "feat: x" }] },
+    }).git;
 
-describe("trace — conduct-unit join + concurrent-unit session attribution (A8)", () => {
-  it("unit-001 gets exactly w1's generator + evaluator sessions; unit-002 exactly w2's; root-cwd records never", async () => {
+  it("exits 0 with the commit, the trailer's id/run/score, and every conduct-derived piece in missing", async () => {
     const root = fixture();
-    conductFixture(root);
-    const { git } = fakeGit();
-    const r = await traceJson(root, "unit-001@run-a", deps(git));
+    const r = await traceJson(root, "HEAD", deps(git()));
     expect(r.kind).toBe("conduct-unit");
-    expect(r.title).toBe("Unit one");
-    expect(r.briefPath).toBe(path.join(root, ".sparra/conduct/run-a/unit-001/brief.md"));
-    expect(r.planRef).toBe(r.briefPath);
-    expect(r.stopReportPath).toBe(path.join(root, ".sparra/conduct/run-a/unit-001/stop.md"));
-    expect(r.outcome).toBe("exhausted");
-    expect(r.totalCost).toBe(0.5);
-    expect(r.rounds).toHaveLength(2);
-    expect(r.contract.hashOnDisk).toBe(sha12(CONTRACT));
-    expect(r.sessions).toEqual([
-      {
-        sessionId: "eval-A", backend: "claude", role: "role-run-evaluator", source: "sessions.jsonl",
-        recordPath: path.join(root, ".sparra/traces/role-run-evaluator-A/sessions.jsonl"),
-      },
-      {
-        sessionId: "gen-A", backend: "codex", role: "role-run-generator", source: "sessions.jsonl",
-        recordPath: path.join(root, ".sparra/traces/role-run-generator-A/sessions.jsonl"),
-      },
-    ]);
-    expect(r.missing).toContain(NOTE);
-    const note = r.missing.find((m) => m.startsWith("sessions: contract-generator"))!;
-    expect(note.replace(/contract-evaluator/g, "")).not.toMatch(/evaluator/);
+    expect(r.id).toBe("u1");
+    expect(r.runId).toBe(CONDUCT_RUN);
+    expect(r.score).toBe(90);
+    expect(r.commits).toEqual([{ sha: s, subject: "feat: x" }]);
+    expect(r.title).toBeNull();
+    expect(r.rounds).toEqual([]);
+    expect(r.sessions).toEqual([]);
+    for (const field of ["title", "briefPath", "contract", "rounds", "outcome", "totalCost", "stopReportPath", "sessions"]) {
+      expect(r.missing.some((m) => m.startsWith(`${field}:`) && m.includes("`sparra conduct` was removed"))).toBe(true);
+    }
+    expect(r.missing.some((m) => m.startsWith("conduct:") && m.includes("was removed"))).toBe(true);
 
-    const r2 = await traceJson(root, "unit-002", deps(git));
-    expect(r2.sessions.map((s) => s.sessionId).sort()).toEqual(["eval-B", "gen-B"]);
-    for (const rep of [r, r2]) {
-      const ids = rep.sessions.map((s) => s.sessionId);
-      for (const never of ["cg-C", "ce-C", "eval-Z"]) expect(ids).not.toContain(never);
+    const human = await trace(root, ["HEAD"], deps(git()));
+    expect(human.code).toBe(0);
+    expect(human.stdout).toContain(`u1@${CONDUCT_RUN} (conduct unit — sparra conduct removed)`);
+    expect(human.stdout).toContain("score:    90");
+    expect(human.stdout).toContain(s.slice(0, 12));
+  });
+
+  it("a leftover .sparra/conduct/<run>/run.json (well-formed OR corrupt) is never read and never crashes trace", async () => {
+    for (const body of [undefined, "{ not json"]) {
+      const root = fixture();
+      const runJson = body === undefined ? leftoverConductRun(root) : leftoverConductRun(root, body);
+      const reads: string[] = [];
+      const spyFs = {
+        readText: (p: string) => (reads.push(p), realLineageFs.readText(p)),
+        readBytes: (p: string) => (reads.push(p), realLineageFs.readBytes(p)),
+        exists: (p: string) => (reads.push(p), realLineageFs.exists(p)),
+        listDir: (p: string) => (reads.push(p), realLineageFs.listDir(p)),
+      };
+      const r = await trace(root, ["HEAD", "--json"], deps(git(), spyFs));
+      expect(r.code).toBe(0);
+      const rep = JSON.parse(r.stdout) as TraceReport;
+      expect(rep.title).toBeNull(); // the leftover entry's title is NOT joined
+      expect(reads.some((p) => p.includes(`${path.sep}conduct`))).toBe(false);
+      expect(fs.existsSync(runJson)).toBe(true);
     }
   });
 
-  it("worktree gone → sessions [] with a missing note (never a guess)", async () => {
+  it("an id that only a leftover conduct run names is not resolvable by id (exit 1, no crash)", async () => {
     const root = fixture();
-    const { w1 } = conductFixture(root);
-    fs.rmSync(w1, { recursive: true, force: true });
-    const r = await traceJson(root, "unit-001", deps(fakeGit().git));
-    expect(r.sessions).toEqual([]);
-    expect(r.missing.some((m) => m.startsWith("sessions: unit worktree"))).toBe(true);
+    leftoverConductRun(root);
+    const r = await trace(root, ["u1"], deps(fakeGit().git));
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("not a known build item or commit");
   });
 });
 
@@ -569,7 +546,7 @@ describe("trace — conduct-unit join + concurrent-unit session attribution (A8)
 describe("trace — missing/torn pieces never crash or fabricate (A9)", () => {
   it("(a) ledger absent → rounds [], named in missing; totalCost null not 0", async () => {
     const root = fixture();
-    put(root, ".sparra/conduct/run-a/run.json", JSON.stringify({ units: [{ id: "unit-001", title: "t", outcome: "pending", briefPath: "/nope" }] }));
+    put(root, ".sparra/runs/run-1/unit-001/stop.note", "");
     const r = await traceJson(root, "unit-001", deps(fakeGit().git));
     expect(r.rounds).toEqual([]);
     expect(r.missing.some((m) => m.startsWith("rounds:"))).toBe(true);
@@ -582,22 +559,6 @@ describe("trace — missing/torn pieces never crash or fabricate (A9)", () => {
     put(root, ".sparra/runs/run-1/u1/attempts.jsonl", jsonl([ledgerRec(1)]) + '{"attemptId":"a2","rou');
     const r = await traceJson(root, "u1", deps(fakeGit().git));
     expect(r.rounds).toEqual([ledgerRec(1)]);
-  });
-
-  it("(c) run.json corrupt JSON → exit 1, stderr names run.json", async () => {
-    const root = fixture();
-    put(root, ".sparra/conduct/run-a/run.json", "{ not json");
-    for (const t of ["unit-001@run-a", "unit-001"]) {
-      const r = await trace(root, [t, "--json"], deps(fakeGit().git));
-      expect(r.code).toBe(1);
-      expect(r.stdout).toBe("");
-      expect(r.stderr).toContain("run.json");
-    }
-    // …and via a trailer naming that run.
-    const s = "5".repeat(40);
-    const viaCommit = await trace(root, ["HEAD"], deps(fakeGit({ refs: { HEAD: s }, messages: { [s]: "x\n\nSparra-Unit: unit-001 · conduct run-a" } }).git));
-    expect(viaCommit.code).toBe(1);
-    expect(viaCommit.stderr).toContain("run.json");
   });
 
   it("(d) state.json absent → build cycle-global fields null + missing (ledger still joined)", async () => {
@@ -630,15 +591,6 @@ describe("trace — missing/torn pieces never crash or fabricate (A9)", () => {
     }
     expect(fs.existsSync(path.join(root, ".sparra"))).toBe(false); // read-only: nothing scaffolded
   });
-
-  it("(f) entry.stopReport set but deleted → stopReportPath null + missing", async () => {
-    const root = fixture();
-    conductFixture(root);
-    fs.rmSync(path.join(root, ".sparra/conduct/run-a/unit-001/stop.md"));
-    const r = await traceJson(root, "unit-001", deps(fakeGit().git));
-    expect(r.stopReportPath).toBeNull();
-    expect(r.missing.some((m) => m.startsWith("stopReportPath:") && m.includes("no longer exists"))).toBe(true);
-  });
 });
 
 // ── holdout wall (A10) ──────────────────────────────────────────────────────────────────────────
@@ -648,26 +600,19 @@ const CANARY = "HOLDOUT-CANARY-7f3a";
 describe("trace — holdout wall: paths/metadata only (A10)", () => {
   function plant(root: string): { contractPaths: string[]; verdictPaths: string[] } {
     buildFixture(root);
-    conductFixture(root);
     const buildContract = put(root, ".sparra/contracts/u1.contract.md", `${CONTRACT}${CANARY}\n`);
-    const unitContract = put(root, ".sparra/conduct/run-a/unit-001/contract.md", `${CONTRACT}${CANARY}\n`);
     const bv = put(root, ".sparra/verdicts/run-1/u1.r1.verdict.md", `${CANARY} verdict body\n`);
-    const cv = put(root, ".sparra/conduct/run-a/unit-001/round-1.verdict.md", `${CANARY} verdict body\n`);
     put(root, ".sparra/runs/run-1/u1/attempts.jsonl", jsonl([ledgerRec(1, { verdictPath: bv, reason: "redacted-reason-ok" })]));
-    put(root, ".sparra/conduct/run-a/unit-001/attempts.jsonl", jsonl([ledgerRec(1, { verdictPath: cv, reason: "redacted-reason-ok" })]));
-    put(root, ".sparra/conduct/run-a/unit-001/brief.md", `${CANARY} brief\n`);
     put(root, ".sparra/traces/run-1/01-evaluator.md", `${CANARY} trace\n`);
-    put(root, ".sparra/traces/run-a/01-evaluator.md", `${CANARY} trace\n`);
     put(root, "HOLDOUT.md", `${CANARY} holdout\n`);
     put(root, ".sparra/reports/run-1/u1.stop.md", `${CANARY} stop\n`);
-    put(root, ".sparra/conduct/run-a/unit-001/stop.md", `${CANARY} stop\n`);
-    return { contractPaths: [buildContract, unitContract], verdictPaths: [bv, cv] };
+    return { contractPaths: [buildContract], verdictPaths: [bv] };
   }
 
-  it("canary absent from human AND --json output for build AND conduct; paths + reason present (positive control)", async () => {
+  it("canary absent from human AND --json output; paths + reason present (positive control)", async () => {
     const root = fixture();
     const { contractPaths, verdictPaths } = plant(root);
-    const cases: [string, number][] = [["u1", 0], ["unit-001", 1]];
+    const cases: [string, number][] = [["u1", 0]];
     for (const [target, i] of cases) {
       for (const argv of [[target], [target, "--json"]]) {
         const r = await trace(root, argv, deps(fakeGit().git));
@@ -684,7 +629,7 @@ describe("trace — holdout wall: paths/metadata only (A10)", () => {
   it("mutation guard: the ONLY non-JSON/JSONL file read is the contract (hash) — never a verdict/brief/trace/stop/HOLDOUT body", async () => {
     const root = fixture();
     const { contractPaths } = plant(root);
-    for (const target of ["u1", "unit-001"]) {
+    for (const target of ["u1"]) {
       const reads: string[] = [];
       const spyFs = {
         readText: (p: string) => {
@@ -725,7 +670,8 @@ describe("trace — zero-spend, read-only (A11)", () => {
   it("the .sparra tree is byte-identical after human + --json traces; git calls are reads only", async () => {
     const root = fixture();
     buildFixture(root);
-    conductFixture(root);
+    const runJson = leftoverConductRun(root);
+    const runJsonMtime = fs.statSync(runJson).mtimeMs;
     const s = "7".repeat(40);
     const { git, calls } = fakeGit({
       refs: { HEAD: s },
@@ -733,10 +679,11 @@ describe("trace — zero-spend, read-only (A11)", () => {
       grep: { "Sparra-Unit: unit-001 · conduct run-a": [{ sha: s, subject: "x" }] },
     });
     const before = manifest(path.dirname(root));
-    for (const argv of [["HEAD"], ["HEAD", "--json"], ["u1"], ["u1", "--json"], ["unit-002@run-a", "--json"]]) {
+    for (const argv of [["HEAD"], ["HEAD", "--json"], ["u1"], ["u1", "--json"]]) {
       expect((await trace(root, argv, deps(git))).code).toBe(0);
     }
     expect(manifest(path.dirname(root))).toEqual(before);
+    expect(fs.statSync(runJson).mtimeMs).toBe(runJsonMtime); // the leftover conduct run is untouched
     expect(new Set(calls.map((c) => c.op))).toEqual(new Set(["revParse", "commitMessage", "logGrep"]));
   });
 });

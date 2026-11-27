@@ -99,8 +99,7 @@ describe("judgeEnv meta-test — every real-bin/tsx suite consumes the helper", 
     const detected = new Set(detectRealBinSuites());
     for (const rel of [
       "test/binSmoke.test.ts",
-      "test/conduct.test.ts",
-      "test/conductStatus.test.ts",
+      "test/trace.test.ts",
       "conductors/core/roleWorker.test.ts",
       "conductors/http/setup.test.ts",
       "conductors/http/packaging.test.ts",

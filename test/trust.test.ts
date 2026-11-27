@@ -31,14 +31,9 @@ vi.mock("../src/phases/role.ts", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../src/phases/role.ts")>();
   return { ...orig, cmdRoleRun: vi.fn(async () => {}) };
 });
-vi.mock("../src/phases/conduct.ts", async (importOriginal) => {
-  const orig = await importOriginal<typeof import("../src/phases/conduct.ts")>();
-  return { ...orig, cmdConduct: vi.fn(async () => undefined) };
-});
 
 import { runCli } from "../src/cli.ts";
 import { cmdRoleRun } from "../src/phases/role.ts";
-import { cmdConduct } from "../src/phases/conduct.ts";
 import { loadCtx, loadCtxForRole } from "../src/context.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
@@ -72,7 +67,6 @@ beforeEach(() => {
   sessionCalls.length = 0;
   probeCalls.length = 0;
   vi.mocked(cmdRoleRun).mockClear();
-  vi.mocked(cmdConduct).mockClear();
 });
 
 afterEach(() => {
@@ -144,7 +138,7 @@ describe("A1 — an untrusted command-bearing config is refused before any confi
     expect(fs.existsSync(store)).toBe(false);
   });
 
-  it("each consumer refuses through its real entry: a hookable phase, role run, eval, conduct, MCP run_role", async () => {
+  it("each consumer refuses through its real entry: a hookable phase, role run, eval, MCP run_role", async () => {
     const marker = path.join(tmp(), "marker");
     const { dir } = await project(hookYaml(marker));
     await captured(async () => {
@@ -152,8 +146,6 @@ describe("A1 — an untrusted command-bearing config is refused before any confi
       await expectUntrusted(runCli(["build", "--root", dir]));
       await expectUntrusted(runCli(["role", "run", "--kind", "evaluator", "--brief-text", "grade it", "--root", dir]));
       await expectUntrusted(runCli(["eval", dir, "--root", dir]));
-      await expectUntrusted(runCli(["conduct", "build a thing", "--root", dir]));
-      await expectUntrusted(runCli(["conduct", "--resume", "conduct-x", "--root", dir]));
     });
     const runRoleFn = vi.fn();
     const autoProbeFn = vi.fn();
@@ -164,7 +156,6 @@ describe("A1 — an untrusted command-bearing config is refused before any confi
     expect(runRoleFn).not.toHaveBeenCalled();
     expect(autoProbeFn).not.toHaveBeenCalled();
     expect(vi.mocked(cmdRoleRun)).not.toHaveBeenCalled();
-    expect(vi.mocked(cmdConduct)).not.toHaveBeenCalled();
     expect(sessionCalls).toHaveLength(0);
     expect(probeCalls).toHaveLength(0);
     expect(fs.existsSync(marker)).toBe(false);

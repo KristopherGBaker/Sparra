@@ -18,15 +18,6 @@ import { cmdFinish } from "./phases/finish.ts";
 import { cmdClean } from "./phases/clean.ts";
 import { cmdPrompts } from "./phases/prompts.ts";
 import { cmdRoleRun, cmdRoleRemoveWorktree, evalAliasFlags } from "./phases/role.ts";
-import {
-  cmdConduct,
-  cmdConductDecide,
-  cmdConductList,
-  cmdConductResume,
-  cmdConductStatus,
-  parseConductReport,
-  removedConductBrainError,
-} from "./phases/conduct.ts";
 import { cmdMeasure } from "./phases/measure.ts";
 import { cmdTrace, parseTraceArgs } from "./phases/trace.ts";
 import { promptDrift, summarizePromptDrift } from "./prompts.ts";
@@ -77,15 +68,7 @@ ${color.bold("Commands")}
                                                 grade a work-in-progress tree with a standalone evaluator (alias for: role run --kind evaluator; --report <f> inlines the generator's report — runner reads, holdout-scrubs, labels it, contents never returned; --worktree gives the exercise writable scratch in a temp worktree that mirrors your WIP; --max-turns overrides build.maxTurnsPerSession for this call, positive integers only; --expected-head <sha> aborts before launch if the graded HEAD isn't the one cited; --eval-base <ref> scopes scope/deviation judgment to <ref>..HEAD + WIP so foreign uncommitted WIP doesn't fail assertions; --baseline-command <cmd> injects a runner-owned [VERIFIED BASELINE] block at --eval-base's SHA, non-gameable)
   measure [dir] [--worktree [--keep-worktree]] [--set-baseline] [--out f]
                                                 run the project's own measure.command on a tree, parse its JSON metrics, diff against the baseline (in .sparra/measure/), flag regressions — a signal, never a gate (default compare-only; --set-baseline updates the baseline; --worktree mirrors your WIP)
-  conduct "<prompt>" [--max-units N] [--concurrency N] [--budget <usd>] [--max-turns <n>] [--brain hybrid] [--auto] [--commit] [--merge] [--land] [--push] [--dry-run]  (a prompt is required UNLESS a promptless form — --resume, --status, or --list — is given)
-                                                headless conductor: decompose a prompt into 1..N units, then per unit negotiate contract → generate → cross-model evaluate → decide, all through the isolated role-run machinery (works without 'sparra init'). Writes .sparra/conduct/<runId>/ (run.json + per-unit briefs/contracts); each unit generates on its own sparra/<name> worktree and by default (no --commit/--merge/--land/--push) nothing is committed, merged, landed, or pushed — the default branch and its remote are never touched — with ONE exception: units carry a validated dependsOn, a dependent starts only once its dependencies are accepted and is stacked on their work, which commits each dependency's accepted WIP onto that dependency's OWN sparra/<runId>-<id> branch (never the default branch or the merge target); a unit whose dependency ended non-accepted (or whose dependencies' work conflicts) is never run and is recorded blocked with blockedBy naming the blocker, and the run summary counts blocked units. --max-units clamps the decomposition (default 4; an edge to a dropped unit is stripped); --concurrency bounds units run at once (default 2; independent units overlap); --budget/--max-turns cap each role-run (--budget 0 = unlimited); --brain hybrid is the conductor mode (deterministic loop + LLM at judgment points; the only and default mode — the removed --brain llm exits 1 before any work); --auto never parks a decision (the brain decides everything); --commit commits an ACCEPTED unit's worktree WIP onto its own sparra/<name> branch (committer role or template per git.agentCommits; the Sparra-Unit trailer carries the unit's score + conduct runId + a contract sha256 hash of the graded contract); --merge (implies --commit) integrates accepted branches into a SAFE target — a run branch sparra/<runId> when conduct started from the default branch, else the current branch, NEVER the default branch — in dependency order (a dependency before its stacked dependent), rebase+ff preferred with a merge-commit fallback, a conflict/dirty target parks as a decision, and a merged unit's worktree is torn down; --land (implies --merge; ALSO requires conduct.landToDefault: true in config — a hard error otherwise, never a silent downgrade) fast-forwards the DEFAULT branch itself to the run branch's tip, but ONLY when conduct started on the default branch, every unit landed cleanly (all accepted, no parked decision, no merge park), and the run branch truly fast-forwards the (re-resolved) default tip — never a merge commit, never --force; any miss parks a land-blocked decision and leaves the default branch untouched; run.json records landedInto on success; --push (implies --land; ALSO requires conduct.push: true in config — a hard error otherwise, never a silent downgrade) runs immediately after a SUCCESSFUL --land: a plain, non-force git push of the just-landed default branch to its configured upstream (git push has no --ff-only flag — a non-force push is inherently fast-forward-only, since git rejects a non-fast-forward remote update by default); a push failure (offline, a divergent/non-ff remote, no upstream configured) is always non-fatal — the completed land stands — and run.json records the outcome durably (pushed: ok/note) whether the push ran, failed, or no land happened this run; without --commit/--merge/--land/--push nothing is committed (save the dependency-stacking commit above), merged, landed, or pushed (report-only); --dry-run decomposes + writes briefs only (no role spend beyond the decomposer) and prints each unit's dependencies (deps=<ids> or deps=-)
-  conduct --decide <runId> <seq> <answer> [--note …]
-                                                answer a parked conductor decision from another terminal (or over the HTTP bridge via POST /jobs/:id/decision): writes .sparra/conduct/<runId>/decisions/<seq>.decision.json where the run's poller looks (unknown run/seq → non-zero, no spend)
-  conduct --status <runId> [--attempts] [--json]  ZERO-SPEND, read-only projection of .sparra/conduct/<runId>/run.json: a header (runId, status, brain, decisions, timestamps, one-line prompt, landedInto when landed, pushed outcome when --push ran), one line per unit (id + title + outcome + blocked-by=<ids> for a blocked unit + deps=<ids> + score + cost + branch + short committedSha + mergedInto), and any still-parked decisions (seq + question + a 'conduct --decide <runId> <seq> <answer>' hint). --attempts additionally dumps each unit's per-round lineage attempt ledger (round, kind, decision, score/verdict, reason). --json emits the run.json fields (incl. each unit's dependsOn/blockedBy) + a pendingDecisions array. Paths/metadata only — never brief/contract/verdict contents. Unknown/unsafe runId → exit 1, no side effects
-  conduct --list [--json]                       ZERO-SPEND list of runs under .sparra/conduct/ (newest-first by updatedAt): runId, status, accepted/total units, total cost, updatedAt; a corrupt run.json is shown 'unreadable' (never a crash); no runs → 'no conduct runs', exit 0. --json emits the rows as an array
-  conduct --resume <runId> [--commit] [--merge] [--land] [--push] [--auto]
-                                                reload .sparra/conduct/<runId>/run.json and CONTINUE the crashed/interrupted run IN PLACE (any prompt argument is ignored): accepted/dry-run units are skipped; pending/running/error/blocked units re-enter at the right stage (dependencies still gate them: a blocked unit runs, stacked, once its dependsOn units are accepted, else stays blocked) (an agreed/forced contract → straight to generate, no re-negotiation; else renegotiate from the persisted brief); each unit worktree is reused-or-recreated by its stable name; the SAME run.json is appended to (decision seq stays monotonic, a resumedAt timestamp is recorded). Prior parked decisions stay answerable via 'conduct --decide' and a resume re-parks anything unresolved. Composes with --commit/--merge/--land/--push (lands/pushes only the units continued this resume; --land/--push re-evaluate their clean-run/successful-land gates over the FULL persisted state, same double gates as a fresh run). Unknown runId → exit 1 naming it, no side effects; a terminal all-accepted run → no-op
-  trace <target> [--json]                       ZERO-SPEND, read-only lineage for ONE build item or conduct unit: <target> is a commit-ish (its Sparra-Item/Sparra-Unit trailer names the item/unit), an item/unit id, or <id>@<runId> when the id is ambiguous across runs (ambiguity → exit 1 listing every candidate). Joins kind, run, title, plan/brief, contract path + on-disk contract hash vs the contract sha256 recorded in the commit trailer (match/mismatch/unknown), per-round ledger lineage (round, kind, decision, score, verdict, verdict path, cost), outcome, total cost, stop report, provably-attributed session ids (+backend), and the commits carrying its trailer; anything unprovable is listed as missing, never invented. Paths/metadata only — never verdict/contract/brief/trace/holdout bodies. --json emits one object. Works without 'sparra init'
+  trace <target> [--json]                       ZERO-SPEND, read-only lineage for ONE build item: <target> is a commit-ish (its Sparra-Item trailer names the item; an old Sparra-Unit trailer from the removed 'sparra conduct' reports the commit + trailer fields only), an item id, or <id>@<runId> when the id is ambiguous across runs (ambiguity → exit 1 listing every candidate). Joins kind, run, title, plan, contract path + on-disk contract hash vs the contract sha256 recorded in the commit trailer (match/mismatch/unknown), per-round ledger lineage (round, kind, decision, score, verdict, verdict path, cost), outcome, total cost, stop report, provably-attributed session ids (+backend), and the commits carrying its trailer; anything unprovable is listed as missing, never invented. Paths/metadata only — never verdict/contract/brief/trace/holdout bodies. --json emits one object. Works without 'sparra init'
   resume                                        continue whatever phase you're in, from disk
   help                                          this
 
@@ -94,11 +77,16 @@ ${color.bold("Config:")} .sparra/config.yaml (rubric weights, pivot N/threshold,
 
 ${color.bold("Auth:")}  needs an Anthropic credential — set ANTHROPIC_API_KEY or log in via Claude Code.`;
 
+/** The error for the removed `sparra conduct` command (any form, any flags). */
+export const REMOVED_CONDUCT_ERROR =
+  "conduct: `sparra conduct` was removed (2026-11-28) and is no longer supported — drive the loop " +
+  "interactively with the /sparra-loop skill, or run the autonomous loop with `sparra build`.";
+
 /**
  * The genuine lifecycle phases that fire `onPhaseStart`/`onPhaseEnd` via `withPhaseHooks` (U2) —
- * the universal seam: "works for more than conduct". `init`/`help`/`status`/`prompts`/`new`/
+ * the universal seam. `init`/`help`/`status`/`prompts`/`new`/
  * `finish`/`log-finding`/`snapshot`/`clean`/`resume` and the standalone `role`/`eval`/`measure`/
- * `conduct`/`trace` branches (handled earlier in `main`, before this switch is even reached) are NOT
+ * `trace` branches (handled earlier in `main`, before this switch is even reached) are NOT
  * hookable phases and never fire a phase hook.
  */
 export const HOOKABLE_PHASES: ReadonlySet<string> = new Set([
@@ -315,62 +303,14 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
-  // `conduct` is a STANDALONE conductor surface — like `role`/`eval` it works WITHOUT `sparra init`,
-  // resolving a config-less, default-backed context. Route through `loadCtxForRole` (deferring the
-  // live-SDK auto-permission probe until AFTER flag validation, inside `cmdConduct`, so a malformed
-  // invocation spends zero tokens and creates no run dir).
+  // `conduct` was removed (2026-11-28): every form, with any flags, exits 1 before any context load,
+  // scratch sweep, session, worktree or file write.
   if (cmd === "conduct") {
-    // `--status <runId>` / `--list` are ZERO-SPEND, read-only reporting surfaces. Classify FIRST (a
-    // pure check) so an illegal combo — a prompt alongside them, or `--status` with `--list`/
-    // `--resume`/`--decide` — is rejected with exit 1 and no side effects BEFORE any other routing.
-    const report = parseConductReport(positionals, flags);
-    if (report.kind === "usage-error") {
-      err(report.error);
-      process.exitCode = 1;
-      return;
-    }
-    // The removed `--brain llm` mode is rejected here, before any context load, scratch sweep,
-    // session, worktree or file write.
-    const removedBrain = removedConductBrainError(flags);
-    if (removedBrain) {
-      err(removedBrain);
-      process.exitCode = 1;
-      return;
-    }
-    // The read-only reports never run a config command, so they work on an untrusted config; every
-    // other conduct form (a run, --resume, --decide) is trust-gated at load.
-    const readOnly = report.kind === "status" || report.kind === "list";
-    const conductCtx = await loadCtxForRole(root, { deferAutoProbe: true, allowUntrusted: readOnly });
-    startupScratchSweep(conductCtx.config.scratch);
-    if (report.kind === "status") {
-      await cmdConductStatus(conductCtx, report.runId, { json: report.json, attempts: report.attempts });
-      return;
-    }
-    if (report.kind === "list") {
-      await cmdConductList(conductCtx, { json: report.json });
-      return;
-    }
-    // `--decide <runId> <seq> <answer> [--note …]` answers a parked decision (no model spend).
-    if (flags.decide !== undefined) {
-      const runId = typeof flags.decide === "string" ? flags.decide : (positionals[1] ?? "");
-      const seq = typeof flags.decide === "string" ? (positionals[1] ?? "") : (positionals[2] ?? "");
-      const answer = typeof flags.decide === "string" ? (positionals[2] ?? "") : (positionals[3] ?? "");
-      const note = typeof flags.note === "string" ? flags.note : undefined;
-      await cmdConductDecide(conductCtx, runId, seq, answer, note);
-      return;
-    }
-    // `--resume <runId>` reloads and CONTINUES a persisted run in place (the prompt is optional and
-    // ignored). An unknown runId exits 1 with zero side effects.
-    if (flags.resume !== undefined) {
-      const runId = typeof flags.resume === "string" ? flags.resume : (positionals[1] ?? "");
-      await cmdConductResume(conductCtx, runId, flags);
-      return;
-    }
-    await cmdConduct(conductCtx, positionals.slice(1).join(" "), flags);
+    err(REMOVED_CONDUCT_ERROR);
+    process.exitCode = 1;
     return;
   }
-
-  // `trace` is a STANDALONE, zero-spend, read-only lineage surface — like `conduct --status` it works
+  // `trace` is a STANDALONE, zero-spend, read-only lineage surface — like `role`/`eval` it works
   // WITHOUT `sparra init` (config-less context; the auto-probe is deferred and never run: no model,
   // no writes). The closed argument rule is enforced inside `cmdTrace` (usage error → exit 1).
   // `gc` / `worktree prune` are zero-spend housekeeping surfaces that work without `sparra init`.

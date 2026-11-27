@@ -112,11 +112,6 @@ export function buildAttemptLedgerPath(paths: Paths, runId: string, itemId: stri
   return containedJoin(paths.runs, runId, itemId, ATTEMPT_LEDGER_BASENAME);
 }
 
-/** The on-disk ledger path for a CONDUCT unit (`<runDir>/<unitId>/attempts.jsonl`). */
-export function conductAttemptLedgerPath(runDir: string, unitId: string): string {
-  return path.join(runDir, unitId, ATTEMPT_LEDGER_BASENAME);
-}
-
 /** Trim + cap the reason; fall back to a safe placeholder so a record is never empty-reasoned. */
 function cleanReason(reason: string | undefined): string {
   const t = (reason ?? "").replace(/\s+/g, " ").trim();

@@ -229,7 +229,7 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     const roles = Object.keys(DEFAULT_PROMPTS).filter((r) => r !== "reflector").sort();
     const h = createHash("sha256");
     for (const r of roles) h.update(r + " " + DEFAULT_PROMPTS[r]! + " ");
-    expect(roles).toHaveLength(14);
+    expect(roles).toHaveLength(13);
     // Regenerated 2026-07-06 (capability-gap cycle): prompt-auditor now audits for READABILITY
     // (not just terseness); contract-generator gained the mandated-side-effects, monotonic-floor,
     // and reset/clear degenerate-test clauses; the generator gained the monotonic-floor + reset/clear
@@ -356,7 +356,9 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // is back to 14 and the digest is the pre-refuter one again. No existing prompt was edited.
     // Regenerated 2026-11-27 (simp-e2): `conduct --brain llm` was removed, so the CONDUCTOR prompt's
     // closing llm-drive paragraph went with it. One existing prompt edited; no new prompt.
-    expect(h.digest("hex")).toBe("b74f484188598a0cbd98d6825dc45662a3ccecb953ce49ced260fec8b33f0826");
+    // Regenerated 2026-11-28 (simp-h1): `sparra conduct` was removed, so the CONDUCTOR prompt went
+    // with it — 14 → 13 roles. No remaining prompt was edited.
+    expect(h.digest("hex")).toBe("742d9917ca6065b5946b52f6bc41990c7a29cb5a9d0a9c969925a8a67ef0f7d9");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

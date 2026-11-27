@@ -69,23 +69,14 @@ The holdout is passed **by path** and only the evaluator ever sees it; the runne
 
 > **Codex as conductor is experimental (WIP).** Codex can also drive `/sparra-loop`, but that host path lags Claude Code's and is gated on better Codex capabilities (or an alternative host harness able to run Codex/OpenAI models). Codex as a *backend* — building or judging individual roles — is fully supported. Setup and current limits: [docs/role-runner.md#codex-install-and-run](docs/role-runner.md#codex-install-and-run).
 
-> **Headless conductor (`sparra conduct`).** `sparra conduct "<prompt>"` drives the whole
-> conductor pattern from ONE prompt with no `.sparra/` setup: decompose → per unit
-> contract-negotiate → generate → cross-model evaluate → decide, all through the isolated role-run
-> machinery, writing `.sparra/conduct/<runId>/` and generating each unit on its own worktree — by
-> default nothing lands on your branch (opt-in `--commit`/`--merge` land on a unit/run branch; the
-> further opt-in, double-gated `--land` can fast-forward your default branch itself). The `hybrid`
-> brain (a deterministic loop + an LLM conductor at the judgment points; the only mode — the old
-> `--brain llm` was removed) plus a decision engine that
-> parks important decisions for a human (`--auto` to never park; `sparra conduct --decide` — or the HTTP
-> bridge's `POST /jobs/:id/decision` — to answer). A crashed or interrupted run is **continued in
-> place** with `sparra conduct --resume <runId>` (skips already-accepted units, re-enters the rest at
-> the right stage, appends to the same `run.json`), not restarted.
-> Flags + artifacts + safety properties: [docs/conduct.md](docs/conduct.md).
+> **`sparra conduct` was removed (2026-11-28).** The headless one-prompt conductor saw one test run;
+> a host agent running `/sparra-loop` conducts interactively, and `sparra build` is the one
+> autonomous engine. `sparra conduct …` now exits 1 naming both; old configs, `.sparra/conduct/`
+> dirs and `Sparra-Unit` commit trailers stay harmless (`sparra trace` still reads the trailer).
 
 > **Remote conductor (HTTP bridge).** Trigger `sparra` phases and role-runs on another Mac over
-> Tailscale — Bearer-token auth, a path allowlist, and the same holdout wall over HTTP (the whole loop
-> runs remotely via `POST /conduct`; the old full-unit `POST /unit` endpoint was removed). Setup +
+> Tailscale — Bearer-token auth, a path allowlist, and the same holdout wall over HTTP (the
+> `POST /conduct` and full-unit `POST /unit` endpoints were removed). Setup +
 > endpoints: [docs/http-bridge.md](docs/http-bridge.md).
 
 > **Pi as conductor is experimental (WIP).** A conductor for the [Pi](https://pi.dev) host — a `sparra_role` tool and `sparra`/`sparra-loop` skills, so a Pi (e.g. OpenAI/Codex) session drives the same holdout-safe loop itself — lives in [`conductors/`](conductors/README.md). It's built and green with the same cross-model/holdout guarantees, but not yet published (a local-path `pi install ./conductors/pi` loads it in place).
@@ -144,7 +135,6 @@ Sparra is a harness, not a fixed pipeline. The [iOS/macOS support](docs/ios.md) 
 | [The build loop](docs/build-loop.md) | contract negotiation, exercising, pivots, budgets, code review, measure, memory |
 | [Role-runner](docs/role-runner.md) | the interactive seam: `/sparra-loop`, MCP `run_role`, `sparra eval`, the holdout wall |
 | [Claude Code mods](docs/mods.md) | optional `mods/` for `/sparra-loop`: host holdout wall, independence alarm, scheduling tripwire, git guard, brief lint, loop board/resume |
-| [Conduct](docs/conduct.md) | `sparra conduct "<prompt>"` — the headless conductor: decompose → per-unit negotiate/generate/evaluate/decide, run artifacts, safety |
 | [Agent backends](docs/backends.md) | Claude + Codex, per-role backends, OpenAI-compatible endpoints, skills |
 | [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen, multimodal UI grading |
 | [Configuration](docs/configuration.md) | every knob, the `.sparra/` on-disk layout, resuming |

@@ -12,7 +12,8 @@
  * ever called; `holdoutPath` is forwarded as `--holdout <path>` and never opened here.
  *
  * (The full-unit `/unit` endpoint that used to live beside it, in `handlers/conductor.ts`, was removed
- * 2026-11-27 — a host agent running `/sparra-loop`, or `POST /conduct`, drives the whole loop.)
+ * 2026-11-27 — a host agent running `/sparra-loop` drives the whole loop. `POST /conduct` went with
+ * `sparra conduct`, removed 2026-11-28.)
  */
 
 import { z } from "zod";

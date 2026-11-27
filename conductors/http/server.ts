@@ -16,7 +16,6 @@ import { fileURLToPath } from "node:url";
 import { appendAudit, createFileAuditSink, UNMATCHED_ROUTE, type AuditEntry } from "./audit.ts";
 import { checkBearer, requireBridgeToken } from "./auth.ts";
 import { loadBridgeConfig, resolveBind, type BridgeConfig } from "./config.ts";
-import { readPendingDecisions } from "./decisions.ts";
 import { createFileEventSink, readEventSeedLines, EventLog } from "./events.ts";
 import { JobStore, type Job } from "./jobs.ts";
 import { matchedAllowlistRoot, PathGuardError } from "./paths.ts";
@@ -48,38 +47,16 @@ export interface RouteResult {
   html?: string;
   root?: string;
   jobId?: string;
-  /** Decision-route audit fields: the parked decision's `seq` and the CHOSEN option key (holdout-safe
-   *  by construction — one of the request's own `options`). Threaded into the request's single audit
-   *  line; a free-text `note` is NEVER carried here. */
-  seq?: number;
-  decision?: string;
 }
 
 export type RouteHandler = (ctx: RouteContext) => RouteResult | Promise<RouteResult>;
 
 /**
- * Project a {@link Job} for `GET /jobs/:id`: the job as-is, plus (for a `conduct` job whose run has
- * been announced) its `pendingDecisions` read from the run's decisions dir. `runDir`/`runId` are
- * internal routing fields and are dropped from the wire projection — only the holdout-safe
- * `pendingDecisions` allowlist is added.
+ * Project a {@link Job} for the `GET /jobs` LISTING: the job MINUS the `log` field, which stays
+ * detail-only (`GET /jobs/:id`) so the listing stays light.
  */
-function projectJob(job: Job, roots: string[]): Record<string, unknown> {
-  const { runDir, runId: _runId, ...rest } = job;
-  const out: Record<string, unknown> = { ...rest };
-  // `readPendingDecisions` re-asserts the realpath allowlist guard on `runDir` (symlink-escape safe).
-  if (runDir !== undefined) out.pendingDecisions = readPendingDecisions(runDir, roots);
-  return out;
-}
-
-/**
- * Project a {@link Job} for the `GET /jobs` LISTING: the SAME holdout-safe projection {@link projectJob}
- * produces (reusing the one `projectPendingDecisions` plumbing — no forked projection) MINUS the `log`
- * field, which stays detail-only (`GET /jobs/:id`) so the listing stays light. Because it delegates to
- * `projectJob`, `runDir`/`runId` are already dropped and `pendingDecisions` still flows through the
- * shared, allowlist-guarded reader.
- */
-function projectJobListing(job: Job, roots: string[]): Record<string, unknown> {
-  const { log: _log, ...rest } = projectJob(job, roots);
+function projectJobListing(job: Job): Record<string, unknown> {
+  const { log: _log, ...rest } = job;
   return rest;
 }
 
@@ -166,23 +143,23 @@ function builtinRoutes(): Array<RouteDefinition & { public?: boolean }> {
     {
       method: "GET",
       path: "/jobs",
-      handler: ({ jobs, config }) => {
+      handler: ({ jobs }) => {
         // Newest-first by `createdAt` (a stable copy — never mutating the store's insertion order).
-        // Each entry is the SAME holdout-safe per-job projection `GET /jobs/:id` uses, MINUS `log`.
+        // Each entry is the job `GET /jobs/:id` returns, MINUS `log`.
         const listing = [...jobs.listJobs()]
           .sort((a, b) => b.createdAt - a.createdAt)
-          .map((job) => projectJobListing(job, config.roots));
+          .map((job) => projectJobListing(job));
         return { status: 200, body: listing };
       },
     },
     {
       method: "GET",
       path: "/jobs/:id",
-      handler: ({ params, jobs, config }) => {
+      handler: ({ params, jobs }) => {
         const id = params.id!;
         const job = jobs.getJob(id);
         if (!job) return { status: 404, body: { error: "job not found" }, jobId: id };
-        return { status: 200, body: projectJob(job, config.roots), jobId: id, ...(job.root ? { root: job.root } : {}) };
+        return { status: 200, body: job, jobId: id, ...(job.root ? { root: job.root } : {}) };
       },
     },
     {
@@ -299,8 +276,6 @@ export function createRequestListener(
     let auditRoute = UNMATCHED_ROUTE;
     let auditRoot: string | undefined;
     let auditJobId: string | undefined;
-    let auditSeq: number | undefined;
-    let auditDecision: string | undefined;
     let status = 500;
     const emit = () => {
       const entry: AuditEntry = { remote, method, route: auditRoute, result: status };
@@ -313,8 +288,6 @@ export function createRequestListener(
         auditRoot !== undefined ? matchedAllowlistRoot(auditRoot, deps.config.roots) : undefined;
       if (matchedRoot !== undefined) entry.root = matchedRoot;
       if (auditJobId !== undefined) entry.jobId = auditJobId;
-      if (auditSeq !== undefined) entry.seq = auditSeq;
-      if (auditDecision !== undefined) entry.decision = auditDecision;
       deps.audit(entry);
     };
 
@@ -400,8 +373,6 @@ export function createRequestListener(
       });
       auditRoot = result.root;
       auditJobId = result.jobId;
-      auditSeq = result.seq;
-      auditDecision = result.decision;
       status = result.status;
       sendResult(res, result);
     } catch (err) {
@@ -504,7 +475,7 @@ export function startBridge(deps: StartBridgeDeps = {}): http.Server {
 
   // Trigger endpoints are added through the registration seam — NOT by editing core routing above.
   // When a caller doesn't pass an explicit `routes` table, build the full bridge surface here so the
-  // live server exposes every phase + conduct + role endpoint, sharing the SAME `eventLog` the store emits
+  // live server exposes every phase + role endpoint, sharing the SAME `eventLog` the store emits
   // into (an explicit `deps.bridge.eventLog` would be overridden here on purpose — the live store's
   // log must be what `/events` reads).
   const routes = deps.routes ?? registerBridgeRoutes({ ...(deps.bridge ?? {}), eventLog });

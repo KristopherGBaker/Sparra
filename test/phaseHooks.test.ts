@@ -154,7 +154,7 @@ describe("dispatchPhase — NEGATIVE: a non-hookable command fires zero hook eve
       const ctx = await makeCtx(dir);
       const { fn, calls } = fakeRunner();
       await dispatchPhase("status", ctx, ["status"], {}, { runScriptHooksFn: fn });
-      expect(calls.some((c) => c.event === "onDecisionParked")).toBe(false);
+      expect(calls.some((c) => (c.event as string) === "onDecisionParked")).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

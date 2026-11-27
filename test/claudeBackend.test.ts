@@ -32,8 +32,6 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
 }));
 
 const { claudeBackend } = await import("../src/sdk/backends/claude.ts");
-const { makeBrain } = await import("../src/conduct/brain.ts");
-const { buildDecisionRequest } = await import("../src/conduct/decision.ts");
 
 const SCHEMA = { type: "object", required: ["answer"], properties: { answer: { type: "string" } } };
 const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-claude-backend-"));
@@ -113,43 +111,3 @@ describe("Claude backend — native structured output", () => {
   });
 });
 
-describe("conduct brain over the Claude backend (native structured output)", () => {
-  const req = () => buildDecisionRequest({ seq: 1, unit: "unit-001", kind: "unit-exhausted", nowMs: 0, timeoutSec: 1800 });
-  const brain = () =>
-    makeBrain({
-      runSessionFn: (p) => claudeBackend.runTask(p),
-      role: { model: "sonnet" },
-      systemPrompt: "sys",
-      cwd: traceDir,
-      traceDir,
-      jsonReask: true,
-    });
-
-  it("a valid structured answer is applied with no re-ask; the request carries outputFormat", async () => {
-    const option = req().options[0]!;
-    sdk.results = [{ subtype: "success", result: "", structured_output: { answer: option, rationale: "r" } }];
-    const d = await brain().judge(req());
-    expect(d).toEqual({ answer: option, rationale: "r" });
-    expect(sdk.calls).toHaveLength(1);
-    expect(sdk.calls[0].outputFormat?.type).toBe("json_schema");
-  });
-
-  it("malformed answer (not an offered option) → exactly one re-ask, resuming the session → valid answer applied", async () => {
-    const option = req().options[0]!;
-    sdk.results = [
-      { subtype: "success", result: "", structured_output: { answer: "not-an-option" } },
-      { subtype: "success", result: "", structured_output: { answer: option } },
-    ];
-    const d = await brain().judge(req());
-    expect(d?.answer).toBe(option);
-    expect(sdk.calls).toHaveLength(2);
-    expect(sdk.calls[1].resume).toBe("claude-session");
-  });
-
-  it("structured-output retries exhausted twice → undefined (the caller's deterministic fallback)", async () => {
-    sdk.results = [{ subtype: "error_max_structured_output_retries", is_error: true, errors: [] }];
-    const d = await brain().judge(req());
-    expect(d).toBeUndefined();
-    expect(sdk.calls).toHaveLength(2); // one ask + one re-ask
-  });
-});

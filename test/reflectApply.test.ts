@@ -84,7 +84,7 @@ describe("applyReflection refuses holdout-bearing forbid-role candidates", () =>
   it("refuses every forbid role (not just the generator); the evaluator candidate is exempt", async () => {
     const { ctx, dir, home } = await ctxFor();
     try {
-      const roles = ["reviewer", "contract-generator", "contract-evaluator", "decomposer", "reconciler", "committer", "conductor"];
+      const roles = ["reviewer", "contract-generator", "contract-evaluator", "decomposer", "reconciler", "committer"];
       const before = Object.fromEntries(roles.map((r) => [r, fs.readFileSync(ctx.paths.promptFile(r), "utf8")]));
       seedReflection(ctx, "reflect-001", {
         ...Object.fromEntries(roles.map((r) => [r, `poisoned ${r}: ${L}`])),

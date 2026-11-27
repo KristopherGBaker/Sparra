@@ -64,47 +64,6 @@ Body: `{ root, apply? }` — `apply` (bool) actually applies proposed prompt edi
 ## POST /resume — continue the current phase from disk (async)
 Body: `{ root }`. `202 {jobId}`. Recovery-friendly: Sparra resumes wherever it left off.
 
-## POST /conduct — headless conductor from one prompt, OR resume a run (async)
-Fresh run body: `{ root, prompt, auto?, mode?, maxUnits?, concurrency?, budget?, maxTurns?, commit?, merge?, land?, push? }`
-Resume body: `{ root, resume, auto?, commit?, merge?, land?, push? }`
-**EXACTLY ONE of `prompt` | `resume` must be present** (both or neither → `400`).
-- `prompt` (string) — the one-line goal; decompose → per-unit contract → generate → evaluate → decide.
-- `resume` (string) — a `<runId>` to continue a crashed/parked run IN PLACE (`conduct --resume <runId>`).
-  Validated as a safe single-segment id BEFORE any lock/spawn — an unsafe id (`..`, separator, leading
-  `-`) → `400`, zero side effects. A resume body may carry ONLY `root, resume, commit, merge, land, push,
-  auto`; any run-shaping field (`mode`/`maxUnits`/`concurrency`/`budget`/`maxTurns`) alongside `resume`
-  → `400`.
-- `auto` (bool) — never park a decision (the brain decides everything).
-- `commit`/`merge`/`land`/`push` (bool) — forwarded verbatim as `--commit`/`--merge`/`--land`/`--push`
-  (self-land accepted units, integrate onto the run branch, fast-forward the target's default branch to
-  the run branch's tip, and push that landed default branch to its upstream remote, respectively; the
-  CLI owns the full `--push` ⇒ `--land` ⇒ `--merge` ⇒ `--commit` implication, the bridge synthesizes
-  none of them). Valid on both fresh and resume runs. `land`/`push` additionally require
-  `conduct.landToDefault`/`conduct.push` to be `true` in the TARGET's own config — the CLI hard-errors
-  otherwise, which surfaces through the normal job-failure path; the bridge does no gating of its own.
-- `mode` = `hybrid` — conductor-brain mode (`--brain`; the only mode — the removed `llm` is a `400`);
-  fresh-run only.
-- `maxUnits`/`concurrency`/`maxTurns` — positive integers; `budget` — non-negative number (`0` =
-  unlimited); all fresh-run only.
-`202 {jobId}`. Runs `sparra conduct`; argv is built server-side from these fields only. Holds the
-per-target lock (fresh OR resume). Poll the job — a conduct job (including a resumed one, which
-re-announces) surfaces `pendingDecisions` (see below).
-```bash
-curl -s -X POST $H $J -d '{"root":"/abs/proj","prompt":"add a health endpoint","budget":5}' "$SPARRA_BRIDGE_URL/conduct"
-curl -s -X POST $H $J -d '{"root":"/abs/proj","prompt":"add a health endpoint","commit":true}' "$SPARRA_BRIDGE_URL/conduct"
-curl -s -X POST $H $J -d '{"root":"/abs/proj","resume":"conduct-2026-07-13T06-44-18","merge":true}' "$SPARRA_BRIDGE_URL/conduct"
-curl -s -X POST $H $J -d '{"root":"/abs/proj","prompt":"add a health endpoint","land":true,"push":true}' "$SPARRA_BRIDGE_URL/conduct"
-```
-
-## POST /jobs/:id/decision — answer a parked conduct decision (sync, holdout-safe)
-Body: `{ seq, answer, note? }` — `answer` MUST be one of the parked request's `options`. `200 {ok, seq,
-chosen}`. Resolves IN-PROCESS via the same engine the CLI's `conduct --decide` uses (no shell-out).
-`404` unknown job/run/seq · `409` the seq is already resolved (first answer stands) · `400` `answer`
-not in the request's `options`. The audit line records only `{seq, decision, result}` — never `note`.
-```bash
-curl -s -X POST $H $J -d '{"seq":1,"answer":"finalize"}' "$SPARRA_BRIDGE_URL/jobs/$ID/decision"
-```
-
 ## POST /role — run ONE role (sync, holdout-safe)
 Body: `{ root|workspace, kind, brief?, briefPath?, contractPath?, holdoutPath?, backend?, model?,
 effort?, worktree?, unitWorktree?, budget?, maxTurns? }`
@@ -125,18 +84,19 @@ curl -s -X POST $H $J -d '{"workspace":"/abs/proj","kind":"evaluator","contractP
 
 ## (removed) POST /unit
 The full-unit endpoint was removed 2026-11-27 — a request to it gets the normal unknown-route `404`.
-For a whole remote loop use `POST /conduct` (one prompt → decompose → per-unit contract → generate →
-cross-model evaluate → decide); to drive it yourself, chain `POST /role` calls (contract-evaluator →
-generator → evaluator).
+To drive a loop remotely, chain `POST /role` calls (contract-evaluator → generator → evaluator).
+
+## (removed) POST /conduct, POST /jobs/:id/decision
+Removed 2026-11-28 with `sparra conduct` — a request to either gets the normal unknown-route `404`.
 
 ## GET /jobs — list tracked jobs (newest-first)
 Returns every tracked job as a JSON array, NEWEST-FIRST by `createdAt`. Each entry is the SAME
 holdout-safe per-job projection `GET /jobs/:id` returns MINUS the `log` (the listing stays light; the
-log is detail-only). Conduct jobs still carry their `pendingDecisions`. Jobs are in-memory since bridge
+log is detail-only). Jobs are in-memory since bridge
 boot (last-N, dropped on restart) — the dashboard rehydrates its feed from this on load. `bridge jobs`.
 ```bash
 curl -s $H "$SPARRA_BRIDGE_URL/jobs"
-# -> [{id, kind, root?, status, exitCode?, result?, createdAt, pendingDecisions?}, …]  (no log)
+# -> [{id, kind, root?, status, exitCode?, result?, createdAt}, …]  (no log)
 ```
 
 ## GET /jobs/:id — job status + log
@@ -144,10 +104,7 @@ curl -s $H "$SPARRA_BRIDGE_URL/jobs"
 curl -s $H "$SPARRA_BRIDGE_URL/jobs/$ID"
 # -> {id, kind, root?, status:"running|succeeded|failed|canceled", log, exitCode?, result?, createdAt}
 ```
-`result` is populated for `/role` (its `ParentSummary`). A `/conduct` job
-also carries `pendingDecisions: [{seq, unit, kind, question, options, default, expiresAt}]` — the
-still-PARKED decisions of its run (answer them with `POST /jobs/:id/decision`); the job stays `running`
-while parked. `404` if the id is unknown (jobs are in-memory, last-N, dropped on bridge restart). `log`
+`result` is populated for `/role` (its `ParentSummary`). `404` if the id is unknown (jobs are in-memory, last-N, dropped on bridge restart). `log`
 is the child's already-redacted phase log — nothing else (no trace dir/verdict file) is surfaced.
 
 ## POST /jobs/:id/cancel — kill a running job
@@ -166,10 +123,8 @@ A lighter alternative to polling `GET /jobs/:id` per job per tick: learn everyth
 tracked job in one request. `since` (default `0`; a non-numeric/negative value is also treated as `0`)
 is the last `cursor` you saw; pass it back next poll — `cursor` in the response is the new value to
 save, and it never regresses even once old events have scrolled out of the bounded in-memory ring.
-Event `type` ∈ `job_started | job_done | decision_parked` — `decision_parked`
-(`{jobId,root?,runId,seq,question?,kind?}`) is emitted when a conduct job parks a judgment point
-(`runId`+`seq` from the child's stdout line, `question`+`kind` from the realpath-guarded request file).
-Still poll the specific job's `GET /jobs/:id` for its `log` and `pendingDecisions`; this feed carries
+Event `type` ∈ `job_started | job_done`.
+Still poll the specific job's `GET /jobs/:id` for its `log`; this feed carries
 the lifecycle transition, not the log content.
 
 ## Status codes (any route)

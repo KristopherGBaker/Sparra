@@ -195,7 +195,7 @@ export function prepareWorkspace(
 
 /**
  * Fast-forward-ONLY sync of the CURRENT branch with its configured upstream (`git.pullBeforeWork`),
- * run before a fresh build/conduct/prototype workspace is cut from local HEAD — so a stale local
+ * run before a fresh build/prototype workspace is cut from local HEAD — so a stale local
  * clone doesn't silently build on stale code. NEVER throws and NEVER touches any branch other than
  * fast-forwarding the one currently checked out: never pushes, never fetches/merges another branch,
  * never commits. Skips (with a descriptive, non-fatal note) rather than attempting any fetch/pull
@@ -230,46 +230,6 @@ export function pullUpstream(root: string): { ok: boolean; updated: boolean; not
     updated,
     note: updated ? `fast-forwarded ${branch} to its upstream` : `${branch} already up to date with its upstream`,
   };
-}
-
-/**
- * PLAIN, non-force push of `branch` to its configured remote (`git push <remote> <branch>:<branch>`) —
- * the git-helper counterpart used by the conduct `--push` step, run ONLY after a successful `--land`,
- * to advance `branch`'s upstream to match the just-landed local tip. NEVER throws.
- *
- * Git's `push` subcommand has NO `--ff-only` flag (passing one errors); a push WITHOUT `--force`/`-f`
- * is inherently fast-forward-only because git rejects a non-fast-forward update by default — so
- * NEITHER flag is ever passed here. The remote is resolved from `branch`'s configured upstream
- * (`<branch>@{u}`, the same precondition style `pullUpstream` uses for the current branch) rather than
- * assumed — mirroring the remote actually configured for `branch`, whether or not it's the live
- * checkout.
- *
- * Skips (a descriptive, non-fatal note; no push attempted) when `dir` isn't a git repo, or `branch` has
- * no configured upstream/remote. A rejected/failed push (offline, a divergent/non-ff remote, no such
- * local branch) is reported as a non-fatal `ok: false` note — the remote ref is left EXACTLY as found;
- * git itself refuses the non-fast-forward update, so no `--force` is ever needed to guarantee that.
- */
-export function pushCurrentFfOnly(dir: string, branch: string): { ok: boolean; pushed: boolean; note: string } {
-  if (!isGitRepo(dir)) return { ok: false, pushed: false, note: "not a git repo — skipping push" };
-  const upstream = git(dir, ["rev-parse", "--abbrev-ref", `${branch}@{u}`]);
-  const upstreamRef = upstream.out.trim();
-  if (!upstream.ok || !upstreamRef) {
-    return { ok: false, pushed: false, note: `no upstream configured for ${branch} — skipping push` };
-  }
-  // The remote name is the FIRST slash-separated segment of the upstream ref (e.g. `origin/main` →
-  // `origin`, `origin/feature/x` → `origin`) — correct regardless of slashes in the remote branch name.
-  const remote = upstreamRef.split("/")[0]!;
-  const push = git(dir, ["push", remote, `${branch}:${branch}`]);
-  if (!push.ok) {
-    return {
-      ok: false,
-      pushed: false,
-      note:
-        `push rejected (offline, a divergent/non-ff remote, or no such local branch) — remote left ` +
-        `unchanged: ${push.out.trim().slice(0, 300)}`,
-    };
-  }
-  return { ok: true, pushed: true, note: `pushed ${branch} to ${remote} (fast-forward — non-force push)` };
 }
 
 // ── Cycle-finish seam (land + teardown). Real implementations behind `FinishDeps`. ──
@@ -374,103 +334,6 @@ export function mergeFfOnly(
   const co = run(root, ["checkout", target]);
   if (!co.ok) return co;
   return run(root, ["merge", "--ff-only", source]);
-}
-
-/**
- * Rebase the branch checked out in `worktreeDir` onto `onto` (`git rebase <onto>`), so the branch's
- * commits replay linearly on top of `onto`'s tip. Only the branch checked out in `worktreeDir` is
- * moved; `onto` is read as a ref (shared object store), so it may be checked out in another worktree.
- * On a conflict (or any failure) git leaves the rebase mid-flight — callers MUST `abortRebase` to
- * restore the branch. Used by the conduct `--merge` path (rebase+ff preferred).
- *
- * `run` is an injectable git runner (default = real `git`) so the seam is unit-testable.
- */
-export function rebaseBranch(
-  worktreeDir: string,
-  onto: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
-): { ok: boolean; out: string } {
-  return run(worktreeDir, ["rebase", onto]);
-}
-
-/** Abort an in-progress rebase in `worktreeDir` (`git rebase --abort`), restoring the branch to its
- *  pre-rebase state. Best-effort: a no-op error (no rebase in progress) is harmless. */
-export function abortRebase(
-  worktreeDir: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
-): { ok: boolean; out: string } {
-  return run(worktreeDir, ["rebase", "--abort"]);
-}
-
-/**
- * Merge `source` into the branch ALREADY checked out in `targetDir`. `noFf` forces a merge commit
- * (`--no-ff`); otherwise a fast-forward-only merge (`--ff-only`) is attempted (used after a rebase
- * made `source` a strict descendant of the target). On a conflict git leaves the merge mid-flight —
- * callers MUST `abortMerge` to restore the target. Never force, never `--allow-unrelated-histories`.
- *
- * `run` is an injectable git runner (default = real `git`) so the seam is unit-testable.
- */
-export function mergeCheckedOut(
-  targetDir: string,
-  source: string,
-  opts: { noFf?: boolean; message?: string } = {},
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
-): { ok: boolean; out: string } {
-  // `--no-verify` (+ the hookless default runner) — a merge commit never runs a repo hook.
-  const args = ["merge", "--no-verify"];
-  if (opts.noFf) args.push("--no-ff");
-  else args.push("--ff-only");
-  if (opts.message) args.push("-m", opts.message);
-  args.push(source);
-  return run(targetDir, args);
-}
-
-/** Abort an in-progress merge in `targetDir` (`git merge --abort`), restoring the target's tip,
- *  index, and working tree. Best-effort: a no-op error (no merge in progress) is harmless. */
-export function abortMerge(
-  targetDir: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = hooklessGit
-): { ok: boolean; out: string } {
-  return run(targetDir, ["merge", "--abort"]);
-}
-
-/**
- * Fast-forward a NAMED branch to `sourceRef`'s tip WITHOUT checking it out anywhere (`git fetch .
- * <sourceRef>:<branch>`) — used by the conduct `--land` step to advance the DEFAULT branch onto an
- * accepted run branch's tip from a LINKED worktree, without disturbing the main checkout. A plain
- * (non-`+`-prefixed) fetch refspec REFUSES a non-fast-forward update by construction, and git itself
- * refuses to update a branch that is checked out in ANY worktree (`branch` is already checked out
- * at …`) — both refusals surface as `ok:false`, never a mutation. Never `--force`/`+`, never a merge
- * commit.
- *
- * `run` is an injectable git runner (default = real `git`) so the seam is unit-testable.
- */
-export function fastForwardBranchRef(
-  root: string,
-  branch: string,
-  sourceRef: string,
-  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
-): { ok: boolean; out: string } {
-  return run(root, ["fetch", ".", `${sourceRef}:${branch}`]);
-}
-
-/**
- * True iff `dir` has an in-progress rebase or merge (a mid-operation git state): a `.git/MERGE_HEAD`,
- * or a `rebase-merge/` / `rebase-apply/` state dir under the resolved git dir. Used by the conduct
- * merge path's post-resolution cleanliness checks (and available to callers verifying no operation
- * was left mid-flight). Resolves the real git dir first so it works in a linked worktree too.
- */
-export function mergeOrRebaseInProgress(dir: string): boolean {
-  if (!isGitRepo(dir) && !isLinkedWorktree(dir)) {
-    // fall through — rev-parse below still works for linked worktrees whose `.git` is a file
-  }
-  const gd = git(dir, ["rev-parse", "--git-dir"]);
-  if (!gd.ok) return false;
-  const gitDir = path.resolve(dir, gd.out.trim());
-  if (exists(path.join(gitDir, "MERGE_HEAD"))) return true;
-  if (exists(path.join(gitDir, "rebase-merge"))) return true;
-  if (exists(path.join(gitDir, "rebase-apply"))) return true;
-  return false;
 }
 
 // ── Clean seam (prune stale Sparra worktrees/branches). Read-only listers + a merge check. ──

@@ -2,7 +2,7 @@
  * `conductors/http/register.ts` — wire every trigger + role + dashboard handler into U1's route
  * registry.
  *
- * `registerBridgeRoutes` builds the phase routes, the conduct routes and the `/role` route over a
+ * `registerBridgeRoutes` builds the phase routes and the `/role` route over a
  * SINGLE shared {@link TargetLock}, so a phase writer and a role writer contend on the SAME
  * per-target lock (a `/build` in flight blocks a writer `/role` on that root, and vice versa), and
  * adds the dashboard's `GET /` alongside them. U1's `startBridge` calls this so the running server
@@ -10,7 +10,6 @@
  * route.
  */
 
-import { createConductRoutes, type ConductRouteDeps } from "./handlers/conduct.ts";
 import { createDashboardRoutes, type DashboardRouteDeps } from "./handlers/dashboard.ts";
 import { createEventsRoutes } from "./handlers/events.ts";
 import { createPhaseRoutes, type PhaseRouteDeps } from "./handlers/phases.ts";
@@ -41,7 +40,7 @@ export interface BridgeRouteDeps {
   eventLog?: EventLog;
 }
 
-/** Build every bridge route (phases + conduct + role + dashboard + events) over one shared {@link TargetLock}. */
+/** Build every bridge route (phases + role + dashboard + events) over one shared {@link TargetLock}. */
 export function registerBridgeRoutes(deps: BridgeRouteDeps = {}): RouteDefinition[] {
   const lock = deps.lock ?? new TargetLock();
 
@@ -52,14 +51,6 @@ export function registerBridgeRoutes(deps: BridgeRouteDeps = {}): RouteDefinitio
     ...(deps.statusSource !== undefined ? { statusSource: deps.statusSource } : {}),
   };
   const eventLog = deps.eventLog ?? new EventLog();
-  const conductDeps: ConductRouteDeps = {
-    lock,
-    ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}),
-    ...(deps.sparraBin !== undefined ? { sparraBin: deps.sparraBin } : {}),
-    // The SAME EventLog instance `GET /events` reads + the JobStore emits into, so a parked decision
-    // announced by a conduct child shows up on the shared feed.
-    eventLog,
-  };
   const roleDeps: RoleRouteDeps = {
     lock,
     ...(deps.runRole !== undefined ? { runRole: deps.runRole } : {}),
@@ -70,7 +61,6 @@ export function registerBridgeRoutes(deps: BridgeRouteDeps = {}): RouteDefinitio
 
   return [
     ...createPhaseRoutes(phaseDeps),
-    ...createConductRoutes(conductDeps),
     ...createRoleRoutes(roleDeps),
     ...createDashboardRoutes(dashboardDeps),
     ...createEventsRoutes({ eventLog }),

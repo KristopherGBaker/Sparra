@@ -41,11 +41,9 @@ const SHIPPED_ENDPOINTS = [
   "POST /build",
   "POST /reflect",
   "POST /resume",
-  "POST /conduct",
   "POST /role",
   "GET /jobs/:id",
   "POST /jobs/:id/cancel",
-  "POST /jobs/:id/decision",
   "GET /events",
 ];
 
@@ -163,12 +161,12 @@ describe("docs match shipped code", () => {
   it("README has exactly one authenticated curl per endpoint (Bearer except /health)", () => {
     const curlBlocks = readme.split("```bash").slice(1);
     const bearerCurls = curlBlocks.filter((b) => b.includes("Authorization: Bearer"));
-    // 14 authenticated curls: one per authed endpoint (everything but GET /health and the
-    // unauthenticated GET / dashboard load) — the conduct example block adds /conduct + the
-    // /jobs/:id/decision answer, GET /jobs (the listing) has its own, and GET /events (the
-    // cursor-delta feed) has its own. GET /health has its own no-Bearer curl. (15 → 14 when the
-    // full-unit POST /unit endpoint and its curl were removed, simp-e2.)
-    expect(bearerCurls.length).toBe(14);
+    // 12 authenticated curls: one per authed endpoint (everything but GET /health and the
+    // unauthenticated GET / dashboard load) — GET /jobs (the listing) has its own, and GET /events
+    // (the cursor-delta feed) has its own. GET /health has its own no-Bearer curl. (15 → 14 when the
+    // full-unit POST /unit endpoint and its curl were removed, simp-e2; 14 → 12 when POST /conduct
+    // and POST /jobs/:id/decision went with `sparra conduct`, simp-h1.)
+    expect(bearerCurls.length).toBe(12);
     expect(readme).toMatch(/curl "http:\/\/\$HOST:\$PORT\/health"/);
   });
 

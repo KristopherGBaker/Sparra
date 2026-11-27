@@ -104,9 +104,7 @@ Run the offline experiment above before building any of these.
   on the class yet.
 - **Smaller ideas** — stall detection on non-evaluator traces; per-item skill selection; a
   materiality filter for reflect findings.
-- **A confidence-gated Jev conduct strategy** — a `JudgmentStrategy` that lets Jev resolve headless
-  `sparra conduct` decisions directly, falling back to the brain or a park below a confidence gate.
-  The interactive next-action experiment above argues against it, and the shadow mode that would have
-  collected agreement data (`conduct.shadowJudge`) was removed on 2026-11-27 with zero records.
+- ~~**A confidence-gated Jev conduct strategy**~~ — moot: `sparra conduct` itself was removed on
+  2026-11-28 (its shadow mode, `conduct.shadowJudge`, went on 2026-11-27 with zero records).
 - **Real-world check of `envBlockJudge`** — once new verdicts carry `envBlock` annotations, measure the
   strict band outside the original sample.

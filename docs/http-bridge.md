@@ -3,9 +3,10 @@
 `conductors/http` is a small `node:http` service — a **remote conductor host** — that lets a
 Tailscale-connected agent trigger `sparra` phases and role-runs on a Mac it doesn't have a shell on.
 It's built on `conductors/core` (the same host-agnostic `runRole` the Pi conductor uses) plus spawned
-`sparra` phase/conduct children; this doc covers the HTTP-specific surface. The full-unit `POST /unit`
-endpoint was removed 2026-11-27 — a request to it gets the normal unknown-route `404`; run the whole
-loop remotely with `POST /conduct`, or drive it yourself one `POST /role` at a time. Setup/on-ramp: [`conductors/http/README.md`](../conductors/http/README.md).
+`sparra` phase children; this doc covers the HTTP-specific surface. The full-unit `POST /unit`
+endpoint was removed 2026-11-27, and `POST /conduct` + `POST /jobs/:id/decision` went with
+`sparra conduct` on 2026-11-28 — a request to any of them gets the normal unknown-route `404`; drive the
+loop yourself one `POST /role` at a time. Setup/on-ramp: [`conductors/http/README.md`](../conductors/http/README.md).
 
 ## Install (one command)
 
@@ -28,35 +29,18 @@ monitoring the bridge from a browser — the `/projects` targets rail, a live jo
 the `/role` summary readout rendered as finite holdout-safe cards (never scrollback). The feed's
 lifecycle status is driven by ONE `GET /events?since=<cursor>` poll per 1.5s tick covering EVERY tracked
 job (not a per-job sweep) — see [`GET /events`](#get-events--cursor-delta-lifecycle-feed) below; the
-currently-selected job's detail stage (its already-redacted streaming phase log + the full
-`pendingDecisions` projection, neither of which `/events` carries) is polled separately, via
+currently-selected job's detail stage (its already-redacted streaming phase log, which `/events` does
+not carry) is polled separately, via
 `GET /jobs/:id`, and ONLY while that job is running. It is served WITHOUT auth, like `GET /health` — a
 browser's top-level navigation can't attach an `Authorization` header — but every data call the page's
 own client script makes is still Bearer-gated; the token is entered once via an on-page modal and held
 only in `sessionStorage`. `bridge.yaml`'s `dashboard` field (default `true`) gates the route: `false`
 → `404`, for operators who want zero unauthenticated HTTP surface beyond `/health`.
 
-**Two operating modes.** A header segmented switch (`conduct` | `full cycle`) chooses the operator's
-posture; the choice persists across reloads (`localStorage`). The default is **conduct**:
-
-- A full-width **Conduct Deck** sits above the three columns, bound to the selected target. It carries a
-  target selector (chips synced with the rail selection), a large mono multi-line prompt (the hero of
-  the page, autofocused on entry), a subtle pipeline strip — `decompose ▸ contract ▸ generate ▸
-  evaluate ▸ decide` — that names what one line drives, the conduct controls (brain `hybrid`, the only mode; max
-  units, the `auto`/`commit`/`merge`/`land`/`push` toggles forming a landing-tier chain where each
-  deeper toggle implies every shallower one (`push` implies `land` implies `merge` implies `commit`),
-  budget, max turns), the
-  primary `conduct` launch button (disabled with a reason until a target is selected and the prompt is
-  non-blank), and a secondary runId + `resume run` affordance. Each target keeps its own prompt draft
-  across selection switches.
-- Target cards in the rail slim to identity + status (name, path, phase chip, `next ▸`) and act as
-  selectors for the deck — no per-card action buttons.
-
-Switching to **full cycle** hides the deck and restores the full per-card action surface — per-target
-build/reflect/resume/init/freeze triggers, the role-kind select + run-role row, budget/maxTurns
-steppers, and the `fresh` toggle. The conduct controls live only in the deck (not duplicated here).
-Every action reachable in one mode is reachable in exactly one of the two. The jobs feed and detail
-stage (job list, terminal, pending-decision cards, the `/role` readout) are present in both modes.
+Each target card carries the per-card action surface — per-target build/reflect/resume/init/freeze
+triggers, the role-kind select + run-role row, budget/maxTurns steppers, and the `fresh` toggle —
+beside the jobs feed and detail stage (job list, terminal, the `/role` readout). The `conduct` operating
+mode (its deck, mode switch and parked-decision cards) went with `sparra conduct`, removed 2026-11-28.
 
 The client logic lives in `conductors/http/dashboard.client.js` — a DOM-free, plain-ESM module (no
 Node built-ins) that is BOTH inlined verbatim into the served page (by `handlers/dashboard.ts`, read
@@ -78,17 +62,15 @@ offset).
 | `GET /` | — (unauthenticated) | `200 text/html; charset=utf-8` (the dashboard) or `404` when `dashboard: false` |
 | `GET /health` | — (unauthenticated) | `200 { ok: true }` |
 | `GET /projects` | — | `200 { projects: [{ root, phase, next }] }` — one entry per allowlisted root, unless `discoverProjects:true` (see below) |
-| `GET /jobs` | — | `200 [Job, …]` — every tracked job NEWEST-FIRST; each entry is the `GET /jobs/:id` projection MINUS `log` (`{ id, kind, root?, status, exitCode?, result?, createdAt, pendingDecisions? }`). Jobs are in-memory since bridge boot (last-N, dropped on restart) — see below |
+| `GET /jobs` | — | `200 [Job, …]` — every tracked job NEWEST-FIRST; each entry is the `GET /jobs/:id` job MINUS `log` (`{ id, kind, root?, status, exitCode?, result?, createdAt }`). Jobs are in-memory since bridge boot (last-N, dropped on restart) — see below |
 | `POST /init` | `{ root, mode?, docs? }` | `202 { jobId }` |
 | `POST /freeze` | `{ root }` | `202 { jobId }` |
 | `POST /plan` | `{ root, content }` | `200 { ok: true }` (403 unless `allowRemotePlan: true`) |
 | `POST /build` | `{ root, fresh?, only?, step?, budget?, maxTurns? }` | `202 { jobId }` |
 | `POST /reflect` | `{ root, apply? }` | `202 { jobId }` |
 | `POST /resume` | `{ root }` | `202 { jobId }` |
-| `POST /conduct` | fresh: `{ root, prompt, auto?, mode?, maxUnits?, concurrency?, budget?, maxTurns?, commit?, merge?, land?, push? }` · resume: `{ root, resume, auto?, commit?, merge?, land?, push? }` (EXACTLY ONE of `prompt`\|`resume`) | `202 { jobId }` |
-| `POST /jobs/:id/decision` | `{ seq, answer, note? }` | `200 { ok, seq, chosen }` or `404`/`409`/`400` |
 | `POST /role` | `{ root\|workspace, kind, brief?, briefPath?, contractPath?, holdoutPath?, backend?, model?, effort?, worktree?, unitWorktree?, budget?, maxTurns? }` | `200 ParentSummary` (verbatim, holdout-redacted) |
-| `GET /jobs/:id` | — | `200 Job` (`{ id, kind, root?, status, log, exitCode?, result?, createdAt, pendingDecisions? }`) or `404` |
+| `GET /jobs/:id` | — | `200 Job` (`{ id, kind, root?, status, log, exitCode?, result?, createdAt }`) or `404` |
 | `POST /jobs/:id/cancel` | — | `200 Job` (now `status: "canceled"`) or `404` |
 | `GET /events` | — | `200 { events: [BridgeEvent, …], cursor }` — cursor-delta feed across ALL jobs (see below) |
 
@@ -96,65 +78,9 @@ Every route but `GET /health` and `GET /` (the dashboard page load) requires
 `Authorization: Bearer <$SPARRA_BRIDGE_TOKEN>`; a missing/wrong token is `401` before routing details
 are revealed. Every strict-schema body rejects unknown
 fields (`400`). A request body over 1 MiB is `413`; malformed JSON is `400`. `/init`, `/freeze`,
-`/build`, `/reflect`, `/resume`, `/conduct`, `/plan`, and `/role` (writer kinds only) each
+`/build`, `/reflect`, `/resume`, `/plan`, and `/role` (writer kinds only) each
 acquire the per-target mutation lock (see below) — a second writer for a target already in flight gets
 `409` naming the holder's `jobId`.
-
-## Conduct over the bridge + remote decisions
-
-`POST /conduct` triggers `sparra conduct "<prompt>"` as an async job exactly like the other phase
-triggers: the argv is built server-side from the validated body only (`conduct <prompt> [--auto]
-[--brain hybrid] [--max-units N] [--concurrency N] [--budget N] [--max-turns N]
-[--commit] [--merge] [--land] [--push]`), the child runs with `cwd` = the guarded root, and it holds the per-target lock
-while it runs. Numeric fields are validated to CLI-meaningful values (positive integers for
-`maxUnits`/`concurrency`/`maxTurns`, a non-negative number for `budget`), and `mode` must be `hybrid` (the
-only conductor brain; the removed `llm` is a `400`) — an out-of-range value is a `400`, not a spawn.
-
-**Landing tiers (`commit`/`merge`/`land`/`push`).** The optional booleans `commit`/`merge`/`land`/`push`
-are forwarded verbatim as `--commit`/`--merge`/`--land`/`--push` (the CLI owns the full
-`--push`⇒`--land`⇒`--merge`⇒`--commit` implication; the bridge synthesizes none of them), so a
-remote/dashboard-triggered run can self-land its accepted units onto their `sparra/<name>` branch
-(`commit`), integrate onto the run branch (`merge`), fast-forward the target's default branch to the run
-branch's tip (`land`), and push that landed default branch to its upstream remote (`push`) — instead of
-being report-only. `land`/`push` additionally require `conduct.landToDefault`/`conduct.push` to be `true`
-in the TARGET project's own `sparra.config`/`bridge.yaml`-adjacent config; the CLI enforces this with a
-hard error, which surfaces through the normal job-failure path (`GET /jobs/:id` → `failed` with the
-CLI's stderr) — the bridge does **not** read or re-implement that gate itself.
-
-**Resume (`resume: "<runId>"`).** The SAME endpoint resumes a crashed/interrupted run: send
-`{ root, resume: "<runId>" }` (plus any of `auto`/`commit`/`merge`/`land`/`push`) and the argv becomes
-`conduct --resume <runId> [--auto] [--commit] [--merge] [--land] [--push]`. EXACTLY ONE of
-`prompt`|`resume` must be present — both or neither is a `400`. A resume body may carry ONLY
-`root, resume, commit, merge, land, push, auto`; any run-shaping field
-(`mode`/`maxUnits`/`concurrency`/`budget`/`maxTurns`) alongside `resume` is a fail-closed `400` (the
-CLI's `--resume` accepts only `--commit|--merge|--land|--push|--auto` — and re-evaluates the
-`land`/`push` config gates over the persisted run state). The `runId` is validated as a safe
-single-segment id (`isSafeRunId`) BEFORE any lock or spawn — an unsafe id (`..`, a separator, a leading
-`-`) is a `400` with zero side effects. A resumed run re-announces its run-START line, so
-`pendingDecisions` on `GET /jobs/:id` and `POST /jobs/:id/decision` work identically to a fresh run. The
-`bridge.sh` client exposes both:
-`bridge conduct <root> <prompt> [--commit] [--merge] [--land] [--push] [extra-json]` and
-`bridge resume <root> <runId> [--commit] [--merge] [--land] [--push] [--auto]`.
-
-A conduct run parks its important decisions (U2's decision engine) under
-`.sparra/conduct/<runId>/decisions/`. The bridge learns the run's `runId`/`runDir` by parsing a stable
-run-START line the conduct phase prints at run start, then surfaces the still-PARKED decisions on
-`GET /jobs/:id` as a `pendingDecisions` array — projected to exactly
-`{ seq, unit, kind, question, options, default, expiresAt }` (nothing else from the request file
-crosses; the job stays `running` while parked). Answer one remotely with:
-
-```bash
-curl -s -X POST $H $J -d '{"seq":1,"answer":"finalize"}' "$SPARRA_BRIDGE_URL/jobs/$JOB_ID/decision"
-```
-
-The answer is validated against the parked request's `options` (off-menu → `400`), resolved
-**in-process** via the same engine functions the CLI's `conduct --decide` uses (`writeDecisionAnswer` +
-`applyFileDecisionToRunState`) — the bridge never shells out and never reimplements the
-`<seq>.decision.json` write. An unknown job/run/seq is `404`; a second answer for a resolved seq is
-`409` (the first answer stands). The audit line for a decision records only the `seq` + the chosen
-option key + result — never the free-text `note`. This is holdout-safe by construction: the decision
-requests/answers and job projections are all `ParentSummary`-derived, and no endpoint reads a run
-artifact beyond the decisions dir + the `run.json` projection.
 
 ## `GET /events` — cursor-delta lifecycle feed
 
@@ -172,17 +98,13 @@ so far; pass it back as `since` on your next poll (an omitted/non-numeric/negati
 `0`, returning everything currently retained). `cursor` never regresses, even once old events have
 scrolled out of the ring past `ringSize`.
 
-Three event types (`type` field):
+Two event types (`type` field):
 - **`job_started`** — `{ jobId, kind, root? }`, emitted when `JobStore.createJob` registers a job.
 - **`job_done`** — `{ jobId, status, root? }` (`status` ∈ `succeeded|failed|canceled`), emitted on
   `finish`/`cancelJob`.
-- **`decision_parked`** — `{ jobId, root?, runId, seq, question?, kind? }`, emitted when a `conduct`
-  job parks a judgment point. The conduct child prints a `conduct: decision-parked <runId> <seq>` line
-  (runId + seq **only**, never free text); the bridge's stdout observer trusts only those two values and
-  reads `question`/`kind` from the run's realpath-guarded `<seq>.request.json` file (fail-closed — no
-  recorded run dir, a foreign runId, or an unreadable/guard-rejected request emits nothing). The
-  `question` is the parked request's own `ParentSummary`-derived text, holdout-safe by construction. It
-  flows on `GET /events` like the other two (and each `(runId, seq)` is emitted at most once per job).
+
+(The `decision_parked` event went with `sparra conduct`, removed 2026-11-28; an old events file's
+`decision_parked` lines are skipped when the ring is re-seeded.)
 
 Every field beyond the log-assigned `id`/`ts` is defensively bounded before it ever reaches the ring or
 the file — `jobId` is char-classed + length-capped exactly like the audit log's job ids, and every other
@@ -257,9 +179,7 @@ shells out itself, never parses a raw role envelope, and never opens a holdout f
   same as every other conductor built on `conductors/core`.
 - **No endpoint reads an arbitrary file and returns its content.** There is no file-read endpoint at
   all; `GET /jobs/:id` returns only the job's own streamed subprocess log (Sparra's own
-  already-redacted phase log, not a raw file) plus — for a conduct job — the `pendingDecisions`
-  projection read solely from the run's `decisions/` dir (each field `ParentSummary`-derived by
-  construction), and `GET /projects` returns only the `phase` control field of `.sparra/state.json`
+  already-redacted phase log, not a raw file), and `GET /projects` returns only the `phase` control field of `.sparra/state.json`
   plus a static hint string — never any other state content.
 
 ## Job model
@@ -284,7 +204,7 @@ An in-memory `JobStore` (`conductors/http/jobs.ts`) tracks every triggered async
 
 ## The per-target mutation lock
 
-A single `TargetLock` (`conductors/http/spawn.ts`), shared across the phase, conduct and `/role`
+A single `TargetLock` (`conductors/http/spawn.ts`), shared across the phase and `/role`
 routes (`conductors/http/register.ts` constructs one and threads it into each), admits at
 most ONE in-flight mutating job per resolved target (root or workspace). This is because a project's
 `.sparra/state.json` is not concurrency-safe across simultaneous writers. Concretely:

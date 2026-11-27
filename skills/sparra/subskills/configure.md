@@ -1,75 +1,10 @@
 # Configuring Sparra
 
-The full per-knob reference for `.sparra/config.yaml`, plus the complete `sparra conduct` flag
-walkthrough. `SKILL.md` keeps only a short "knobs that matter most" digest with pointers here —
+The full per-knob reference for `.sparra/config.yaml`. `SKILL.md` keeps only a short "knobs that matter most" digest with pointers here —
 this is the deep-detail companion, read it when you need the exact knob semantics, not just the
-headline. See also `docs/configuration.md` (every knob, `.sparra/` layout, resuming) and
-`docs/conduct.md` (the conductor's full reference doc).
+headline. See also `docs/configuration.md` (every knob, `.sparra/` layout, resuming).
 
-- [`sparra conduct` — full flag reference](#sparra-conduct--full-flag-reference)
 - [Configuring (`.sparra/config.yaml`)](#configuring-sparraconfigyaml)
-
-## `sparra conduct` — full flag reference
-
-**Headless conductor (`sparra conduct "<prompt>"`).** Drives the whole conductor pattern from ONE
-prompt (no `sparra init` needed): decompose → per unit contract-negotiate → generate → cross-model
-evaluate → decide, all through the isolated `role run … --json` machinery. Flags:
-`--max-units N` (default 4), `--concurrency N` (default 2), `--budget <usd>` (0 = unlimited),
-`--max-turns <n>`, `--dry-run` (decompose + briefs only, no role spend beyond the decomposer), plus the
-opt-in landing flags `--commit` (commit an accepted unit's WIP onto its `sparra/<name>` branch — the
-`Sparra-Unit` trailer carries the unit's score, conduct `runId` and a contract hash `contract sha256:<12-hex>`), `--merge` (implies `--commit`: integrate accepted
-branches into a safe target — a run branch `sparra/<runId>` when started on the default branch, else the
-current branch, **never** the default branch — rebase+ff preferred with a merge-commit fallback,
-conflicts/dirty target parked, merged worktrees torn down; `run.json` records `committedSha`/`mergedInto`),
-and the further opt-in `--land` (implies `--merge`; ALSO requires `conduct.landToDefault: true` in
-config — a hard error otherwise, never a silent downgrade): once every accepted unit landed cleanly on
-the run branch, fast-forwards the **default branch itself** to that tip — but ONLY on a
-default-branch-started, fully-clean (every unit terminal `accepted`, no unresolved parked decision, no
-merge park), true-fast-forward run; any miss parks a `land-blocked` decision and leaves the default
-branch untouched. Never a merge commit, never `--force`; `--land` itself never pushes anywhere.
-`run.json` records `landedInto` on success. A yet further opt-in `--push` (implies `--land`; ALSO
-requires `conduct.push: true` in config — a SECOND, separate hard-gated double gate, never a silent
-downgrade) runs immediately after a SUCCESSFUL `--land`: a plain, non-force `git push` of the just-landed
-default branch to its configured upstream (no `--force`, no `--ff-only` — not a valid `git push` flag; a
-non-force push is inherently fast-forward-only since git rejects a non-fast-forward update by default).
-A push failure (offline, a divergent/non-ff remote, no upstream) is always non-fatal — the completed
-land is never rolled back — and `run.json` records the durable outcome (`pushed: {ok, branch?, note}`)
-for every requested-push path, including "no land happened this run". Writes `.sparra/conduct/<runId>/`
-(`run.json` + per-unit `brief.md`/`contract.md`), generating each unit on its own `sparra/<name>`
-worktree — by default (no `--commit`/`--merge`/`--land`/`--push`) nothing is committed, merged, landed,
-or pushed, and the default branch and its remote are never touched; `run.json` reports each accepted
-unit's branch/worktree. One brain mode, `--brain hybrid` (the default — deterministic loop + an LLM
-conductor consulted at the five judgment points; the turn-by-turn `--brain llm` was removed: it exits 1
-before any work, and a config's `conduct.brain: llm` loads as hybrid with one removed-config warning); a
-decision engine surfaces important decisions (park / park-timeout / `--auto`), answerable from the file,
-an inline TTY prompt, `sparra conduct --decide <runId> <seq> <answer>` in another terminal, or the HTTP
-bridge (`POST /jobs/:id/decision`). The bridge's `POST /conduct` has full parity: a fresh run
-(`{root,prompt,…,commit?,merge?}`, self-landing forwarded verbatim) OR a resume (`{root,resume,commit?,
-merge?,auto?}`, EXACTLY ONE of `prompt`|`resume`), and a resumed run re-announces so its
-`pendingDecisions` stay answerable remotely. **Resume a crashed/interrupted run in place** with
-`sparra conduct --resume <runId> [--commit|--merge|--land|--push] [--auto]` (any prompt arg is ignored): it skips
-already-accepted/dry-run units, re-enters pending/running/error units at the right stage (agreed/forced
-contract → straight to generate, no re-negotiation; else renegotiate from the persisted brief), reuses
-or recreates each unit worktree by stable name, and **appends to the same `run.json`** (monotonic
-decision seq + a `resumedAt` stamp); prior parked decisions stay answerable and unresolved ones re-park.
-Unknown runId → exit 1 (no side effects); a terminal all-accepted run → no-op. Multi-round re-grades
-(normal AND resumed) thread each prior round's redacted `verdictPath` onto the next evaluator as
-repeatable `--prior-blocking` (paths only) so settled blocking ground is verified, not re-litigated.
-**Cross-unit learning:** at each unit terminal outcome (and at pivot / generalize-spec decisions)
-`conduct` appends ONE holdout-safe, `ParentSummary`-derived line to the shared `.sparra/memory.md`
-(via `src/memory.ts`, existing caps) through a single serialized best-effort writer — so a later-started
-unit and every future run pick it up under **PRIOR LEARNINGS** with no new plumbing (see
-[docs/conduct.md](../../../docs/conduct.md#cross-unit-learning-project-memory)).
-**Inspect runs with zero spend**: `sparra conduct --status <runId> [--attempts] [--json]` prints a
-holdout-safe projection of one run (header + per-unit id + title + outcome + score + cost + branch +
-short-sha + mergedInto + any still-parked decisions with a `--decide` hint); `--attempts` additionally
-dumps each unit's per-round attempt-ledger lineage (round, kind, decision, score/verdict, reason). The
-build loop's per-item ledger is surfaced the same way via `sparra status --attempts`. And
-`sparra conduct --list [--json]` lists all runs
-newest-first (runId, status, accepted/total, total cost, updatedAt; a corrupt `run.json` shows
-`unreadable`; no runs → "no conduct runs"). Both are read-only/promptless (paths + metadata only, never
-brief/contract/verdict contents); the pending-decision projection is shared with the HTTP bridge.
-Full reference: **[docs/conduct.md](../../../docs/conduct.md)**.
 
 ## Configuring (`.sparra/config.yaml`)
 
@@ -175,8 +110,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   item) from the item's durable round history (last report + attempt ledger) and appends it to
   `memory.md` as a `technique:`-marked, holdout-redacted `note` — deterministic (no model call),
   **never the score/bookkeeping**, once per item across resume (dedup keys on the marker). With it
-  unset, no distilled-technique note is appended — the other writers (build item outcomes, and
-  `sparra conduct` unit learnings) still write `memory.md`.
+  unset, no distilled-technique note is appended — the other writer (build item outcomes) still
+  writes `memory.md`.
 - **`build.env`** — string env vars merged over `process.env` and injected into build SDK
   sessions, evaluator `run_command` spawns, and verify/measure command spawns. Use this for
   ordinary per-project tool settings (for example `DEVELOPER_DIR`, `CI`, a tool's own cache-dir
@@ -273,12 +208,12 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   commits run no repo git hook (`-c core.hooksPath=/dev/null` + `--no-verify`) and never include
   the holdout or a `.sparra/` control file (`config.yaml`, `prompts/**`, `calibration/**` — left
   uncommitted, with a warning naming each).
-- **`git.pullBeforeWork`** — opt-in (default false). When true, **before** `build`/`conduct`/
+- **`git.pullBeforeWork`** — opt-in (default false). When true, **before** `build`/
   `prototype` cut a **fresh** workspace from local HEAD, Sparra fast-forward-only syncs the
   current branch with its upstream (`git pull --ff-only`) — so a stale local clone doesn't
   silently build on stale code. Non-fatal: skipped (with a logged note) when there's no repo,
   no commits, a detached HEAD, or no upstream; a failed pull (offline, diverged) never blocks
-  the run. Never on a resumed run, never with `--workspace-override`/`conduct --resume`.
+  the run. Never on a resumed run, never with `--workspace-override`.
 - **`build.skills` / `roles.<role>.skills`** — **agent skills** (SKILL.md) for roles.
   Builder roles (generator, prototyper) inherit `build.skills`; others (e.g. evaluator) opt
   in via their own list. Resolved from repo `skills/`, `~/.claude/skills`, `~/.agents/skills`.
@@ -296,22 +231,20 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   `build.refute`, `build.preflightVerify`, `roles.refuter`. A config still carrying them loads; the keys
   are dropped with ONE `removed config keys ignored: …` warning naming them (never part of the trust
   hash) — silently when the block is the template's `enabled: false`. Suggest deleting them.
+- **Removed (2026-11-28)** — the `conduct` section, `roles.conductor` and the conduct hook events
+  (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked`) load with the one
+  removed-config warning; `sparra conduct` exits 1, pointing to `/sparra-loop` or `sparra build`.
 - **Retired knobs (2026-11-28)** — 28 never-tuned knobs are now fixed constants (list + values in
   `docs/configuration.md` → Retired settings). An old config carrying one at its fixed value loads
   silently; a different value is dropped and named in the same one warning. `sparra init` now writes
   a minimal config (roles, verify commands, per-item budget/turns, mechanism, strictness, review,
   autoCommit).
 - **`scriptHooks`** — user-configurable **external scripts** at harness lifecycle points
-  (`onRunStart`/`onRunComplete`/`onPhaseStart`/`onPhaseEnd`/`onUnitStart`/`onUnitComplete`/
-  `onDecisionParked`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks
+  (`onPhaseStart`/`onPhaseEnd`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks
   runs nothing until its hash is approved with `sparra trust --yes`. Each hook is a bare
-  command string or `{run, required?, timeoutSec?, cwd?}` — argv-tokenized, no shell. Before-events
-  (`onRunStart`/`onPhaseStart`/`onUnitStart`) can GATE on a `required: true` hook's non-zero
-  exit/timeout (stops remaining hooks for that event); after-events are best-effort (warn only,
+  command string or `{run, required?, timeoutSec?, cwd?}` — argv-tokenized, no shell. The before-event
+  (`onPhaseStart`) can GATE on a `required: true` hook's non-zero
+  exit/timeout (stops remaining hooks for that event); the after-event is best-effort (warn only,
   never gate). Hooks get `SPARRA_HOOK_*` env vars for present context fields plus the full context
-  as one JSON line on stdin (parked-decision `question` text is stdin-only, never an env var). Five
-  fire points are wired — phase start/end (`orient`/`plan`/`prototype`/`freeze`/`build`/`reflect`/
-  `batch`), conduct run start/complete, conduct unit start/complete (deterministic + brain paths), and
-  `onDecisionParked` on every parked judgment point (best-effort; also prints a `conduct: decision-parked
-  <runId> <seq>` stdout line the bridge turns into a `decision_parked` event). See
-  `docs/configuration.md` → "Script hooks", `docs/conduct.md`, `docs/phases.md`.
+  as one JSON line on stdin. Both fire around every hookable phase (`orient`/`plan`/`prototype`/
+  `freeze`/`build`/`reflect`/`batch`). See `docs/configuration.md` → "Script hooks", `docs/phases.md`.

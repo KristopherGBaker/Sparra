@@ -13,8 +13,8 @@
  *   - {@link ./pool.ts}     — `runRolesConcurrently`: bounded-concurrent isolated role-runs, since
  *                             not every host offers them natively.
  *
- * The loop itself is not here: a host agent running `/sparra-loop`, or `sparra conduct` (whose cycle
- * primitives live in `src/conduct/cycle.ts`), drives it. The former `loop.ts`/`contract.ts`/
+ * The loop itself is not here: a host agent running `/sparra-loop` drives it (the headless
+ * `sparra conduct` was removed 2026-11-28; `sparra build` is the autonomous engine). The former `loop.ts`/`contract.ts`/
  * `scheduler.ts` program loop was removed 2026-11-27 along with its HTTP `/unit` and Pi `/sparra-loop`
  * command consumers.
  *

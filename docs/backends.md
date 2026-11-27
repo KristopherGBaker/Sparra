@@ -87,7 +87,7 @@ Future backends should use a real env option when their SDK exposes one. If a ba
 ## Normalized intent, native enforcement
 A request carries **backend-agnostic intent** — `writeScope`, `readOnly`, `outputSchema`, `maxTokens` — and each backend satisfies it natively:
 
-- **Claude** → PreToolUse scoping hooks + permission mode; `outputSchema` natively: it becomes `Options.outputFormat: { type: "json_schema", schema }` (the system prompt is not touched), and the result's `structured_output` becomes `AgentResult.structured`. When a success result carries no `structured_output`, `structured` falls back to the JSON extracted from the result text. A turn that ends on the output tool with no text gets the JSON as its `resultText`. The `error_max_structured_output_retries` result subtype (no schema-valid output within the SDK's retries) is a failed result (`ok: false`, an error naming structured output). It is not a usage, rate or auth limit, so it never sets `limitHit`. The only `outputSchema` caller today is the conduct brain (`src/conduct/brain.ts`); its malformed-answer re-ask still covers both backends.
+- **Claude** → PreToolUse scoping hooks + permission mode; `outputSchema` natively: it becomes `Options.outputFormat: { type: "json_schema", schema }` (the system prompt is not touched), and the result's `structured_output` becomes `AgentResult.structured`. When a success result carries no `structured_output`, `structured` falls back to the JSON extracted from the result text. A turn that ends on the output tool with no text gets the JSON as its `resultText`. The `error_max_structured_output_retries` result subtype (no schema-valid output within the SDK's retries) is a failed result (`ok: false`, an error naming structured output). It is not a usage, rate or auth limit, so it never sets `limitHit`. No built-in role sends `outputSchema` today (its one caller, the conduct brain, was removed with `sparra conduct` on 2026-11-28); the capability stays for backends and future callers.
 - **Codex** → OS `sandbox_mode` (`read-only` / `workspace-write` / `danger-full-access`) + `approvalPolicy: never`; `outputSchema` natively.
 
 The **git worktree is the outer boundary for every backend**, with `writeScopeViolations()` as a backend-independent post-hoc backstop (see [sandbox-first safety](build-loop.md#sandbox-first-safety)).
@@ -322,8 +322,7 @@ doesn't fix itself, and running the next model in `roles.*.fallback` would hide 
 different `backend`/`model`. The role-runner stops its chain and returns `authFailure`
 `{ backend, model, hint }` (`authRemediationHint` in `src/sdk/backend.ts`: Codex → run
 `codex logout && codex login`; Claude → re-authenticate Claude Code / check `ANTHROPIC_API_KEY`);
-the build loop waits and retries the same backend, and `sparra conduct` escalates instead of
-switching identity. The Codex backend also classifies a **silent empty completion**
+the build loop waits and retries the same backend instead of switching identity. The Codex backend also classifies a **silent empty completion**
 (`tokens: 0`, no output, no error) as a limit — it's almost always unavailability or a usage
 window, and treating it as a real empty result would churn the loop with a bogus failure. When it
 does, it ALSO stamps the **explicit `AgentResult.emptyCompletion` marker**, so downstream

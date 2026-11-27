@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { renderAttemptLine, ATTEMPT_LEDGER_BASENAME, type AttemptLedgerRecord } from "./build/attemptLedger.ts";
-import { defaultUnitWorktreeDir } from "./build/unitWorktree.ts";
 import { revParse } from "./util/git.ts";
 import { readBytesSync, readTextSync } from "./util/io.ts";
 
@@ -12,13 +11,15 @@ import { readBytesSync, readTextSync } from "./util/io.ts";
  * `src/lineage.ts` — the ZERO-SPEND, READ-ONLY lineage join behind `sparra trace <target>`.
  *
  * Every piece of "why does this commit exist and what did it cost?" is already on disk (the commit
- * trailer, the per-round attempt ledger, the contract, the stop report, `state.json` / a conduct
- * `run.json`, the role-run `sessions.jsonl` sidecars); this module JOINS them for ONE build item or
- * conduct unit. It never writes anything and never launches a model.
+ * trailer, the per-round attempt ledger, the contract, the stop report, `state.json`); this module
+ * JOINS them for ONE build item. It never writes anything and never launches a model.
+ *
+ * REMOVED CONDUCT: `sparra conduct` was removed (2026-11-28). An old commit's `Sparra-Unit: … ·
+ * conduct <run>` trailer still parses and traces to the commit + its trailer fields; every
+ * conduct-run-derived piece is listed in `missing` — `.sparra/conduct/` is never read.
  *
  * PROVABLE LINKAGE: a piece is reported only when it can be proven to belong to the requested run.
- * Run-scoped artifacts (ledger, `reports/<run>/`, a conduct `run.json` and its unit dir, trailer
- * commits) always can. Build CYCLE-GLOBAL artifacts (`workitems/items.json`, `contracts/<id>.contract.md`,
+ * Run-scoped artifacts (ledger, `reports/<run>/`, trailer commits) always can. Build CYCLE-GLOBAL artifacts (`workitems/items.json`, `contracts/<id>.contract.md`,
  * `frozen/PLAN.frozen.md`, `state.json` item fields) are attributed ONLY when the requested run is the
  * current `state.json build.runId` — an id reused by a later cycle never lends its newer metadata to an
  * older run. Anything unprovable is `null` and named in `missing`; nothing is invented.
@@ -28,7 +29,7 @@ import { readBytesSync, readTextSync } from "./util/io.ts";
  * are never read, except the contract's bytes, which are only HASHED (never retained or printed).
  *
  * CONTRACT HASH: `contract sha256:<12 hex>` — the first 12 lowercase hex chars of SHA-256 over the
- * contract file's RAW BYTES (never a decoded string, so a non-UTF-8 contract hashes stably). Build + conduct commit trailers carry it (see `contractTrailerSegment`),
+ * contract file's RAW BYTES (never a decoded string, so a non-UTF-8 contract hashes stably). Build commit trailers carry it (see `contractTrailerSegment`),
  * and `trace` recomputes it from the on-disk contract to tell whether the contract changed since.
  */
 
@@ -54,7 +55,7 @@ export function contractTrailerSegment(file: string | undefined, read: ReadContr
   return bytes === null ? "" : ` · contract sha256:${contractHashOf(bytes)}`;
 }
 
-/** Matches any Sparra provenance trailer line (build or conduct, any id). */
+/** Matches any Sparra provenance trailer line (build, or an old conduct one; any id). */
 const TRAILER_LINE_RE = /^\s*Sparra-(?:Item|Unit):/;
 
 /** Remove every Sparra provenance trailer line from an (agent-authored) message so the harness can
@@ -81,7 +82,8 @@ const TRAILER_RE = /^\s*Sparra-(Item|Unit):\s*(\S+)\s+·\s+(build|conduct)\s+(\S
 /**
  * Parse the LAST Sparra provenance trailer in a commit message:
  *   `Sparra-Item: <id> · build <runId>[ · contract sha256:<hex>]`
- *   `Sparra-Unit: <id> · conduct <runId>[ · score N][ · contract sha256:<hex>]`
+ *   `Sparra-Unit: <id> · conduct <runId>[ · score N][ · contract sha256:<hex>]` (written only by the
+ *   removed `sparra conduct`; still parsed so its old commits stay traceable)
  * Old trailers (no `contract` segment) parse with `hashAtCommit: null`. Returns null when the message
  * carries no well-formed trailer (or a build/conduct kind mismatch).
  */
@@ -218,8 +220,6 @@ function sparraLayout(root: string) {
     dir,
     state: path.join(dir, "state.json"),
     runs: path.join(dir, "runs"),
-    conduct: path.join(dir, "conduct"),
-    traces: path.join(dir, "traces"),
     reports: path.join(dir, "reports"),
     items: path.join(dir, "workitems", "items.json"),
     frozenPlan: path.join(dir, "frozen", "PLAN.frozen.md"),
@@ -243,49 +243,20 @@ interface BuildStateView {
   };
 }
 
-interface UnitView {
-  id?: string;
-  title?: string;
-  outcome?: string;
-  briefPath?: string;
-  contractPath?: string;
-  cost?: number;
-  stopReport?: string;
-  worktree?: string;
-}
-
-interface RunView {
-  units?: UnitView[];
-}
-
 function readState(root: string, deps: LineageDeps): BuildStateView | undefined {
   const s = parseJson<BuildStateView>(deps.fs.readText(sparraLayout(root).state));
   return s && s !== "corrupt" && typeof s === "object" ? s : undefined;
 }
 
-/** A conduct run's `run.json`: parsed, `undefined` when absent, `"corrupt"` when it won't parse. */
-function readRunJson(root: string, runId: string, deps: LineageDeps): RunView | undefined | "corrupt" {
-  if (!isSafeSegment(runId)) return undefined;
-  const r = parseJson<RunView>(deps.fs.readText(path.join(sparraLayout(root).conduct, runId, "run.json")));
-  if (r === "corrupt") return "corrupt";
-  if (r === undefined) return undefined;
-  return typeof r === "object" && r !== null ? r : "corrupt";
-}
-
-/** Every discovered build item / conduct unit carrying `id`, plus the conduct runs whose run.json
- *  could not be read (so a resolution failure can name them). */
-export function discoverCandidates(
-  root: string,
-  id: string,
-  deps: LineageDeps,
-): { candidates: TraceCandidate[]; corruptRuns: string[] } {
+/** Every discovered build item carrying `id`. (A conduct unit is reachable only through its old
+ *  commit's trailer — `.sparra/conduct/` is never read.) */
+export function discoverCandidates(root: string, id: string, deps: LineageDeps): TraceCandidate[] {
   const L = sparraLayout(root);
   const out: TraceCandidate[] = [];
-  const corruptRuns: string[] = [];
   const add = (c: TraceCandidate): void => {
     if (!out.some((o) => o.kind === c.kind && o.runId === c.runId && o.id === c.id)) out.push(c);
   };
-  if (!isSafeSegment(id)) return { candidates: out, corruptRuns };
+  if (!isSafeSegment(id)) return out;
   for (const run of deps.fs.listDir(L.runs).sort()) {
     if (isSafeSegment(run) && deps.fs.exists(path.join(L.runs, run, id))) add({ kind: "build-item", id, runId: run });
   }
@@ -294,19 +265,10 @@ export function discoverCandidates(
   if (curRun && isSafeSegment(curRun) && state?.build?.items && Object.hasOwn(state.build.items, id)) {
     add({ kind: "build-item", id, runId: curRun });
   }
-  for (const run of deps.fs.listDir(L.conduct).sort()) {
-    if (!isSafeSegment(run)) continue;
-    const rj = readRunJson(root, run, deps);
-    if (rj === "corrupt") {
-      corruptRuns.push(run);
-      continue;
-    }
-    if (rj && Array.isArray(rj.units) && rj.units.some((u) => u && u.id === id)) add({ kind: "conduct-unit", id, runId: run });
-  }
-  return { candidates: out, corruptRuns };
+  return out;
 }
 
-/** `<id>@<runId> (build item|conduct unit)` — the ambiguity-listing form. */
+/** `<id>@<runId> (build item)` — the ambiguity-listing form. */
 export function describeCandidate(c: TraceCandidate): string {
   return `${c.id}@${c.runId} (${c.kind === "build-item" ? "build item" : "conduct unit"})`;
 }
@@ -324,45 +286,27 @@ export function resolveTraceTarget(root: string, input: string, deps: LineageDep
     const id = input.slice(0, at);
     const runId = input.slice(at + 1);
     if (isSafeSegment(id) && isSafeSegment(runId)) {
-      const { candidates } = discoverCandidates(root, id, deps);
-      const inRun = candidates.filter((c) => c.runId === runId);
+      const inRun = discoverCandidates(root, id, deps).filter((c) => c.runId === runId);
       if (inRun.length === 1) return { kind: "ok", candidate: inRun[0]!, resolvedVia: "id@run" };
       if (inRun.length > 1) return { kind: "ambiguous", candidates: inRun };
-      if (readRunJson(root, runId, deps) === "corrupt") {
-        return {
-          kind: "error",
-          error: `trace: run.json for conduct run "${runId}" is unreadable (${path.join(sparraLayout(root).conduct, runId, "run.json")})`,
-        };
-      }
     }
   }
 
-  let corruptRuns: string[] = [];
   if (isSafeSegment(input)) {
     const found = discoverCandidates(root, input, deps);
-    corruptRuns = found.corruptRuns;
-    if (found.candidates.length === 1) return { kind: "ok", candidate: found.candidates[0]!, resolvedVia: "id" };
-    if (found.candidates.length > 1) return { kind: "ambiguous", candidates: found.candidates };
+    if (found.length === 1) return { kind: "ok", candidate: found[0]!, resolvedVia: "id" };
+    if (found.length > 1) return { kind: "ambiguous", candidates: found };
   }
 
-  const note = corruptRuns.length
-    ? ` (note: unreadable run.json in conduct run(s): ${corruptRuns.join(", ")})`
-    : "";
   // A leading `-` would read as a git option, never a revision — refuse it before git sees it.
   const sha = input.startsWith("-") ? null : deps.git.revParse(root, input);
   if (!sha) {
-    return { kind: "error", error: `trace: "${input}" is not a known build item, conduct unit, or commit${note}` };
+    return { kind: "error", error: `trace: "${input}" is not a known build item or commit` };
   }
   const message = deps.git.commitMessage(root, sha);
   const trailer = message === null ? null : parseSparraTrailer(message);
   if (!trailer) {
-    return { kind: "error", error: `trace: commit ${sha.slice(0, 12)} ("${input}") carries no Sparra-Item/Sparra-Unit trailer${note}` };
-  }
-  if (trailer.kind === "conduct-unit" && readRunJson(root, trailer.runId, deps) === "corrupt") {
-    return {
-      kind: "error",
-      error: `trace: run.json for conduct run "${trailer.runId}" is unreadable (${path.join(sparraLayout(root).conduct, trailer.runId, "run.json")})`,
-    };
+    return { kind: "error", error: `trace: commit ${sha.slice(0, 12)} ("${input}") carries no Sparra-Item/Sparra-Unit trailer` };
   }
   return {
     kind: "ok",
@@ -399,6 +343,8 @@ export interface TraceReport {
   sessions: TraceSession[];
   commits: { sha: string; subject: string }[];
   missing: string[];
+  /** An old conduct trailer's `score N` — set only for a `conduct-unit` whose trailer carries one. */
+  score?: number;
 }
 
 /** Tolerant ledger read through the fs seam (same semantics as `readAttemptLedger`: a missing file is
@@ -440,34 +386,6 @@ function hashFile(file: string, deps: LineageDeps): string | null {
 function matchOf(onDisk: string | null, atCommit: string | null): TraceReport["contract"]["match"] {
   if (!onDisk || !atCommit) return "unknown";
   return onDisk === atCommit ? "match" : "mismatch";
-}
-
-/** Every role-run `sessions.jsonl` record whose cwd realpath-equals `dir` (provable unit attribution). */
-function sessionsInDir(root: string, dir: string, deps: LineageDeps): TraceSession[] {
-  const target = deps.fs.realpath(dir);
-  if (!target) return [];
-  const tracesDir = sparraLayout(root).traces;
-  const out: TraceSession[] = [];
-  for (const name of deps.fs.listDir(tracesDir).sort()) {
-    if (!name.startsWith("role-run-") || !isSafeSegment(name)) continue;
-    const recordPath = path.join(tracesDir, name, "sessions.jsonl");
-    const text = deps.fs.readText(recordPath);
-    if (text === null) continue;
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let r: { sessionId?: unknown; backend?: unknown; role?: unknown; cwd?: unknown };
-      try {
-        r = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const sessionId = str(r?.sessionId);
-      const cwd = str(r?.cwd);
-      if (!sessionId || !cwd || deps.fs.realpath(cwd) !== target) continue;
-      out.push({ sessionId, backend: str(r.backend), role: str(r.role) ?? "unknown", source: "sessions.jsonl", recordPath });
-    }
-  }
-  return out;
 }
 
 export interface BuildTraceArgs {
@@ -523,7 +441,7 @@ export function buildTraceReport(args: BuildTraceArgs): TraceReport {
     // A trailer is free text: an id/runId that isn't a single safe segment never builds a path.
     missing.push(`artifacts: id "${id}" / run "${runId}" is not a safe path segment — no on-disk artifact read`);
   } else if (candidate.kind === "build-item") joinBuild(report, root, L, deps);
-  else joinConduct(report, root, L, deps);
+  else joinRemovedConduct(report, args.resolution.trailer);
 
   report.contract.match = matchOf(report.contract.hashOnDisk, report.contract.hashAtCommit);
   if (report.contract.hashAtCommit === null) {
@@ -586,59 +504,17 @@ function joinBuild(report: TraceReport, root: string, L: ReturnType<typeof sparr
   missing.push("sessions: only the generator session is recorded per item");
 }
 
-function joinConduct(report: TraceReport, root: string, L: ReturnType<typeof sparraLayout>, deps: LineageDeps): void {
-  const { id, runId, missing } = report;
-  const runDir = path.join(L.conduct, runId);
-  const runJson = path.join(runDir, "run.json");
-  const rj = readRunJson(root, runId, deps);
-  const entry = rj && rj !== "corrupt" && Array.isArray(rj.units) ? rj.units.find((u) => u && u.id === id) : undefined;
-  if (rj === undefined) missing.push(`run.json: not found at ${runJson}`);
-  else if (rj === "corrupt") missing.push(`run.json: unreadable at ${runJson}`);
-  else if (!entry) missing.push(`unit: ${id} not listed in ${runJson}`);
+/** The note every conduct-derived `missing` entry carries. */
+export const CONDUCT_REMOVED_NOTE = "`sparra conduct` was removed (2026-11-28) — its .sparra/conduct/ run artifacts are not read";
 
-  // Run-scoped ledger.
-  const ledgerPath = path.join(runDir, id, ATTEMPT_LEDGER_BASENAME);
-  const rounds = readLedger(ledgerPath, deps);
-  report.rounds = rounds ?? [];
-  if (rounds === null) missing.push(`rounds: no attempt ledger at ${ledgerPath}`);
-
-  report.title = str(entry?.title);
-  if (entry && report.title === null) missing.push("title: unit entry has no title");
-  report.briefPath = str(entry?.briefPath);
-  report.planRef = report.briefPath;
-  if (report.briefPath === null) missing.push("briefPath: no brief recorded for the unit");
-
-  const contractPath = str(entry?.contractPath);
-  if (contractPath && deps.fs.exists(contractPath)) {
-    report.contract.path = contractPath;
-    report.contract.hashOnDisk = hashFile(contractPath, deps);
-  } else {
-    missing.push(contractPath ? `contract: ${contractPath} not found on disk` : "contract: no contract recorded for the unit");
+/** An old `Sparra-Unit` conduct commit: the commit + trailer fields only (id, run, score, contract
+ *  hash). Every conduct-run-derived piece goes in `missing`; nothing under `.sparra/conduct/` is read. */
+function joinRemovedConduct(report: TraceReport, trailer: SparraTrailer | undefined): void {
+  if (trailer?.score !== undefined) report.score = trailer.score;
+  report.missing.push(`conduct: ${CONDUCT_REMOVED_NOTE}; only the commit and its trailer are reported`);
+  for (const field of ["title", "briefPath", "contract", "rounds", "outcome", "totalCost", "stopReportPath", "sessions"]) {
+    report.missing.push(`${field}: conduct-run-derived — ${CONDUCT_REMOVED_NOTE}`);
   }
-
-  report.outcome = str(entry?.outcome);
-  if (report.outcome === null) missing.push("outcome: no outcome recorded for the unit");
-  report.totalCost = num(entry?.cost) ?? lastLedgerCost(report.rounds);
-  if (report.totalCost === null) missing.push("totalCost: no recorded cost");
-
-  const recorded = str(entry?.stopReport);
-  const fallback = path.join(runDir, id, "stop.md");
-  if (recorded && deps.fs.exists(recorded)) report.stopReportPath = recorded;
-  else if (deps.fs.exists(fallback)) report.stopReportPath = fallback;
-  else missing.push(recorded ? `stopReportPath: recorded ${recorded} no longer exists` : `stopReportPath: no stop report at ${fallback}`);
-
-  const worktree = str(entry?.worktree);
-  if (!worktree || !isSafeSegment(worktree)) {
-    missing.push("sessions: no unit worktree recorded — generator/evaluator sessions not attributable");
-  } else {
-    const wtDir = defaultUnitWorktreeDir(root, worktree);
-    if (deps.fs.realpath(wtDir) === null) {
-      missing.push(`sessions: unit worktree ${wtDir} no longer exists — generator/evaluator sessions not attributable`);
-    } else {
-      report.sessions = sessionsInDir(root, wtDir, deps);
-    }
-  }
-  missing.push("sessions: contract-generator/contract-evaluator roles run at the repo root — not attributable from on-disk records");
 }
 
 // ── rendering ────────────────────────────────────────────────────────────────────────────────────
@@ -647,13 +523,13 @@ const MISSING = "(missing)";
 
 /** Compact human view. Paths/metadata only — every field comes from the allowlisted report. */
 export function renderTraceReport(r: TraceReport): string {
-  const kind = r.kind === "build-item" ? "build item" : "conduct unit";
+  const kind = r.kind === "build-item" ? "build item" : "conduct unit — sparra conduct removed";
   const lines: string[] = [];
   lines.push(`${r.id}@${r.runId} (${kind}) — via ${r.target.resolvedVia} "${r.target.input}"`);
+  if (r.score !== undefined) lines.push(`  score:    ${r.score} (from the commit trailer)`);
   lines.push(`  title:    ${r.title ?? MISSING}`);
   const items = r.kind === "build-item" && r.planRef ? ` (items: ${path.join(path.dirname(path.dirname(r.planRef)), "workitems", "items.json")})` : "";
   lines.push(`  plan:     ${r.planRef ?? MISSING}${items}`);
-  if (r.kind === "conduct-unit") lines.push(`  brief:    ${r.briefPath ?? MISSING}`);
   const c = r.contract;
   lines.push(
     `  contract: ${c.path ?? MISSING} — on disk ${c.hashOnDisk ? `sha256:${c.hashOnDisk}` : "—"}, ` +

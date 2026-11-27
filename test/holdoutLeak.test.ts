@@ -6,11 +6,8 @@ import { generateItem } from "../src/build/generate.ts";
 import { reviewItem } from "../src/build/review.ts";
 import { negotiateContract } from "../src/build/contract.ts";
 import { decompose } from "../src/build/decompose.ts";
-import { decomposeConduct } from "../src/conduct/decompose.ts";
 import { reconcilePlan } from "../src/build/reconcile.ts";
 import { commitItem } from "../src/build/commit.ts";
-import { commitUnit } from "../src/conduct/commit.ts";
-import { buildConductBrain } from "../src/conduct/run.ts";
 import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
 import { readOnlyGuard } from "../src/sdk/guard.ts";
 import { plannerWriteScope } from "../src/sdk/permissions.ts";
@@ -173,12 +170,11 @@ describe("forbid-role system prompts pass the holdout wall (loadForbidRolePrompt
     });
   }
 
-  it("decomposer (build loop + conduct) is refused before any session", async () => {
+  it("decomposer (build loop) is refused before any session", async () => {
     const { ctx, dir } = await makeCtx();
     poison(ctx, "decomposer");
     const rec = counter();
     await refused(decompose(ctx, dir, true, dir, rec.fn), "decomposer");
-    await refused(decomposeConduct(ctx, { prompt: "build a thing", maxUnits: 3 } as any, rec.fn), "decomposer");
     expect(rec.calls).toHaveLength(0);
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -192,16 +188,7 @@ describe("forbid-role system prompts pass the holdout wall (loadForbidRolePrompt
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("conductor brain is refused before any session", async () => {
-    const { ctx, dir } = await makeCtx();
-    poison(ctx, "conductor");
-    const rec = counter();
-    await refused(buildConductBrain(ctx, { brain: "llm" } as any, { brainSessionFn: rec.fn } as any, dir), "conductor");
-    expect(rec.calls).toHaveLength(0);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("committer (build loop + conduct): refused before any session, falls back to the template commit, logs a sanitized error", async () => {
+  it("committer (build loop): refused before any session, falls back to the template commit, logs a sanitized error", async () => {
     const { ctx, dir } = await makeCtx();
     poison(ctx, "committer");
     ctx.config.git.agentCommits = "agent";
@@ -222,16 +209,14 @@ describe("forbid-role system prompts pass the holdout wall (loadForbidRolePrompt
     });
     try {
       const a = await commitItem(ctx, { item: item as any, deviations: [], runId: "r1", workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: rec.fn, git: git as any });
-      const b = await commitUnit(ctx, { unit: { id: "u1", title: "t" } as any, runId: "r1", worktreeDir: dir, agentCommits: "agent", traceDir: dir, runSessionFn: rec.fn, git: git as any });
       expect(a.commits).toBe(1);
-      expect(b.commits).toBe(1);
     } finally {
       spy.mockRestore();
       if (prior === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
       else process.env.SPARRA_LOG_IN_TESTS = prior;
     }
     expect(rec.calls).toHaveLength(0);
-    expect(committed).toHaveLength(2);
+    expect(committed).toHaveLength(1);
     expect(buf).toMatch(/Holdout content detected in the committer system prompt/);
     expect(buf).not.toContain("byte-identical");
     fs.rmSync(dir, { recursive: true, force: true });

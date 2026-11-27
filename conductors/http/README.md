@@ -4,10 +4,10 @@ A **remote conductor host**: a small `node:http` service you run on a Mac that a
 projects on it, so a Tailscale-connected agent (a laptop, a phone shell, another machine's Claude/
 Codex session) can trigger `sparra` phases and role-runs on THIS machine over the network — without
 opening it to the public internet. Built entirely on `conductors/core` (the same host-agnostic
-`runRole` used by the Pi conductor) plus spawned `sparra` phase/conduct children; this package is just
+`runRole` used by the Pi conductor) plus spawned `sparra` phase children; this package is just
 the HTTP transport + safety spine around them. (The full-unit `POST /unit` endpoint was removed
-2026-11-27 — a request to it now gets the normal unknown-route `404`; run the whole loop remotely with
-`POST /conduct`, or drive it yourself one `POST /role` at a time.)
+2026-11-27 and `POST /conduct` + `POST /jobs/:id/decision` 2026-11-28 — a request to any of them gets
+the normal unknown-route `404`; drive the loop one `POST /role` at a time.)
 
 **Driving it from an agent?** The caller side is packaged as the **`sparra-bridge` skill**
 (`skills/sparra-bridge/`) — an operational guide over every endpoint plus a `scripts/bridge.sh`
@@ -130,20 +130,13 @@ a single static asset — no external script/style/image references, no new depe
 `conductors/http/dashboard.client.js` (the DOM-free API/controller logic, unit-tested in
 `dashboard.test.ts`) inlined into `conductors/http/dashboard.html` at serve time.
 
-A header segmented switch (`conduct` | `full cycle`) picks the operating mode; the choice persists
-across reloads (`localStorage`). **conduct** (the default) puts a full-width **Conduct Deck** above the
-columns — a target selector synced with the rail, a hero mono prompt (autofocused), the `decompose ▸
-contract ▸ generate ▸ evaluate ▸ decide` pipeline strip, the conduct controls (brain `hybrid` — the only mode,
-max units, `auto`/`commit`/`merge`/`land`/`push` toggles forming a landing-tier chain where each deeper
-toggle implies every shallower one (`push`⇒`land`⇒`merge`⇒`commit`), budget, maxTurns), a `conduct` launch
-button (disabled-with-reason on an empty prompt), and a `resume run` affordance; each target keeps its
-own prompt draft. Rail cards slim to identity + status and act as deck selectors. **full cycle** hides
-the deck and restores the expert per-card action surface (build/reflect/resume/init/freeze triggers,
-the role-kind select + run role, budget/maxTurns/`fresh` controls). The live job feed with the
-redacted phase log and the `/role` summary readout stay available in both modes. The feed's
+Each target card carries the per-card action surface (build/reflect/resume/init/freeze triggers,
+the role-kind select + run role, budget/maxTurns/`fresh` controls), beside the live job feed with the
+redacted phase log and the `/role` summary readout. (The `conduct` deck, mode switch and parked-decision
+cards went with `sparra conduct`, removed 2026-11-28.) The feed's
 lifecycle status is driven by ONE `GET /events?since=<cursor>` poll per 1.5s tick covering every tracked
 job — including one triggered remotely or from another tab — NOT a per-job `GET /jobs/:id` sweep; only
-the currently-selected job's detail stage (its streaming phase log + full `pendingDecisions`) is polled
+the currently-selected job's detail stage (its streaming phase log) is polled
 via `GET /jobs/:id`, and only while that job is running.
 
 ## Endpoints
@@ -153,19 +146,20 @@ via `GET /jobs/:id`, and only while that job is running.
 | `GET /` | — (unauthenticated) | `200 text/html` (the dashboard) or `404` when `dashboard: false` |
 | `GET /health` | — (unauthenticated) | `200 { ok: true }` |
 | `GET /projects` | — | `200 { projects: [...] }` |
-| `GET /jobs` | — | `200 [Job, …]` — every tracked job newest-first; each entry is the `GET /jobs/:id` projection MINUS `log` (conduct jobs still carry `pendingDecisions`). Jobs are in-memory since bridge boot |
+| `GET /jobs` | — | `200 [Job, …]` — every tracked job newest-first; each entry is the `GET /jobs/:id` job MINUS `log`. Jobs are in-memory since bridge boot |
 | `POST /init` | `{ root, mode?, docs? }` | `202 { jobId }` |
 | `POST /freeze` | `{ root }` | `202 { jobId }` |
 | `POST /plan` | `{ root, content }` | `200 { ok: true }` (opt-in, see below) |
 | `POST /build` | `{ root, fresh?, only?, step?, budget?, maxTurns? }` | `202 { jobId }` |
 | `POST /reflect` | `{ root, apply? }` | `202 { jobId }` |
 | `POST /resume` | `{ root }` | `202 { jobId }` |
-| `POST /conduct` | fresh: `{ root, prompt, auto?, mode?, maxUnits?, concurrency?, budget?, maxTurns?, commit?, merge?, land?, push? }` · resume: `{ root, resume, auto?, commit?, merge?, land?, push? }` (EXACTLY ONE of `prompt`\|`resume`) | `202 { jobId }` |
 | `POST /role` | `{ root\|workspace, kind, ... }` | `200 ParentSummary` |
-| `GET /jobs/:id` | — | `200 Job` (conduct jobs carry `pendingDecisions`) or `404` |
+| `GET /jobs/:id` | — | `200 Job` or `404` |
 | `POST /jobs/:id/cancel` | — | `200 Job` or `404` |
-| `POST /jobs/:id/decision` | `{ seq, answer, note? }` | `200 { ok, seq, chosen }` (answer a parked conduct decision) |
-| `GET /events` | — | `200 { events: [...], cursor }` — cursor-delta feed of `job_started`/`job_done`/`decision_parked` events across ALL jobs; a lighter alternative to polling each `GET /jobs/:id` |
+| `GET /events` | — | `200 { events: [...], cursor }` — cursor-delta feed of `job_started`/`job_done` events across ALL jobs; a lighter alternative to polling each `GET /jobs/:id` |
+
+`POST /conduct` and `POST /jobs/:id/decision` were removed with `sparra conduct` (2026-11-28); a
+request to either gets the normal unknown-route `404`.
 
 Full field-by-field request/response shapes: [`docs/http-bridge.md`](../../docs/http-bridge.md).
 
@@ -244,29 +238,6 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"root":"/Users/example/code/my-app"}' \
   "http://$HOST:$PORT/resume"
-```
-
-`POST /conduct` — drive the headless conductor from one prompt (decompose → per-unit
-contract/generate/evaluate/decide); poll the job, then answer any parked decision it surfaces. The
-`commit`/`merge`/`land`/`push` landing flags are forwarded to the CLI VERBATIM — the bridge never
-synthesizes one from another, and the CLI itself owns the `--push`⇒`--land`⇒`--merge`⇒`--commit`
-implication AND the `conduct.landToDefault`/`conduct.push` config gate (a `land`/`push` request against
-a target whose config doesn't enable it fails through the normal job-failure path; the bridge does no
-extra gating of its own):
-
-```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"root":"/Users/example/code/my-app","prompt":"add a /health endpoint","budget":5}' \
-  "http://$HOST:$PORT/conduct"
-```
-
-`POST /jobs/:id/decision` — poll `GET /jobs/$JOB_ID`; a `pendingDecisions:[{seq,…}]` entry means the
-conduct run is parked — answer it (the `answer` must be one of that decision's `options`):
-
-```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"seq":1,"answer":"finalize"}' \
-  "http://$HOST:$PORT/jobs/$JOB_ID/decision"
 ```
 
 `POST /role` — one holdout-safe role-run (`generator`/`evaluator`/`reviewer`/`contract-generator`/

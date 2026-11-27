@@ -23,23 +23,16 @@ export interface BridgeEvent {
   id: number;
   /** ISO timestamp. */
   ts: string;
-  /** `decision_parked` is emitted by the conduct stdout observer (`handlers/conduct.ts`) when a run
-   *  parks a judgment point — `runId`+`seq` from the child's announce line, `question`+`kind` from the
-   *  realpath-guarded request file. `job_started`/`job_done` are emitted by the `JobStore`. */
-  type: "job_started" | "job_done" | "decision_parked";
+  /** Emitted by the `JobStore`. (The `decision_parked` event went with `sparra conduct`, removed
+   *  2026-11-28; an old feed file's `decision_parked` lines are skipped at seed time.) */
+  type: "job_started" | "job_done";
   jobId?: string;
   root?: string;
-  /** Job kind (e.g. `"build"` / `"conduct"`) on `job_started`/`job_done`; the DECISION kind (e.g.
-   *  `"merge-blocked"`) on a `decision_parked` event. */
+  /** Job kind (e.g. `"build"`). */
   kind?: string;
   phase?: string;
   /** For `job_done`: `succeeded|failed|canceled` (the job's actual terminal status). */
   status?: string;
-  runId?: string;
-  seq?: number;
-  /** Set only on a `decision_parked` event — holdout-safe by construction (the parked request's own
-   *  `ParentSummary`-derived question, read from the realpath-guarded request file, never the wire line). */
-  question?: string;
 }
 
 /** What a caller passes to {@link EventLog.emit}: every field but `id` (log-assigned) and `ts`
@@ -52,12 +45,12 @@ export type EventSink = (line: string) => void;
 /** Longest `jobId` retained on an event — mirrors `audit.ts`'s job-id cap. */
 const MAX_JOB_ID_LEN = 64;
 
-/** Generous cap for every other request-influenced string field (`root`/`kind`/`phase`/`status`/
- *  `runId`/`question`) — the point isn't to constrain legitimate content, only to guarantee no
+/** Generous cap for every other request-influenced string field (`root`/`kind`/`phase`/`status`) —
+ *  the point isn't to constrain legitimate content, only to guarantee no
  *  unbounded/control-char/secret-smuggling value ever lands on the wire or in the file. */
 const MAX_FIELD_LEN = 500;
 
-const EVENT_TYPES = new Set<BridgeEvent["type"]>(["job_started", "job_done", "decision_parked"]);
+const EVENT_TYPES = new Set<BridgeEvent["type"]>(["job_started", "job_done"]);
 
 /** Strip anything outside `[A-Za-z0-9_-]` and cap the length — identical shape to `audit.ts`'s
  *  `sanitizeJobId`; a job id is server-generated but reaches an event via a request-adjacent field. */
@@ -84,9 +77,6 @@ function normalizeEvent(candidate: BridgeEvent): BridgeEvent {
   if (candidate.kind !== undefined) out.kind = boundField(candidate.kind);
   if (candidate.phase !== undefined) out.phase = boundField(candidate.phase);
   if (candidate.status !== undefined) out.status = boundField(candidate.status);
-  if (candidate.runId !== undefined) out.runId = boundField(candidate.runId);
-  if (candidate.question !== undefined) out.question = boundField(candidate.question);
-  if (candidate.seq !== undefined && Number.isFinite(candidate.seq)) out.seq = candidate.seq;
   return out;
 }
 
@@ -135,13 +125,10 @@ const KNOWN_EVENT_KEYS = new Set([
   "kind",
   "phase",
   "status",
-  "runId",
-  "seq",
-  "question",
 ]);
 
-/** String fields projected (with a runtime `typeof` check) from a seed record, beyond `id`/`ts`/`type`/`seq`. */
-const SEED_STRING_FIELDS = ["jobId", "root", "kind", "phase", "status", "runId", "question"] as const;
+/** String fields projected (with a runtime `typeof` check) from a seed record, beyond `id`/`ts`/`type`. */
+const SEED_STRING_FIELDS = ["jobId", "root", "kind", "phase", "status"] as const;
 
 /**
  * Project a parsed seed line onto the EXACT `BridgeEvent` allowlist with runtime type checks.
@@ -165,10 +152,6 @@ function projectSeedRecord(raw: unknown): BridgeEvent | undefined {
       if (typeof rec[key] !== "string") return undefined;
       out[key] = rec[key] as string;
     }
-  }
-  if (rec.seq !== undefined) {
-    if (typeof rec.seq !== "number" || !Number.isFinite(rec.seq)) return undefined;
-    out.seq = rec.seq;
   }
   return out;
 }

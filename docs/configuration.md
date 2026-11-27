@@ -17,7 +17,6 @@ roles:                        # per role: { backend?, model, effort?, baseUrl?, 
   reviewer:          { model: opus,   effort: high }   # code-review gate (opt-in; see `review`)
   committer:         { model: haiku,  effort: low }    # authors commit(s) when git.agentCommits=agent
   reflector:         { model: opus,   effort: high }
-  conductor:         { model: sonnet, effort: medium }  # `sparra conduct` hybrid brain; sees only holdout-safe summaries
   # Cross-backend example: generator: { backend: codex, model: gpt-5-codex }
   # Hybrid (local for trivial/sensitive items, cloud for the hard ones):
   #   generator:      { backend: codex, model: gpt-5-codex }
@@ -31,45 +30,6 @@ roles:                        # per role: { backend?, model, effort?, baseUrl?, 
   # Widen a Codex WRITE role's native sandbox for toolchains the default profile blocks (xcodebuild):
   #   generator: { backend: codex, model: gpt-5-codex, sandbox: danger-full-access }  # needs a worktree
 
-conduct:                      # `sparra conduct` (headless conductor) intelligence
-  brain: hybrid               # hybrid (deterministic loop + LLM at judgment points) — the only mode; a legacy `llm` loads as hybrid with one warning
-  decisions:
-    surface: park-timeout     # park (wait for a human) | park-timeout (auto-resolve after timeoutSec) | auto (never park; --auto)
-    timeoutSec: 1800          # seconds a parked decision waits before the brain/deterministic policy decides
-  landToDefault: false        # opt-in DOUBLE GATE for `conduct --land`: even with --land on the CLI,
-                               #   landing to the repo's DEFAULT branch is refused (a hard, actionable
-                               #   error naming this knob) unless this is ALSO true. --land (implies
-                               #   --merge, which implies --commit) fast-forwards the default branch to
-                               #   the accepted run branch's tip, but ONLY on a run that started on the
-                               #   default branch, is fully clean (every unit terminal accepted, no
-                               #   unresolved parked decision, no unit's merge-to-run-branch parked),
-                               #   and where the run branch is a TRUE fast-forward of the (re-resolved)
-                               #   default tip — any miss parks a land-blocked decision instead of ever
-                               #   touching the default branch. Never a merge commit, never --force.
-                               #   --land itself never pushes anywhere — see `push` below for the
-                               #   separate opt-in that does. Default false — today's behavior (--merge
-                               #   stops at the run/feature branch) is unchanged unless you opt in HERE
-                               #   **and** pass --land.
-  push: false                 # opt-in DOUBLE GATE for `conduct --push`: even with --push on the CLI
-                               #   (which implies --land, which implies --merge/--commit), pushing the
-                               #   landed default branch to its configured upstream is refused (a hard,
-                               #   actionable error naming this knob) unless this is ALSO true. After a
-                               #   SUCCESSFUL --land, a plain, non-force `git push` (never --force; no
-                               #   --ff-only — not a valid `git push` option; a non-force push is
-                               #   inherently fast-forward-only since git rejects a non-fast-forward
-                               #   update by default) advances the default branch's remote to the
-                               #   just-landed tip. A push failure (offline, a divergent/non-ff remote,
-                               #   no upstream configured) is ALWAYS non-fatal — the completed land is
-                               #   NEVER rolled back — and run.json records the outcome (`pushed`)
-                               #   durably either way. Default false — today's behavior (--land stops at
-                               #   a local fast-forward; conduct never touches the remote) is unchanged
-                               #   unless you opt in HERE **and** pass --push.
-# The conductor brain uses `roles.conductor` (default claude/sonnet/medium) and sees ONLY holdout-safe
-# ParentSummary-derived material. Answer a parked decision from the file, an inline TTY prompt,
-# `sparra conduct --decide <runId> <seq> <answer> [--note "…"]` in another terminal, OR the HTTP bridge
-# (`POST /jobs/:id/decision`) — see docs/http-bridge.md. See docs/conduct.md → "Landing to the default
-# branch (--land)" and "Pushing the landed default branch (--push)" for the full clean-run precondition
-# + ff-only/worktree-safe/park semantics and the push step's non-fatal semantics.
 
 permission:
   mode: auto                  # auto (default) | acceptEdits | plan ; never bypassPermissions
@@ -93,7 +53,7 @@ git:
     swiftPackages: true       # SwiftPM package? prewarm `swift package resolve` into the durable
                               #   worktree-local cache so an offline swift build/test runs as-shipped
                               #   (non-fatal no-op off-knob / non-Swift / in-place)
-  pullBeforeWork: false       # true → before build/conduct/prototype cut a FRESH workspace from
+  pullBeforeWork: false       # true → before build/prototype cut a FRESH workspace from
                               #   local HEAD, fast-forward-only sync the current branch with its
                               #   upstream (`git pull --ff-only`), so a stale local clone doesn't
                               #   silently build on stale code. Skipped (non-fatal note, no
@@ -101,8 +61,7 @@ git:
                               #   or no upstream configured; a failed pull (offline, diverged)
                               #   never blocks the run. Never pushes, never touches another branch.
                               #   Applies to build's fresh worktree/branch (not resume, not
-                              #   --workspace-override), a fresh `conduct` run (once, before any
-                              #   unit worktree — never on --resume), and `prototype`'s worktree.
+                              #   --workspace-override) and `prototype`'s worktree.
                               #   Default false (opt-in; today's behavior unchanged).
 
 rubric:
@@ -296,7 +255,7 @@ These knobs were never changed by any project and are now fixed in code (they ar
 - **`permission.mode`** — `auto` uses the SDK's model-classifier approvals when available on your plan, else `acceptEdits`; either way a deny-hook (Claude) / sandbox (Codex) enforces scope. `bypassPermissions` is refused. The interactive role-runner surfaces (`run_role`, `sparra role run`, `sparra eval`) probe `auto` availability the same way the build phase does — cached in `state.autoSupported` when a real `.sparra/state.json` exists (memory-only, no litter, on a config-less repo) — so interactive writer roles get the richer permission mode.
 - **TypeSafe Jev knobs** (`reflect.dedupe`, `evaluator.envBlockJudge`) share one setup (`TYPESAFE_API_KEY`, a pinned `model`) and one set of design rules; the overview, the evidence behind each threshold, and rejected/removed/untried candidates are in [jev.md](jev.md).
 - **Removed keys (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`, `build.refute`, `build.preflightVerify` and `roles.refuter` no longer exist. A config that still carries any of them loads normally: the keys are dropped before the merge and one warning (`removed config keys ignored: …`) names the ones present. None of them is command-bearing, so they never affect the [`sparra trust`](#repo-content-trust-sparra-trust) hash. Delete them at your convenience.
-- **Removed values (2026-11-27)** — `conduct.brain: llm` (the turn-by-turn conductor brain) no longer exists; `hybrid` is the only mode. A config still setting it loads normally: the value is dropped before the merge (so `conduct.brain` falls back to its default, `hybrid`) and it is named in the same single warning (`removed config values ignored: conduct.brain: llm …`; combined with any removed keys on one line). `conduct.brain: hybrid` loads unchanged with no warning. The list is `REMOVED_CONFIG_VALUES` (`src/config.ts`), beside `REMOVED_CONFIG_KEYS`. On the CLI, `--brain llm` exits 1 before any work.
+- **Removed with `sparra conduct` (2026-11-28)** — the whole `conduct` section (`brain`, `decisions`, `landToDefault`, `push`), `roles.conductor`, and the conduct-only `scriptHooks` events `onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked` (`sparra build` fired none of them). They go through the same `REMOVED_CONFIG_KEYS` mechanism: at the old template values (`brain: hybrid` — or the earlier-removed `llm` — `decisions: {surface: park-timeout, timeoutSec: 1800}`, `landToDefault: false`, `push: false`, `roles.conductor: {model: sonnet, effort: medium}`) they drop silently; any other value is named in the one warning. The hook events are command-bearing, so they are **always** named. The trust hash is computed over the config as written, so it is unchanged and an already-trusted config stays trusted.
 - **`reflect.dedupe`** — opt-in **semantic recurrence matching** for the harness-level inbox (`~/.sparra/reflections/`), backed by TypeSafe's Jev model (`@typesafe-ai/sdk`). By default a routed finding counts as a recurrence only when the reflector writes `RECURRENCE-OF: <exact live title>`; exact matching missed every duplicate pair in an offline check, so with `enabled: true` each finding **still new after the exact path** is also judged against every live inbox finding — one request per pair (two findings, a yes/no "same defect?" score plus a same-defect / same-area-distinct / unrelated choice). **Privacy:** enabling it sends the holdout-redacted finding text (each finding clipped to 1200 chars) plus live inbox finding text to TypeSafe; no project path, trace, or verdict is added. The key is read from the env var **named** by `apiKeyEnv` at call time — it is never stored in config, logged, or written to `process.env`. `model` is a pinned version ID. A pair scoring `same ≥ 0.9` **and** classified `same_defect` auto-merges (the live finding's `×N` bumps; no new entry); pairs at `≥ 0.5` become up to 3 `POSSIBLE-RECURRENCE-OF: <live title> (p=0.NN)` lines (bands and the 8-request concurrency are fixed in `src/phases/reflectDedupe.ts`) under the new finding's heading for human triage (the finding is still written as new). Only the top band auto-merges: the experiment found `≥ 0.9` 100% precise, while `0.5–0.9` mixes true duplicates with related-but-distinct findings. **Fail-open:** disabled, an empty live inbox, an unset/empty key env var, or any judge failure (error, 429, timeout, invalid response) means exact-only routing for that finding — never an error, never a dropped finding; one `warn` summarizes failures. An invalid `model` / `apiKeyEnv` falls back to its default with one `warn`.
 - **`measure`** — the post-accept **measurement/QA step** (see [build-loop](build-loop.md#measure)). After an item is accepted it runs `measure.command`, parses structured metrics from stdout, diffs them against a stored baseline, flags regressions, records an artifact under `.sparra/measure/`, and appends a memory line that reflect reads. It is **non-blocking by design** — a regression is a *signal*, never a gate: the item stays `passed` and the commit proceeds regardless. Also a standalone `sparra measure [dir] [--worktree] [--set-baseline] [--out f]` (default **compare-only** — the baseline is written only with `--set-baseline` or the build loop's own accept). **Metric-emission contract:** `measure.command` prints a JSON object on stdout (tolerant of leading log lines — Sparra parses the **LAST** top-level JSON object that carries a `metrics` field):
   ```json
@@ -314,7 +273,7 @@ These knobs were never changed by any project and are now fixed in code (they ar
 - **per-call turn-cap override (role-runner CLI only)** — `sparra role run` / `sparra eval` accept `--max-turns <n>`, overriding `build.maxTurnsPerSession` for that single call, exactly mirroring `--budget`'s CLI shape. It **diverges** from `--budget` in one way: only a **positive integer** (`n >= 1`) is accepted — `0`, negative, fractional, or non-numeric input falls back to the configured `build.maxTurnsPerSession` rather than being preserved as an "unlimited" sentinel, since an unbounded turn cap has no natural stopping point. The MCP `run_role` tool does **not** expose a `maxTurns` argument (out of scope for this flag; MCP callers still get `build.maxTurnsPerSession`).
 - **`--worktree` / `--keep-worktree` (role-runner)** — `sparra eval --worktree` (and `role run --worktree` for the **read-only judge roles — evaluator, reviewer, and contract-evaluator**) runs the role in a **temporary linked git worktree** snapshotted from the selected workspace's **current WIP** (uncommitted tracked edits, untracked non-ignored files, tracked deletions — the snapshot goes through a throwaway index, so your real index/HEAD/tree are never touched). Because the workspace *is* a linked worktree, the existing paths apply unchanged: deps are provisioned per `git.provisionDeps`, the exercise/verify probe gets **writable scratch** per `exercise.sandbox` (no in-place EPERM on `node_modules/.vite-temp` etc.), and the source-integrity guard still reverts any judge write to the tracked source. The worktree (detached; no branch/ref is created) is **removed after the run**, even on error — teardown is scoped to the temp dir only, never your main tree; `--keep-worktree` retains it for inspection and prints its path. A **writer/generator is rejected** with a clear message (it gets its build worktree via the full loop). Without `--worktree`, in-place eval behavior is unchanged.
 - **`build.autoRestart`** — the "heartbeat" for **unattended** builds: when the generator or evaluator hits a real **provider** rate/usage/session limit (vs. your own budget caps), the loop either switches to a configured **`fallback`** model or **waits** for the window to reopen, then retries the **same** round — instead of burning it. Off by default (opting in lets a build sleep for hours). State is checkpointed before each wait, so a kill mid-wait still resumes from disk; `sparra status` shows a paused build as *waiting until …*. After 20 wait cycles (fixed) it stops cleanly — re-run `sparra build` to resume. See [build loop](build-loop.md#auto-restart--model-fallback-on-provider-limits).
-- **`roles.*.fallback`** — a backup `RoleConfig` (model/backend/effort/…) used when the primary role's **backend** is in a limit window (requires `build.autoRestart.enabled`). Best pointed at a **different provider** (e.g. primary `gpt-5-codex` on Codex → fallback `opus` on Claude): on a limit the loop switches models and keeps going with **no wait**, switching back once the primary's window reopens. Chainable (a fallback may have its own `fallback`); a fallback on the same, also-limited backend is skipped. Limits are keyed by backend because a plan window (e.g. Claude's 5-hour) is account-wide across that provider's models. **An `auth` limit (expired/missing login) never uses the fallback** — not in the build loop (it waits and retries the same backend, bounded by the 20-wait limit), not in `run_role`/`sparra role run` (the chain stops and the result carries `authFailure` with the fix: `codex logout && codex login`, or re-authenticate Claude Code / check `ANTHROPIC_API_KEY`), and not in `sparra conduct` (it escalates). A login doesn't fix itself, and a different model would hide it. The interactive role-runner walks the same `fallback` chain on rate/usage/session limits without needing `build.autoRestart`.
+- **`roles.*.fallback`** — a backup `RoleConfig` (model/backend/effort/…) used when the primary role's **backend** is in a limit window (requires `build.autoRestart.enabled`). Best pointed at a **different provider** (e.g. primary `gpt-5-codex` on Codex → fallback `opus` on Claude): on a limit the loop switches models and keeps going with **no wait**, switching back once the primary's window reopens. Chainable (a fallback may have its own `fallback`); a fallback on the same, also-limited backend is skipped. Limits are keyed by backend because a plan window (e.g. Claude's 5-hour) is account-wide across that provider's models. **An `auth` limit (expired/missing login) never uses the fallback** — not in the build loop (it waits and retries the same backend, bounded by the 20-wait limit), not in `run_role`/`sparra role run` (the chain stops and the result carries `authFailure` with the fix: `codex logout && codex login`, or re-authenticate Claude Code / check `ANTHROPIC_API_KEY`). A login doesn't fix itself, and a different model would hide it. The interactive role-runner walks the same `fallback` chain on rate/usage/session limits without needing `build.autoRestart`.
 - **`roles.generator.escalation`** + **`build.escalateAfterRounds`** — opt-in **quality escalation**, distinct from `fallback`: `fallback` is *limit*-triggered (the backend is in a provider limit window), `escalation` is *quality*-triggered (the evaluator keeps failing the item). With `escalateAfterRounds: N` (> 0) and an `escalation` RoleConfig on the generator role (or on `generatorLocal` for `gen: "local"` items — each role escalates via its **own** `escalation`, or never), an item that accumulates **N FAILED rounds** switches its generator to the escalation role for the item's **remaining rounds** — per-item (the next item starts back on the primary), one level, one-way (no de-escalation), with a **new session** on the switch (round feedback carries the context; same rule as a backend change). Blocked (inconclusive) rounds and limit-retried rounds don't count toward N. The switch is logged and appended to memory as a note. Limit handling is unchanged: when the escalated role's backend hits a limit, **its** `fallback` chain applies exactly as today, and a limit-fallback round doesn't advance the counter. Default `0` (off). See [build loop](build-loop.md).
 - **`exercise.sandbox`** — `workspace-write` (default) | `read-only` | `danger-full-access`. The sandbox the **Codex evaluator** EXERCISES under (Claude exercises via an in-process runner and ignores this). `workspace-write` lets the exercise write the scratch test/build tools need (e.g. `node_modules/.vite-temp`, tsc/test caches) so `npm test`/`tsc` actually run, with **network off**; a runner-level **source-integrity guard** reverts + **fails** any write the evaluator makes to the artifact surface (tracked + new non-ignored files), so it still can't mutate the code it grades. `danger-full-access` is the **opt-in** mode for a gate the OS sandbox denies *outright* rather than merely starving of scratch — an **iOS/macOS** exercise needs **CoreSimulatorService XPC** (`simctl boot`/`install`/`launch`), which no amount of writable scratch grants, so a `workspace-write` judge reports those gates **UN-RUN**. It lifts the sandbox entirely: the integrity guard still reverts artifact writes, but **network can no longer be withheld**, making the isolated checkout the only boundary — so treat it as you would `roles.*.sandbox: danger-full-access`. `workspace-write` is only relaxed on an **isolated-checkout boundary** — a Sparra build branch (`state.build.branch`) **or a linked git worktree** (so a standalone `sparra eval`/`run_role` on a worktree gets scratch without editing `state.json`); `danger-full-access` needs the judge's own workspace to be a **linked git worktree** (git ground truth — a build branch alone, possibly stale, downgrades it to `workspace-write`). A plain in-place run on the main worktree stays `read-only`, and a **denied** `danger-full-access` says so with a **loud warning** rather than silently grading an un-run gate. `read-only` forces Codex's strict no-write sandbox (the pre-fix behavior — exercising tools that need scratch will `EPERM`). See [backends](backends.md#per-role-sandbox-codex--the-worktree-safety-gate) and, for the iOS case, [docs/ios.md](ios.md). **Swift/Xcode projects:** when a Codex judge is about to exercise one (a `Package.swift`, `project.yml`, `*.xcodeproj` or `*.xcworkspace` within two directory levels, or `exercise.mechanism: ios`) without `danger-full-access`, Sparra warns at run start that its build/test gates will likely be UN-RUN. Across past runs, 83% of such verdicts under `workspace-write` had un-run gates, against 3% under `danger-full-access`.
 - **Observed-run gate** (always on). A PASS verdict where the harness observed **zero** `mcp__exercise__` activity (`run_command`/`http_request` never used — `exerciseStatus` classified as "none") rests on pure self-report, so it is **demoted to fail** with a blocking note telling the evaluator to run gating commands via `run_command`. Applies only to mechanisms **`cli`** and **`web`**, where those tools ARE the exercise path; `ios`/`computer-use`/`custom` are exempt (exercising there legitimately flows through tools the classifier can't see). Failing verdicts are untouched. **Backend-aware:** the gate fires only when the eval backend can host the in-process exercise MCP server (`BackendCapabilities.inProcessMcp` — Claude). On a backend without it (Codex), the `mcp__exercise__*` tools are never attached, so **zero** `mcp__exercise__` activity is EXPECTED and does **not** demote an otherwise-passing verdict (that evaluator exercises via its native runner and self-reports `exerciseStatus`). A `cli`/`web` project that cannot route its exercise through the tools uses `exercise.mechanism: custom`. See [build loop](build-loop.md#exercisers) and [backends](backends.md).
@@ -387,13 +346,12 @@ input until you approve it:
   when it carries something (a blank string, `[]`, `{}`, or a `scriptHooks` map whose events are all
   empty does not). A file that sets **none** of them needs no trust — behavior is unchanged, and the
   defaults' own `verifyCommands` don't count. Otherwise every command that loads the config for real
-  work — every phase (`orient`/`plan`/`build`/…), `role run`, `eval`, `measure`, `conduct` (a run,
-  `--resume`, `--decide`), the MCP `run_role` / `remove_unit_worktree` tools, `gc --yes` and
+  work — every phase (`orient`/`plan`/`build`/…), `role run`, `eval`, `measure`, the MCP `run_role` / `remove_unit_worktree` tools, `gc --yes` and
   `worktree prune --yes` — refuses with `config not trusted: … sets command-bearing field(s) … Review
   it with \`sparra trust\` …` unless the hash is in your trust store. The one enforcement point is
   `loadCtx` / `loadCtxForRole` (`src/context.ts`), before any hook, command, probe or session runs.
 - **Read-only surfaces keep working untrusted** and run no config command: `status`, `trace`, `gc`
-  and `worktree prune` (dry runs), `conduct --status` / `--list`, `trust`, `help` / `--help`.
+  and `worktree prune` (dry runs), `trust`, `help` / `--help`.
 - **The store** lives outside the repo: `$SPARRA_TRUST_FILE` if set, else
   `$XDG_CONFIG_HOME/sparra/trust.json`, else `~/.config/sparra/trust.json` (written `0600`). It is
   keyed by **hash**, not path — the same approved config in a unit/build worktree or a second clone
@@ -416,8 +374,7 @@ case-insensitively; the one shared list is `deniedBuildEnvKeyReason` in `src/bui
 containing `=`). Ordinary keys such as `DEVELOPER_DIR`, `CI` or `TMPDIR` still work.
 
 ### Harness commits: hookless, and never the control files
-- **Hookless.** Every commit Sparra itself makes — `git.autoCommit` (`commitItem`), conduct
-  `--commit`/`--merge` (`commitUnit`), the dependency-stacking commit, the stack/landing merge
+- **Hookless.** Every commit Sparra itself makes — `git.autoCommit` (`commitItem`),
   commits and rebases, the best-round snapshot refs (`commit-tree` + `update-ref`, so not even a
   `reference-transaction` hook fires) — runs with
   `-c core.hooksPath=/dev/null` (and `--no-verify` on commits/merges) through the one helper
@@ -427,8 +384,7 @@ containing `=`). Ordinary keys such as `DEVELOPER_DIR`, `CI` or `TMPDIR` still w
 - **Control files are never auto-committed.** `commitItem` and `commitUnit` exclude every path under
   `.sparra/` — the tracked control files `config.yaml`, `prompts/**`, `calibration/**` (and its
   `.gitignore`) — exactly like the holdout. A generator's edit to one is left **uncommitted** in the
-  worktree, reported (`uncommittedControlFiles`) with a warning naming each path, so you decide; a
-  conduct `--merge` keeps that unit's worktree instead of tearing it down. `reflect --apply` writes
+  worktree, reported (`uncommittedControlFiles`) with a warning naming each path, so you decide. `reflect --apply` writes
   prompts and never commits, so it is unaffected.
 - **Symlinks in repo content are not followed out.** A skill whose `SKILL.md`, or any file in its
   dir, is a symlink resolving outside the skill dir (or a repo skill dir that links out of the repo)
@@ -438,14 +394,13 @@ containing `=`). Ordinary keys such as `DEVELOPER_DIR`, `CI` or `TMPDIR` still w
 ## Script hooks (`scriptHooks`)
 User-configurable **external scripts** run at harness lifecycle points. `{}` (default) — a config
 without a `scriptHooks` key, or with it empty — runs zero hooks and is byte-identical to today.
-This is the config surface + runner (`src/scriptHooks.ts`). **Five of the seven lifecycle FIRE
-POINTS are wired**: `onPhaseStart`/`onPhaseEnd` (any hookable CLI phase — `orient`, `plan`,
-`prototype`, `freeze`, `build`, `reflect`, `batch`), `onRunStart`/`onRunComplete` (`sparra conduct`
-run boundaries), and `onUnitStart`/`onUnitComplete` (each conduct unit, both the deterministic and
-brain paths). **`onDecisionParked` is still pending** (lands alongside the bridge decision-park
-announce line in a later unit). See [docs/conduct.md](conduct.md#script-hooks-fire-points) and
-[docs/phases.md](phases.md#script-hooks-fire-points) for exactly which events fire at which
-boundary and the before-event gate semantics. Do not confuse this with `src/sdk/hooks.ts`, the
+This is the config surface + runner (`src/scriptHooks.ts`). The fire points are
+`onPhaseStart`/`onPhaseEnd` around any hookable CLI phase (`orient`, `plan`, `prototype`, `freeze`,
+`build`, `reflect`, `batch`) — see [docs/phases.md](phases.md#script-hooks-fire-points). The
+run/unit/decision events (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/
+`onDecisionParked`) fired only from `sparra conduct` and were removed with it (2026-11-28): a config
+naming one loads, the event is dropped, and it is always named in the one removed-config warning (see the
+"Removed with `sparra conduct`" entry above). Do not confuse this with `src/sdk/hooks.ts`, the
 unrelated Claude Agent SDK per-tool-call permission decider — different concept, kept under the
 distinct `scriptHooks` name to avoid colliding with it. Also distinct from the HTTP **bridge's own
 events log** (a separate, bridge-owned feature built elsewhere — see docs/http-bridge.md) —
@@ -453,28 +408,22 @@ events log** (a separate, bridge-owned feature built elsewhere — see docs/http
 
 ```yaml
 scriptHooks:
-  onRunStart:
-    - "notify-send 'Sparra run starting'"        # plain string spec: argv-tokenized, no shell
+  onPhaseStart:
+    - "notify-send 'Sparra phase starting'"      # plain string spec: argv-tokenized, no shell
     - run: ./scripts/preflight.sh
-      required: true                              # a non-zero exit/timeout GATES the run (before-event only)
+      required: true                              # a non-zero exit/timeout GATES the phase (before-event only)
       timeoutSec: 60
       cwd: /path/to/project
-  onRunComplete:
+  onPhaseEnd:
     - "./scripts/notify-done.sh"                  # after-event: best-effort, never gates
-  onPhaseStart: []
-  onPhaseEnd: []
-  onUnitStart: []
-  onUnitComplete:
-    - run: ./scripts/log-unit.sh
-  onDecisionParked:
-    - run: ./scripts/page-me.sh
 ```
 
-**Events** (exactly these seven — an unknown name is rejected at config load):
-- **Before-events** — `onRunStart`, `onPhaseStart`, `onUnitStart`. Awaited; a `required: true` hook
-  that exits non-zero or times out **stops the rest of that event's hooks** and gates the lifecycle
-  step (the run/phase/unit does not proceed). A non-required failure only warns and continues.
-- **After-events** — `onRunComplete`, `onPhaseEnd`, `onUnitComplete`, `onDecisionParked`. Every hook
+**Events** (exactly these two — an unknown name is rejected at config load; a removed conduct-only
+event is dropped with the one warning instead):
+- **Before-event** — `onPhaseStart`. Awaited; a `required: true` hook
+  that exits non-zero or times out **stops the rest of that event's hooks** and gates the phase (the
+  phase body does not run). A non-required failure only warns and continues.
+- **After-event** — `onPhaseEnd`. Every hook
   is awaited and run regardless of prior failures; a failure (even `required: true`) only logs a
   warning and never gates — gating a lifecycle step that has already completed is meaningless.
 
@@ -541,7 +490,6 @@ your-project/
    │                   #   round's code the workspace holds after the best-round ratchet, spend,
    │                   #   artifact location, unresolved blocking + failed assertions, next action).
    │                   #   Holdout-safe (redacted Verdict fields only); absent for accepted items.
-   │                   #   Conduct's equivalent lives at conduct/<run>/<unit>/stop.md.
    ├─ reports/<run>/run.stop.md  # RUN STOP SUMMARY — written when a run cap (maxBudgetUsdPerRun /
    │                   #   maxWallClockMinutesPerRun) stopped the build: cap + value, checkpoint,
    │                   #   total spend + active wall-clock, completed / halted / untouched (pending)

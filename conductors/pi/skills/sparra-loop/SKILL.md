@@ -34,8 +34,8 @@ holdout into your own context.
   `["role","run","--kind","generator","--brief",…,"--contract",…]` or `["eval",".","--contract",…]`),
   optional `sparraBin`, and `holdoutPath` (forwarded as `--holdout <path>` — path only, never read).
 - **`sparra` CLI** (`bash`) — for setup and anything the tool doesn't cover
-  (`sparra init`, `sparra status`, drafting/reading the contract & brief files, `sparra build …`,
-  or `sparra conduct "<prompt>"` to hand a whole prompt to the headless conductor).
+  (`sparra init`, `sparra status`, drafting/reading the contract & brief files, or `sparra build …`
+  for the autonomous engine — the headless `sparra conduct` was removed 2026-11-28).
 
 You drive the contract → generate → evaluate → decide flow below yourself, one `sparra_role` call
 per step. (The `/sparra-loop` Pi command that ran a whole unit in one call was removed 2026-11-27.)

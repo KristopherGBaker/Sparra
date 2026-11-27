@@ -2,7 +2,7 @@
 
 Sparra's flow mirrors how real software gets built: plan together → optionally de-risk → build once you're satisfied. Each phase is a CLI command; everything reads from and writes to disk, so any phase is resumable.
 
-The **build** step runs three ways: hand it off to the autonomous loop (`sparra build`, this page), drive it yourself from a Claude Code session via the [role-runner](role-runner.md) (the `/sparra-loop` skill) — the same adversarial rigor with your hand on the wheel (optionally backed by the [Claude Code mods](mods.md)) — or skip plan/freeze entirely with [`sparra conduct "<prompt>"`](conduct.md), a headless conductor that takes one prompt through decompose → contract → generate → cross-model evaluate → decide, surfacing important decisions to you along the way. The plan/freeze/reflect phases below are shared by all of them.
+The **build** step runs two ways: hand it off to the autonomous loop (`sparra build`, this page), or drive it yourself from a Claude Code session via the [role-runner](role-runner.md) (the `/sparra-loop` skill) — the same adversarial rigor with your hand on the wheel (optionally backed by the [Claude Code mods](mods.md)). (The headless `sparra conduct` was removed 2026-11-28; `sparra conduct …` exits 1 naming both.) The plan/freeze/reflect phases below are shared by both.
 
 ```
 init → [orient] → plan ⇄ prototype → freeze → build → reflect
@@ -13,19 +13,21 @@ The **only** edge that advances toward building is the human-run `freeze`. Nothi
 **Approving a repo's config — `sparra trust [--yes|--revoke]`** (`src/phases/trust.ts`). A
 `.sparra/config.yaml` that sets a command-bearing field (`scriptHooks`, `build.verifyCommands`,
 `build.env`, `format.command`, `measure.command`, `exercise.existingTestCommand`,
-`exercise.web.startCommand`) is refused by every phase, `role run`, `eval`, `measure`, `conduct` and
+`exercise.web.startCommand`) is refused by every phase, `role run`, `eval`, `measure` and
 the MCP tools until its sha256 is in your user trust store. `sparra trust` alone is a dry run: it
 prints those fields with their values, the hash, and the trust status, and writes nothing. `--yes`
 records the hash, `--revoke` removes it; any edit to a command-bearing value needs re-trust.
 `sparra init` trusts only a config it writes itself — never a cloned one. `status`, `trace`, the
-`gc`/`worktree prune` dry runs, `conduct --status`/`--list`, `trust` and `--help` work on an
+`gc`/`worktree prune` dry runs, `trust` and `--help` work on an
 untrusted config. See [configuration → Repo-content trust](configuration.md#repo-content-trust-sparra-trust).
 
 **Tracing any output back — `sparra trace <target> [--json]`.** A zero-spend, read-only lineage join
-for ONE build item or conduct unit (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git;
-its `Sparra-Item`/`Sparra-Unit` trailer names the item/unit), a build item id, or a conduct unit id —
-qualify as `<id>@<runId>` when the id is reused across runs (an ambiguous id exits 1 listing every
-`<id>@<runId> (build item|conduct unit)` candidate). It reports kind, run, title, plan/brief reference,
+for ONE build item (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git; its
+`Sparra-Item` trailer names the item) or a build item id — qualify as `<id>@<runId>` when the id is
+reused across runs (an ambiguous id exits 1 listing every `<id>@<runId> (build item)` candidate). An
+old commit carrying a `Sparra-Unit: … · conduct <run>` trailer (from the removed `sparra conduct`) still
+traces: the commit plus the trailer's id/run/score, with every conduct-run piece listed as `missing`
+(`.sparra/conduct/` is never read). It reports kind, run, title, plan/brief reference,
 the contract path + its on-disk hash vs the `contract sha256:<12-hex>` recorded in the commit trailer
 (`match`/`mismatch`/`unknown`), the per-round attempt-ledger lineage (round, kind, decision, score,
 verdict, verdict path, cost), outcome, total cost, stop report path, provably-attributed session ids
@@ -183,16 +185,16 @@ before any hook runs), every **hookable**
 phase command — `orient`, `plan`, `prototype`, `freeze`, `build`, `reflect`, `batch` — fires
 `onPhaseStart` **before** the phase runs and `onPhaseEnd` **after** it completes, with
 `{ phase: "<cmd>", root }` context (`onPhaseEnd` also carries `status: "completed"`). This is the
-**universal** fire point — it wraps ANY hookable phase, not just `conduct`. Non-phase commands
+**universal** fire point — it wraps ANY hookable phase. Non-phase commands
 (`init`, `help`, `status`, `prompts`, `new`, `finish`, `log-finding`, `snapshot`, `clean`, `resume`,
-and the standalone `role`/`eval`/`measure`/`conduct` surfaces) never fire a phase hook.
+and the standalone `role`/`eval`/`measure`/`trace` surfaces) never fire a phase hook.
 
 `onPhaseStart` is a **before-event**: a `required: true` hook that fails/times out **gates** the
 phase — the phase body never runs, an error is printed, and the command exits non-zero.
-`onPhaseEnd` is best-effort (only warns on failure, never blocks). `sparra conduct` has its own,
-finer-grained **run**/**unit**/**decision** fire points (`onRunStart`/`onRunComplete`/`onUnitStart`/
-`onUnitComplete`/`onDecisionParked`) — see [docs/conduct.md → Script hooks fire points](conduct.md#script-hooks-fire-points).
-`onDecisionParked` fires (best-effort) every time a `conduct` run parks a judgment point.
+`onPhaseEnd` is best-effort (only warns on failure, never blocks). These are the only two events: the
+run/unit/decision events (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/
+`onDecisionParked`) fired only from `sparra conduct` and were removed with it (2026-11-28) — a config
+naming one loads, drops it, and names it in the one removed-config warning.
 
 ---
 

@@ -4,14 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { commitItem, templateCommitMessage, type CommitGit } from "../src/build/commit.ts";
-import { commitUnit, conductTrailer, type ConductCommitGit } from "../src/conduct/commit.ts";
 import { parseSparraTrailer } from "../src/lineage.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { Paths, SPARRA_GITIGNORE, isSparraControlPath } from "../src/paths.ts";
-import { NO_HOOKS_CONFIG, commitAll, commitPaths, mergeCheckedOut } from "../src/util/git.ts";
-import { stackDependencies } from "../src/conduct/stack.ts";
+import { NO_HOOKS_CONFIG, commitAll, commitPaths } from "../src/util/git.ts";
 import { snapshotRound } from "../src/build/snapshot.ts";
-import type { UnitStateEntry } from "../src/conduct/types.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
@@ -155,16 +152,15 @@ const TRAILER_LINE = /^\s*Sparra-(?:Item|Unit):/;
 const trailerLines = (msg: string): string[] => msg.split("\n").filter((l) => TRAILER_LINE.test(l));
 
 describe("trailer format + parse round-trip (A1)", () => {
-  it("template build message ends with the hashed trailer; conductTrailer carries score + hash; both parse back", () => {
+  it("template build message ends with the hashed trailer and parses back; an old conduct trailer still parses", () => {
     const msg = templateCommitMessage(item, [], "build-X", "/c.md", () => CONTRACT_BYTES);
     const h = sha12(CONTRACT_BYTES);
     expect(h).toMatch(/^[0-9a-f]{12}$/);
     expect(msg.trimEnd().endsWith(`Sparra-Item: item-001 · build build-X · contract sha256:${h}`)).toBe(true);
     expect(parseSparraTrailer(msg)).toEqual({ kind: "build-item", id: "item-001", runId: "build-X", hashAtCommit: h });
 
-    const t = conductTrailer({ id: "unit-001", title: "T", score: 91, contractPath: "/c.md" }, "run-c", () => CONTRACT_BYTES);
-    expect(t).toBe(`Sparra-Unit: unit-001 · conduct run-c · score 91 · contract sha256:${h}`);
-    expect(parseSparraTrailer(`feat: x\n\n${t}\n`)).toEqual({
+    // The removed `sparra conduct` wrote this shape; the parser keeps accepting it.
+    expect(parseSparraTrailer(`feat: x\n\nSparra-Unit: unit-001 · conduct run-c · score 91 · contract sha256:${h}\n`)).toEqual({
       kind: "conduct-unit", id: "unit-001", runId: "run-c", score: 91, hashAtCommit: h,
     });
   });
@@ -185,33 +181,8 @@ describe("trailer format + parse round-trip (A1)", () => {
     const msg = templateCommitMessage(item, [], "build-X", "/missing.md", () => null);
     expect(msg).toContain("Sparra-Item: item-001 · build build-X");
     expect(msg).not.toContain("contract");
-    const t = conductTrailer({ id: "unit-001", title: "T", contractPath: "/missing.md" }, "run-c", () => null);
-    expect(t).toBe("Sparra-Unit: unit-001 · conduct run-c");
-    // No contractPath at all → also no segment, and no read attempted.
-    let reads = 0;
-    const counting = (): string => {
-      reads++;
-      return "x";
-    };
-    expect(conductTrailer({ id: "u", title: "T" }, "r", counting)).toBe("Sparra-Unit: u · conduct r");
-    expect(reads).toBe(0);
   });
 });
-
-/** A ConductCommitGit fake recording every commit message (and a stable tip). */
-function fakeConductGit(dir: string, changed: string[]) {
-  const commits: { files: string[]; message: string }[] = [];
-  const git: ConductCommitGit = {
-    changedFiles: () => changed.map((f) => path.join(dir, f)),
-    workingDiff: () => "DIFF",
-    commitPaths: (_ws, files, message) => {
-      commits.push({ files, message });
-      return { ok: true, out: "" };
-    },
-    revParse: () => "f".repeat(40),
-  };
-  return { git, commits };
-}
 
 describe("every commit path carries exactly one enriched trailer (A2 a–e)", () => {
   const h = sha12(CONTRACT_BYTES);
@@ -219,25 +190,23 @@ describe("every commit path carries exactly one enriched trailer (A2 a–e)", ()
     name: string;
     agent: boolean;
     changed: string[];
-    /** Committer plan for commitItem / commitUnit (the (e) case pre-seeds an old trailer of the matching kind). */
+    /** Committer plan for commitItem (the (e) case pre-seeds an old trailer). */
     itemRun?: (p: RunSessionParams) => Promise<RunResult>;
-    unitRun?: (p: RunSessionParams) => Promise<RunResult>;
     expectCommits: number;
   }
   const twoGroups = planRun({ commits: [{ message: "feat: a", files: ["src/a.ts"] }, { message: "feat: b", files: ["src/b.ts"] }] });
   const oneGroup = planRun({ commits: [{ message: "feat: a", files: ["src/a.ts"] }] });
   const modes: Mode[] = [
     { name: "(a) template mode", agent: false, changed: ["src/a.ts", "src/b.ts"], expectCommits: 1 },
-    { name: "(b) agent mode 2-group plan", agent: true, changed: ["src/a.ts", "src/b.ts"], expectCommits: 2, itemRun: twoGroups, unitRun: twoGroups },
-    { name: "(c) agent mode unparsable plan → fallback", agent: true, changed: ["src/a.ts"], expectCommits: 1, itemRun: textRun("no json"), unitRun: textRun("no json") },
-    { name: "(d) agent plan covering 1 of 2 files → group + leftover sweep", agent: true, changed: ["src/a.ts", "src/b.ts"], expectCommits: 2, itemRun: oneGroup, unitRun: oneGroup },
+    { name: "(b) agent mode 2-group plan", agent: true, changed: ["src/a.ts", "src/b.ts"], expectCommits: 2, itemRun: twoGroups },
+    { name: "(c) agent mode unparsable plan → fallback", agent: true, changed: ["src/a.ts"], expectCommits: 1, itemRun: textRun("no json") },
+    { name: "(d) agent plan covering 1 of 2 files → group + leftover sweep", agent: true, changed: ["src/a.ts", "src/b.ts"], expectCommits: 2, itemRun: oneGroup },
     {
       name: "(e) agent message already carrying an old hashless trailer",
       agent: true,
       changed: ["src/a.ts"],
       expectCommits: 1,
       itemRun: planRun({ commits: [{ message: "feat: a\n\nSparra-Item: item-001 · build build-X", files: ["src/a.ts"] }] }),
-      unitRun: planRun({ commits: [{ message: "feat: a\n\nSparra-Unit: unit-001 · conduct run-a", files: ["src/a.ts"] }] }),
     },
   ];
 
@@ -252,28 +221,6 @@ describe("every commit path carries exactly one enriched trailer (A2 a–e)", ()
       expect(g.commits).toHaveLength(m.expectCommits);
       for (const c of g.commits) {
         expect(trailerLines(c.message)).toEqual([`Sparra-Item: item-001 · build build-X · contract sha256:${h}`]);
-      }
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-
-    it(`commitUnit ${m.name}`, async () => {
-      const { ctx, dir } = await makeCtx();
-      const contract = path.join(dir, "unit-contract.md");
-      fs.writeFileSync(contract, CONTRACT_BYTES);
-      const g = fakeConductGit(dir, m.changed);
-      const r = await commitUnit(ctx, {
-        unit: { id: "unit-001", title: "Unit one", score: 90, contractPath: contract },
-        runId: "run-a",
-        worktreeDir: dir,
-        agentCommits: m.agent ? "agent" : "template",
-        traceDir: dir,
-        git: g.git,
-        ...(m.unitRun ? { runSessionFn: m.unitRun } : {}),
-      });
-      expect(r.commits).toBe(m.expectCommits);
-      expect(g.commits).toHaveLength(m.expectCommits);
-      for (const c of g.commits) {
-        expect(trailerLines(c.message)).toEqual([`Sparra-Unit: unit-001 · conduct run-a · score 90 · contract sha256:${h}`]);
       }
       fs.rmSync(dir, { recursive: true, force: true });
     });
@@ -305,19 +252,6 @@ describe("every commit path carries exactly one enriched trailer (A2 a–e)", ()
     await commitItem(ctx, { ...common(dir), git: g.git }); // default real-fs reader
     expect(trailerLines(g.commits[0]!.message)).toEqual([`Sparra-Item: item-001 · build build-X · contract sha256:${want}`]);
     expect(parseSparraTrailer(g.commits[0]!.message)?.hashAtCommit).toBe(want);
-
-    const unitContract = path.join(dir, "unit-contract.md");
-    fs.writeFileSync(unitContract, bytes);
-    const gu = fakeConductGit(dir, ["src/a.ts"]);
-    await commitUnit(ctx, {
-      unit: { id: "unit-001", title: "U", contractPath: unitContract },
-      runId: "run-a",
-      worktreeDir: dir,
-      agentCommits: "template",
-      traceDir: dir,
-      git: gu.git,
-    });
-    expect(trailerLines(gu.commits[0]!.message)).toEqual([`Sparra-Unit: unit-001 · conduct run-a · contract sha256:${want}`]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -330,17 +264,6 @@ describe("every commit path carries exactly one enriched trailer (A2 a–e)", ()
       runSessionFn: planRun({ commits: [{ message: "feat: a\n\nSparra-Item: item-001 · build build-X", files: ["src/a.ts"] }] }),
     }); // no contract file written
     expect(trailerLines(g.commits[0]!.message)).toEqual(["Sparra-Item: item-001 · build build-X"]);
-
-    const gu = fakeConductGit(dir, ["src/a.ts"]);
-    await commitUnit(ctx, {
-      unit: { id: "unit-001", title: "U", contractPath: path.join(dir, "gone.md") },
-      runId: "run-a",
-      worktreeDir: dir,
-      agentCommits: "template",
-      traceDir: dir,
-      git: gu.git,
-    });
-    expect(trailerLines(gu.commits[0]!.message)).toEqual(["Sparra-Unit: unit-001 · conduct run-a"]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -441,36 +364,6 @@ describe("A7 — Sparra control files are excluded from harness commits (real gi
     fs.rmSync(repo, { recursive: true, force: true });
   });
 
-  it("commitUnit commits only src/a.ts and reports each control file as uncommitted, with a warning", async () => {
-    const { ctx } = await makeCtx();
-    const repo = realRepo();
-    dirtyWithControlFiles(repo);
-    const { value: r, out } = await withLogs(() =>
-      commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo })
-    );
-    expect(r.ok).toBe(true);
-    expect(r.sha).toMatch(/^[0-9a-f]{40}$/);
-    expect(headFiles(repo)).toEqual(["src/a.ts"]);
-    expect(r.uncommittedControlFiles?.sort()).toEqual([...CONTROL].sort());
-    expect(r.uncommitted).toBeUndefined();
-    expect(dirty(repo).sort()).toEqual([...CONTROL].sort());
-    for (const rel of CONTROL) expect(out).toContain(rel);
-    fs.rmSync(repo, { recursive: true, force: true });
-  });
-
-  it("only control files changed → nothing committed, still reported", async () => {
-    const { ctx } = await makeCtx();
-    const repo = realRepo();
-    dirtyWithControlFiles(repo);
-    fs.rmSync(path.join(repo, "src"), { recursive: true, force: true });
-    const before = sh(repo, "rev-parse", "HEAD");
-    const r = await commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo });
-    expect(r.ok).toBe(false);
-    expect(r.uncommittedControlFiles?.sort()).toEqual([...CONTROL].sort());
-    expect(sh(repo, "rev-parse", "HEAD")).toBe(before);
-    fs.rmSync(repo, { recursive: true, force: true });
-  });
-
   it("isSparraControlPath: the whole .sparra/ tree, case-insensitively; ordinary paths are not", () => {
     for (const p of [".sparra/config.yaml", ".sparra/prompts/x/y.md", ".sparra/calibration/gold/c/case.json", ".sparra/.gitignore", ".SPARRA/Config.yaml", "./.sparra/config.yaml"]) {
       expect(isSparraControlPath(p), p).toBe(true);
@@ -516,48 +409,6 @@ describe("A8 — harness commits never run repo git hooks (real git, in-tree cor
     expect(commitAll(repo, "feat: b").ok).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
     fs.rmSync(repo, { recursive: true, force: true });
-  });
-
-  it("the conduct commitUnit path commits hooklessly", async () => {
-    const { ctx } = await makeCtx();
-    const repo = realRepo();
-    const marker = path.join(repo, "..", `${path.basename(repo)}.marker`);
-    installFailingHooks(repo, marker);
-    fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
-    const r = await commitUnit(ctx, { unit: { id: "unit-001", title: "U" }, runId: "run-a", worktreeDir: repo, agentCommits: "template", traceDir: repo });
-    expect(r.ok).toBe(true);
-    expect(fs.existsSync(marker)).toBe(false);
-    fs.rmSync(repo, { recursive: true, force: true });
-  });
-
-  it("the stack's implicit dependency commit (stackDependencies) and its merge commit are hookless", async () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-stackhooks-"));
-    const root = path.join(base, "proj");
-    fs.mkdirSync(root);
-    const paths = new Paths(root);
-    await paths.ensureScaffold();
-    const ctx: Ctx = { root, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") };
-    ctx.config.git.agentCommits = "template";
-    const depDir = realRepo(path.join(base, "proj-unit-dep"));
-    const marker = path.join(base, "marker");
-    installFailingHooks(depDir, marker);
-    fs.writeFileSync(path.join(depDir, "dep.ts"), "export {};\n");
-    const before = sh(depDir, "rev-parse", "HEAD");
-    const dep = { id: "unit-001", title: "dep", outcome: "accepted", briefPath: "b.md", worktree: "dep" } as unknown as UnitStateEntry;
-    const res = await stackDependencies(ctx, { runId: "run-a", runDir: path.join(base, "run"), unitId: "unit-002", deps: [dep] });
-    expect(res.ok).toBe(true);
-    expect(sh(depDir, "rev-parse", "HEAD")).not.toBe(before);
-    expect(dep.committedSha).toBe(sh(depDir, "rev-parse", "HEAD"));
-    // The stack's multi-dependency merge commit (mergeCheckedOut --no-ff) is hookless too.
-    sh(depDir, "branch", "side", before);
-    sh(depDir, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "side");
-    fs.writeFileSync(path.join(depDir, "side.ts"), "export {};\n");
-    expect(commitPaths(depDir, ["side.ts"], "feat: side").ok).toBe(true);
-    sh(depDir, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "main");
-    expect(mergeCheckedOut(depDir, "side", { noFf: true, message: "stack: merge side" }).ok).toBe(true);
-    expect(sh(depDir, "log", "-1", "--format=%P").split(" ")).toHaveLength(2);
-    expect(fs.existsSync(marker)).toBe(false);
-    fs.rmSync(base, { recursive: true, force: true });
   });
 
   it("the round-snapshot path (commit-tree + update-ref) runs no hook, incl. reference-transaction", () => {
