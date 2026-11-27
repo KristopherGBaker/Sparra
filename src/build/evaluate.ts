@@ -484,20 +484,18 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
       ...invalidBlocking,
     ];
 
-    // Anchor functionality to the assertion outcomes (rubric.anchorFunctionality): with any
+    // Anchor functionality to the assertion outcomes (always on): with any
     // FAILED assertion, functionality is CEILINGED at round(100 × passed/total) — a cap only
     // lowers, never raises, so an already-low score stands. Zero assertions → no cap (nothing
     // to anchor to; also guards the division). Retired-holdout assertions are already excluded above.
     const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
-    if (ctx.config.rubric.anchorFunctionality) {
-      const runnable = runnableAssertions(assertions, unrunAssertionIds);
-      const passed = runnable.filter((a) => a.pass).length;
-      if (runnable.length > 0 && passed < runnable.length) {
-        const cap = Math.round((100 * passed) / runnable.length);
-        if (parsed.scores.functionality > cap) {
-          capNote = `functionality capped at ${cap} (model scored ${parsed.scores.functionality}; ${passed}/${runnable.length} assertions passed${unrunAssertionIds.length ? `; ${unrunAssertionIds.length} un-run excluded` : ""} — rubric.anchorFunctionality)`;
-          parsed.scores.functionality = cap;
-        }
+    const runnable = runnableAssertions(assertions, unrunAssertionIds);
+    const passed = runnable.filter((a) => a.pass).length;
+    if (runnable.length > 0 && passed < runnable.length) {
+      const cap = Math.round((100 * passed) / runnable.length);
+      if (parsed.scores.functionality > cap) {
+        capNote = `functionality capped at ${cap} (model scored ${parsed.scores.functionality}; ${passed}/${runnable.length} assertions passed${unrunAssertionIds.length ? `; ${unrunAssertionIds.length} un-run excluded` : ""} — anchored to the assertion outcomes)`;
+        parsed.scores.functionality = cap;
       }
     }
     const weighted = computeWeighted(ctx, parsed.scores);
@@ -533,15 +531,14 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
 
   // Observed-run gate: a parsed PASS with ZERO observed mcp__exercise__ activity rests on pure
   // self-report — the override above never fired. Where run_command/http_request ARE the exercise
-  // path (cli|web) and `exercise.requireObservedRun` is on, demote the pass to fail with a blocking
-  // note. ios/computer-use/custom are exempt (exercising legitimately flows through tools the
+  // path (cli|web), demote the pass to fail with a blocking note (always on). ios/computer-use/custom are exempt (exercising legitimately flows through tools the
   // classifier can't see); failing verdicts and the no-parseable-verdict path are untouched.
   // Backend-aware: the gate can only fire when an observed run was actually POSSIBLE — i.e. the
   // eval backend hosts the in-process MCP server. On a no-inProcessMcp backend (Codex) the server
   // was never attached, so `harnessStatus === "none"` is EXPECTED and must NOT falsely-fail an
   // otherwise-honest pass.
   const mech = ctx.config.exercise.mechanism;
-  const observedRunGateApplies = inProcessMcp && ctx.config.exercise.requireObservedRun && (mech === "cli" || mech === "web");
+  const observedRunGateApplies = inProcessMcp && (mech === "cli" || mech === "web");
   if (verdict.verdict === "pass" && harnessStatus === "none" && observedRunGateApplies) {
     verdict.verdict = "fail";
     verdict.blocking.push(

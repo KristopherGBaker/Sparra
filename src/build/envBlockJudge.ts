@@ -93,21 +93,6 @@ function sanitizeConfig(cfg: Partial<EnvBlockJudgeConfig> | null | undefined): {
     if (typeof src[k] === "string" && (src[k] as string).trim() !== "") out[k] = src[k] as string;
     else bad.push(k);
   }
-  for (const k of ["autoNoul", "autoConfidence", "suspectNoul"] as const) {
-    if (src[k] === undefined) continue;
-    if (isFraction(src[k])) out[k] = src[k] as number;
-    else bad.push(k);
-  }
-  if (out.suspectNoul > out.autoNoul) {
-    bad.push("suspectNoul (above autoNoul)");
-    out.suspectNoul = def.suspectNoul;
-    out.autoNoul = def.autoNoul;
-  }
-  for (const k of ["concurrency", "timeoutMs"] as const) {
-    if (src[k] === undefined) continue;
-    if (Number.isInteger(src[k]) && (src[k] as number) > 0) out[k] = src[k] as number;
-    else bad.push(k);
-  }
   return { out, bad };
 }
 
@@ -143,11 +128,22 @@ export function parseEnvBlockAnswer(res: unknown): EnvBlockAnswer | undefined {
   return { noul: score, choice: kind.choice, confidence: kind.confidence };
 }
 
+/** Band thresholds (formerly `evaluator.envBlockJudge.autoNoul`/`autoConfidence`/`suspectNoul`). */
+export interface EnvBlockBands {
+  /** Auto band: noul ≥ this AND choice `environment_blocked` AND confidence ≥ `autoConfidence`. */
+  autoNoul: number;
+  autoConfidence: number;
+  /** Suspect band: noul ≥ this and not auto (informational only). */
+  suspectNoul: number;
+}
+export const ENV_BLOCK_BANDS: EnvBlockBands = { autoNoul: 0.8, autoConfidence: 0.8, suspectNoul: 0.5 };
+/** Max concurrent Jev requests per verdict (formerly `evaluator.envBlockJudge.concurrency`). */
+export const ENV_BLOCK_CONCURRENCY = 4;
+/** Whole-classification budget per verdict, ms (formerly `evaluator.envBlockJudge.timeoutMs`). */
+export const ENV_BLOCK_TIMEOUT_MS = 8000;
+
 /** Band for a validated answer: `auto` needs all three thresholds; `suspect` is noul ≥ suspectNoul, not auto. */
-export function classifyBand(
-  a: EnvBlockAnswer,
-  cfg: Pick<EnvBlockJudgeConfig, "autoNoul" | "autoConfidence" | "suspectNoul">,
-): "auto" | "suspect" | undefined {
+export function classifyBand(a: EnvBlockAnswer, cfg: EnvBlockBands = ENV_BLOCK_BANDS): "auto" | "suspect" | undefined {
   if (a.noul >= cfg.autoNoul && a.choice === "environment_blocked" && a.confidence >= cfg.autoConfidence) return "auto";
   return a.noul >= cfg.suspectNoul ? "suspect" : undefined;
 }
@@ -263,14 +259,14 @@ async function classify(
         outcomes[i] = { error: "request-failed" };
       }
     },
-    { concurrency: cfg.concurrency },
+    { concurrency: ENV_BLOCK_CONCURRENCY },
   );
 
   // ONE budget for the whole classification: whatever finished by then keeps its result.
   const timer = deps.timer ?? realTimer;
   let handle: unknown;
   const timedOut = new Promise<"timeout">((resolve) => {
-    handle = timer.set(() => resolve("timeout"), cfg.timeoutMs);
+    handle = timer.set(() => resolve("timeout"), ENV_BLOCK_TIMEOUT_MS);
   });
   let timeout = false;
   try {
@@ -293,7 +289,7 @@ async function classify(
     } else if ("error" in o) {
       errors.add(o.error);
     } else {
-      const band = classifyBand(o.answer, cfg);
+      const band = classifyBand(o.answer);
       if (band) flags.push({ id: a.id, noul: o.answer.noul, choice: o.answer.choice, confidence: o.answer.confidence, band });
     }
   });

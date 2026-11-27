@@ -90,12 +90,12 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   relevant to an item; the generator/contract-generator then prefer the CODEBASE_MAP section(s)
   covering those seams (plus a listing of the files) over a blind head-slice of the map. Paths only —
   no file bodies. Omitted → the head-slice (unchanged). Editable in `items.json`. See `docs/build-loop.md`.
-- **`build.maxBudgetUsdPerItem` / `maxTokensPerItem` / `zeroCostTokenCap`** — per-item caps (the USD
+- **`build.maxBudgetUsdPerItem` / `maxTokensPerItem`** — per-item caps (the USD
   cap is **pre-re-ask**: a capped run may add one ≤ $4 recovery turn — size for `cap + min($4, cap)`);
   crossing USD/tokens halts the item `BUDGET_EXCEEDED`; the build proceeds unless a run cap also
   tripped. `0` = no cap.
-  `zeroCostTokenCap` applies only when the USD cap is active, cost reports zero/unknown, and
-  `maxTokensPerItem` is off. The standalone role surfaces override the USD cap per call:
+  When cost reports zero/unknown (Codex, a subscription) `maxTokensPerItem` is the only bound — the
+  old `zeroCostTokenCap` fallback was retired. The standalone role surfaces override the USD cap per call:
   `run_role`'s `maxBudgetUsd` / `role run`/`eval`'s `--budget <usd>` (omit = config cap;
   `0` = unlimited).
 - **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
@@ -143,15 +143,14 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`build.autoRestart`** + **`roles.*.fallback`** — for **unattended** builds: on a *provider*
   rate/usage limit (not your budget caps), switch to a cross-provider `fallback` model or wait
   the window out, then retry the same round (not charged against `maxRoundsPerItem`). Off by
-  default. Bounded by `maxWaitSec`/`maxRestarts`; checkpoints before sleeping (resume via
+  default. Bounded by fixed limits (one wait ≤ 6h, 20 waits per run); checkpoints before sleeping (resume via
   `sparra build`); `sparra status` shows it *paused … resumes ~HH:MM*. See `docs/build-loop.md`.
 - **`build.escalateAfterRounds`** + **`roles.<generator>.escalation`** — opt-in **quality**
   escalation (vs the *limit*-triggered `fallback`): after N FAILED rounds on an item, its
   generator switches to the stronger `escalation` role for the remaining rounds — per-item,
   one-way, new session on the switch, memory note appended. Blocked and limit-retried rounds
   don't count; the escalated role's own `fallback` still applies on a limit. `0` = off (default).
-- **`build.assertionEscalateAfter`** — per-**assertion** feedback escalation (K, default `2`; `0`
-  disables). Once the SAME contract assertion FAILS K consecutive rounds, its next **patch**
+- **Per-assertion feedback escalation** (always on, K fixed at 2). Once the SAME contract assertion FAILS K consecutive rounds, its next **patch**
   feedback UNCAPS that assertion's evidence and prepends a **diagnose-first** instruction naming the
   id — a register between a plain patch and a full GAN pivot. Pairs with **error-biased evidence
   truncation** (over-cap evidence keeps the error-bearing tail, not a blind head-slice). Blocked/
@@ -225,14 +224,15 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   prove the contract's verify commands run; `--worktree` now accepts it. The read-only proposer roles
   (reviewer, contract-generator) keep the plain merged `build.env`. See
   [diagnose](diagnose.md) for the EPERM + socket-listen failure signatures.
-- **`contract` / `pivot` / `rubric`** — assertion range (scaled per item), GAN restart
-  threshold, scoring weights + pass threshold. `pivot.resetWorkspace` (default true) resets
+- **`contract` / `pivot` / `rubric`** — negotiation rounds, GAN restart count `pivot.N`,
+  scoring weights + pass threshold (the 6–20 assertion range and the restart score of 50 are
+  fixed). A pivot always resets
   the workspace to the item-start state on a pivot (revert tracked + clean non-ignored
   untracked, never `-x`) so the fresh generator can't re-anchor on the failed attempt —
   gated to `git.autoCommit` + a recorded Sparra-OWNED branch (it must carry
   `git.branchPrefix`; a recorded `main` refuses) whose live git state matches
   (in-place runs never reset); each pivot also appends a per-item attempt ledger that fresh
-  restarts see as a "PRIOR ATTEMPTS — do not repeat these approaches" section. `rubric.anchorFunctionality` (default true)
+  restarts see as a "PRIOR ATTEMPTS — do not repeat these approaches" section. The harness always
   caps the functionality score at `round(100 × passed/runnable-total)` when any runnable assertion failed
   (UN-RUN assertion ids are no-signal and excluded; ceiling only, noted in the verdict).
 - **`measure: { enabled, command, baselineFile, regressionThreshold, defaultGoal }`** — opt-in
@@ -259,8 +259,8 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   `evaluatorSecond` is unset or resolves to the same effective backend+model as the
   actually-selected primary evaluator (after fallback). A limit/empty/blocked/all-un-run second
   grade never demotes (accept proceeds). Stops a lenient primary evaluator laundering slop.
-- **`evaluator.envBlockJudge: { enabled, model, apiKeyEnv, autoNoul, autoConfidence, suspectNoul,
-  concurrency, timeoutMs }`** — opt-in (off) TypeSafe **Jev annotation** of FAILED assertions that
+- **`evaluator.envBlockJudge: { enabled, model, apiKeyEnv }`** (bands, concurrency and timeout are
+  fixed in code) — opt-in (off) TypeSafe **Jev annotation** of FAILED assertions that
   likely *could not execute* in the evaluator's sandbox (EPERM, read-only FS, no simulator) and were
   misfiled as failures. Sends ONLY each failed assertion's holdout-redacted `#<id>: <evidence>`
   (≤1500 chars) to TypeSafe, and only when `$TYPESAFE_API_KEY` (or `apiKeyEnv`) is set. It NEVER
@@ -290,13 +290,17 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`reflect.dedupe`** — opt-in (`enabled: false`) semantic recurrence matching for the upstream
   inbox via TypeSafe Jev. **Enabling sends holdout-redacted finding text to TypeSafe.** `model` is a
   pinned ID (`jev-1.13.0`), `apiKeyEnv` NAMES the env var holding the key (default `TYPESAFE_API_KEY`;
-  never put the key in config). `same ≥ autoThreshold` (0.9) + `same_defect` auto-merges; `≥
-  suggestThreshold` (0.5) adds up to `maxSuggestions` (3) `POSSIBLE-RECURRENCE-OF:` lines;
-  `concurrency` (8) bounds requests. Unset key / judge failure / bad value → exact-only routing.
+  never put the key in config). `same ≥ 0.9` + `same_defect` auto-merges; `≥ 0.5` adds up
+  to 3 `POSSIBLE-RECURRENCE-OF:` lines; 8 concurrent requests (all fixed in code). Unset key / judge failure / bad value → exact-only routing.
 - **Removed keys (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
   `build.refute`, `build.preflightVerify`, `roles.refuter`. A config still carrying them loads; the keys
   are dropped with ONE `removed config keys ignored: …` warning naming them (never part of the trust
-  hash). Suggest deleting them; nothing else to migrate.
+  hash) — silently when the block is the template's `enabled: false`. Suggest deleting them.
+- **Retired knobs (2026-11-28)** — 28 never-tuned knobs are now fixed constants (list + values in
+  `docs/configuration.md` → Retired settings). An old config carrying one at its fixed value loads
+  silently; a different value is dropped and named in the same one warning. `sparra init` now writes
+  a minimal config (roles, verify commands, per-item budget/turns, mechanism, strictness, review,
+  autoCommit).
 - **`scriptHooks`** — user-configurable **external scripts** at harness lifecycle points
   (`onRunStart`/`onRunComplete`/`onPhaseStart`/`onPhaseEnd`/`onUnitStart`/`onUnitComplete`/
   `onDecisionParked`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks

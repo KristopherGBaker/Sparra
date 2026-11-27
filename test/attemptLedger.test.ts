@@ -187,7 +187,7 @@ describe("attemptLedger — rendering + missing-file", () => {
 // ─────────────────────── build loop: per-round records + cost + reasons (A1) ───────────────────────
 describe("cmdBuild — attempt ledger", () => {
   it("records one record per decided round with cost, seeded-token reasons, decision, score (A1)", async () => {
-    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 4, flakinessReruns: 0 });
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 4 });
     let round = 0;
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -225,7 +225,7 @@ describe("cmdBuild — attempt ledger", () => {
 
   it("budget halts: post-eval halt carries score+verdict; pre-eval halt has null eval (A3)", async () => {
     // POST-eval halt: eval runs (fail), then budget halts on the evaluate phase.
-    const post = await makeCtx({ maxBudgetUsdPerItem: 0.01, maxRoundsPerItem: 6, flakinessReruns: 0 });
+    const post = await makeCtx({ maxBudgetUsdPerItem: 0.01, maxRoundsPerItem: 6 });
     const postDeps: Partial<BuildDeps> = {
       ...baseDeps(),
       decompose: async () => oneItem,
@@ -260,7 +260,7 @@ describe("cmdBuild — attempt ledger", () => {
   });
 
   it("terminal inconclusive (all-un-run) → terminal-inconclusive with null verdict (A5)", async () => {
-    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 2, flakinessReruns: 0 });
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 2 });
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
       decompose: async () => oneItem,
@@ -277,7 +277,7 @@ describe("cmdBuild — attempt ledger", () => {
   });
 
   it("redaction: a sentinel in the RAW evaluator output never lands in the ledger (A7)", async () => {
-    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 3, flakinessReruns: 0 });
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 3 });
     // The distinctive sentinels live ONLY in raw evaluator/session output and in HOLDOUT.md — NOT in
     // the redacted Verdict fields the ledger is allowed to read. A correct redaction wall keeps both
     // out of every ledger artifact even though the fake evaluator's raw transcript carries the sentinel.
@@ -341,7 +341,7 @@ describe("sec-c: buildAttemptLedgerPath containment", () => {
 // ─────────────────────────── status surfacing (A11) ───────────────────────────
 describe("cmdStatus --attempts", () => {
   it("dumps per-round lines only with --attempts; flagless stays compact", async () => {
-    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 4, flakinessReruns: 0 });
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 4 });
     ctx.store.data.build.runId = "run-x";
     ctx.store.data.build.items = { "item-001": { status: "passed", round: 2, pivots: 0, criterionFailStreak: {}, lastScore: 90 } };
     const file = buildAttemptLedgerPath(ctx.paths, "run-x", "item-001");

@@ -361,6 +361,9 @@ function tierOf(r: MemoryRecord, item: string | undefined, query: string[]): num
   return tier;
 }
 
+/** Token budget (chars/4) for the `memory.retrieval: relevant` selection (formerly `memory.tokenBudget`). */
+export const RELEVANT_TOKEN_BUDGET = 1000;
+
 export interface SelectLearningsOptions {
   /** The item at hand — same-item records rank above unrelated ones. */
   item?: string;

@@ -44,7 +44,8 @@ export const SCRATCH_DIR_ENV = "SPARRA_SCRATCH_DIR";
 export const KEEP_SCRATCH_ENV = "SPARRA_KEEP_SCRATCH";
 /** The sub-directories every scratch root carries (TMPDIR, clang cache, SwiftPM fallback). */
 export const SCRATCH_SUBDIRS = ["tmp", "clang-module-cache", "swiftpm"] as const;
-/** Default age after which an owner-less (pre-owner-file) scratch counts as an orphan. */
+/** Age after which an owner-less (pre-owner-file) scratch counts as an orphan (formerly
+ *  `scratch.orphanAgeHours`); `sparra gc --older-than` overrides it per call. */
 export const DEFAULT_ORPHAN_AGE_HOURS = 6;
 
 export interface ScratchOwner {
@@ -449,17 +450,17 @@ export function checkDiskSpace(
 /**
  * Fire-and-forget orphan sweep at process start (CLI role-launching commands, sparra-run-mcp).
  * Off under vitest (a test run must never delete the developer's real temp folders) unless
- * `SPARRA_SCRATCH_SWEEP_IN_TESTS=1`, off when `scratch.sweepOnStart` is false or keep is on.
+ * `SPARRA_SCRATCH_SWEEP_IN_TESTS=1`, and off when `scratch.keep` (or `SPARRA_KEEP_SCRATCH=1`) is on.
  * Returns the in-flight promise (tests await it; production callers do not).
  */
 export function startupScratchSweep(
-  cfg: { sweepOnStart?: boolean; orphanAgeHours?: number; keep?: boolean } | undefined,
+  cfg: { keep?: boolean } | undefined,
   opts: ScratchScanOpts & { log?: (msg: string) => void; env?: NodeJS.ProcessEnv } = {}
 ): Promise<SweepResult> | undefined {
   const env = opts.env ?? process.env;
   if (env.VITEST && env.SPARRA_SCRATCH_SWEEP_IN_TESTS !== "1") return undefined;
-  if (cfg?.sweepOnStart === false || cfg?.keep || keepScratchFromEnv(env)) return undefined;
-  const p = sweepOrphanScratch({ ...opts, orphanAgeHours: cfg?.orphanAgeHours ?? opts.orphanAgeHours }).then((r) => {
+  if (cfg?.keep || keepScratchFromEnv(env)) return undefined;
+  const p = sweepOrphanScratch(opts).then((r) => {
     if (r.removed.length) opts.log?.(`removed ${r.removed.length} orphaned role scratch folder(s) under ${opts.baseDir ?? os.tmpdir()}`);
     return r;
   });

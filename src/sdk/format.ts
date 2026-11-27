@@ -13,8 +13,6 @@ export interface FormatOptions {
   enabled: boolean;
   /** Explicit command with an optional `{file}` placeholder. Empty → auto-detect. */
   command: string;
-  /** Auto-detect a formatter by file type when `command` is empty. */
-  autodetect: boolean;
   /** greenfield → prettier-style defaults; existing → prefer formatters named in the map. */
   mode: FormatMode;
   /** CODEBASE_MAP.md contents (existing repos), used to detect the project's formatter. */
@@ -138,7 +136,6 @@ export function chooseFormatter(filePath: string, opts: FormatOptions, deps: For
     const argv = hasPlaceholder ? parts.map((p) => p.replace("{file}", filePath)) : [...parts, filePath];
     return argv;
   }
-  if (!opts.autodetect) return null;
 
   const ext = path.extname(filePath).toLowerCase();
   const map = opts.codebaseMap;

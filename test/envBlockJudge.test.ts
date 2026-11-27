@@ -14,6 +14,8 @@ import {
   autoEnvBlockedIds,
   classifyBand,
   clipEvidence,
+  ENV_BLOCK_BANDS,
+  ENV_BLOCK_CONCURRENCY,
   MAX_EVIDENCE_CHARS,
   parseEnvBlockAnswer,
   renderEnvBlockSection,
@@ -248,16 +250,16 @@ describe("bands (A5)", () => {
     expect(classifyBand({ noul: n, choice: c, confidence: conf }, D)).toBe(band);
   });
 
-  it("honors custom thresholds from config", async () => {
+  it("annotateEnvBlock bands with the fixed ENV_BLOCK_BANDS; classifyBand honors explicit thresholds", async () => {
+    expect(ENV_BLOCK_BANDS).toEqual(D);
     process.env[KEY_ENV] = SECRET;
     const fc = fakeClient(() => answer(0.6, "environment_blocked", 0.6));
     const v = verdict({ assertions: [{ id: 1, pass: false, evidence: EPERM }], unrunAssertionIds: [] });
     const strict = await annotateEnvBlock(v, cfg(), { clientFactory: fc.factory });
     expect(ids({ ...v, envBlock: strict })).toEqual(["1:suspect"]);
-    const loose = await annotateEnvBlock(v, cfg({ autoNoul: 0.6, autoConfidence: 0.6, suspectNoul: 0.1 }), { clientFactory: fc.factory });
-    expect(ids({ ...v, envBlock: loose })).toEqual(["1:auto"]);
-    const off = await annotateEnvBlock(v, cfg({ suspectNoul: 0.7, autoNoul: 0.9 }), { clientFactory: fc.factory });
-    expect(off!.assertions).toEqual([]);
+    const a = { noul: 0.6, choice: "environment_blocked", confidence: 0.6 };
+    expect(classifyBand(a, { autoNoul: 0.6, autoConfidence: 0.6, suspectNoul: 0.1 })).toBe("auto");
+    expect(classifyBand(a, { suspectNoul: 0.7, autoNoul: 0.9, autoConfidence: 0.8 })).toBeUndefined();
   });
 
   it("records noul/choice/confidence and only the flagged assertions", async () => {
@@ -386,7 +388,7 @@ describe("validation + failure modes (A6)", () => {
     }
   });
 
-  it("respects the configured concurrency bound", async () => {
+  it("respects the fixed concurrency bound (ENV_BLOCK_CONCURRENCY)", async () => {
     process.env[KEY_ENV] = SECRET;
     let active = 0;
     let peak = 0;
@@ -398,9 +400,9 @@ describe("validation + failure modes (A6)", () => {
       return NOT_ENV;
     });
     const many = verdict({ assertions: Array.from({ length: 7 }, (_, i) => ({ id: i + 1, pass: false, evidence: "e" })), unrunAssertionIds: [] });
-    await annotateEnvBlock(many, cfg({ concurrency: 2 }), { clientFactory: fc.factory });
+    await annotateEnvBlock(many, cfg(), { clientFactory: fc.factory });
     expect(fc.calls).toHaveLength(7);
-    expect(peak).toBe(2);
+    expect(peak).toBe(ENV_BLOCK_CONCURRENCY);
   });
 });
 
@@ -442,14 +444,14 @@ describe("key handling + gating (A11)", () => {
 });
 
 describe("one warn per verdict, whatever the combination of causes", () => {
-  const badCfg = () => cfg({ autoNoul: 1.5 as never });
+  const badCfg = () => cfg({ model: "" });
 
   it("invalid config + unset key → ONE warn naming both causes, zero constructions", async () => {
     delete process.env[KEY_ENV];
     const fc = fakeClient(() => AUTO);
     expect(await annotateEnvBlock(verdict(), badCfg(), { clientFactory: fc.factory })).toBeUndefined();
     expect(envBlockWarns()).toHaveLength(1);
-    expect(envBlockWarns()[0]).toContain("autoNoul");
+    expect(envBlockWarns()[0]).toContain("invalid model");
     expect(envBlockWarns()[0]).toContain(`$${KEY_ENV}`);
     expect(warns()).toHaveLength(1);
     expect(fc.inits).toHaveLength(0);
@@ -463,7 +465,7 @@ describe("one warn per verdict, whatever the combination of causes", () => {
     const out = await annotateEnvBlock(verdict(), badCfg(), { clientFactory: fc.factory });
     expect(out).toMatchObject({ error: "request-failed" });
     expect(warns()).toHaveLength(1);
-    expect(envBlockWarns()[0]).toContain("autoNoul");
+    expect(envBlockWarns()[0]).toContain("invalid model");
     expect(envBlockWarns()[0]).toContain("request-failed");
   });
 
@@ -500,7 +502,7 @@ describe("one warn per verdict, whatever the combination of causes", () => {
     const out = await annotateEnvBlock(verdict(), badCfg(), { clientFactory: fc.factory });
     expect(out?.error).toBeUndefined();
     expect(warns()).toHaveLength(1);
-    expect(envBlockWarns()[0]).toContain("autoNoul");
+    expect(envBlockWarns()[0]).toContain("invalid model");
   });
 
   it("several request errors in one verdict still warn once", async () => {

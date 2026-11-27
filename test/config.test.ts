@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import YAML from "yaml";
 
 // The logger is a no-op under vitest; replace `warn` with a spy so the normalization warns can be counted.
 vi.mock("../src/util/log.ts", async (importOriginal) => ({
@@ -85,10 +86,9 @@ describe("build.distillTechnique knob", () => {
   });
 });
 
-describe("memory.retrieval / memory.tokenBudget knobs", () => {
-  it("default to 'recent' and a positive token budget", () => {
-    expect(defaultConfig().memory.retrieval).toBe("recent");
-    expect(defaultConfig().memory.tokenBudget).toBeGreaterThan(0);
+describe("memory.retrieval knob", () => {
+  it("defaults to 'recent'", () => {
+    expect(defaultConfig().memory).toEqual({ retrieval: "recent" });
     vi.mocked(warn).mockClear();
     expect(normalizeMemoryConfig(undefined)).toEqual(defaultConfig().memory);
     expect(vi.mocked(warn)).not.toHaveBeenCalled();
@@ -96,22 +96,20 @@ describe("memory.retrieval / memory.tokenBudget knobs", () => {
 
   it("valid values pass through with no warn; loadConfig parses them", async () => {
     vi.mocked(warn).mockClear();
-    expect(normalizeMemoryConfig({ retrieval: "relevant", tokenBudget: 250 })).toEqual({ retrieval: "relevant", tokenBudget: 250 });
+    expect(normalizeMemoryConfig({ retrieval: "relevant" })).toEqual({ retrieval: "relevant" });
     expect(vi.mocked(warn)).not.toHaveBeenCalled();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
     const paths = new Paths(dir);
     await paths.ensureScaffold();
     fs.writeFileSync(paths.config, "memory:\n  retrieval: relevant\n");
     const cfg = await loadConfig(paths);
-    expect(cfg.memory).toEqual({ retrieval: "relevant", tokenBudget: defaultConfig().memory.tokenBudget });
+    expect(cfg.memory).toEqual({ retrieval: "relevant" });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it.each([
     ["retrieval: 'bogus'", { retrieval: "bogus" }, "retrieval"],
-    ["tokenBudget: -5", { tokenBudget: -5 }, "tokenBudget"],
-    ["tokenBudget: 0", { tokenBudget: 0 }, "tokenBudget"],
-    ["tokenBudget: '100'", { tokenBudget: "100" }, "tokenBudget"],
+    ["retrieval: 3", { retrieval: 3 }, "retrieval"],
   ])("invalid %s → default for it, exactly one warn naming it", (_n, bad, key) => {
     vi.mocked(warn).mockClear();
     const out = normalizeMemoryConfig(bad as never);
@@ -120,38 +118,44 @@ describe("memory.retrieval / memory.tokenBudget knobs", () => {
     expect(String(vi.mocked(warn).mock.calls[0]![0])).toContain(key);
   });
 
-  it("both invalid → both defaults, still ONE warn; build.distillTechnique parsing unchanged", () => {
-    vi.mocked(warn).mockClear();
-    expect(normalizeMemoryConfig({ retrieval: "bogus", tokenBudget: -5 } as never)).toEqual(defaultConfig().memory);
-    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
+  it("build.distillTechnique parsing unchanged alongside memory", () => {
     const merged = deepMerge<SparraConfig>(defaultConfig(), { memory: { retrieval: "relevant" }, build: { distillTechnique: true } });
     expect(merged.build.distillTechnique).toBe(true);
-    expect(merged.memory.tokenBudget).toBe(defaultConfig().memory.tokenBudget);
+    expect(merged.memory.retrieval).toBe("relevant");
   });
 });
 
-describe("exercise.ios.visual knob", () => {
-  it("defaults to true", () => {
-    expect(defaultConfig().exercise.ios.visual).toBe(true);
-  });
-
-  it("a partial YAML override to false keeps sibling ios.* knobs", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { exercise: { ios: { visual: false } } });
-    expect(merged.exercise.ios.visual).toBe(false);
-    expect(merged.exercise.ios.cli).toBe("xcodebuildmcp"); // sibling ios.* knob survives the partial merge
-    expect(merged.exercise.ios.platform).toBe("ios");
-    expect(merged.exercise.mechanism).toBe("cli"); // sibling exercise.* knob survives
-  });
-
-  it("appears in the seeded config output (writeDefaultConfig YAML)", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
-    const paths = new Paths(dir);
-    await paths.ensureScaffold();
-    await writeDefaultConfig(paths, "existing");
-    const yaml = fs.readFileSync(paths.config, "utf8");
-    expect(yaml).toMatch(/visual: true/);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+describe("minimal sparra init config (simp-g1)", () => {
+  for (const [mode, strictness] of [["greenfield", "free"], ["existing", "moderate"]] as const) {
+    for (const docsDir of ["", "docs"]) {
+      it(`${mode}${docsDir ? " + docsDir" : ""}: only the editable sections, loading to defaultConfig() + deviation/docsDir`, async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
+        const paths = new Paths(dir);
+        await paths.ensureScaffold();
+        await writeDefaultConfig(paths, mode, docsDir);
+        const text = fs.readFileSync(paths.config, "utf8");
+        expect(text).toMatch(/^# .*\n# Every other knob has a default; see docs\/configuration\.md/);
+        const raw = YAML.parse(text);
+        const def = defaultConfig();
+        expect(Object.keys(raw).sort()).toEqual(
+          ["roles", "build", "exercise", "deviation", "review", "git", ...(docsDir ? ["docsDir"] : [])].sort()
+        );
+        expect(raw.roles).toEqual(def.roles);
+        expect(Object.keys(raw.build).sort()).toEqual(["maxBudgetUsdPerItem", "maxTurnsPerSession", "verifyCommands"]);
+        expect(raw.exercise).toEqual({ mechanism: def.exercise.mechanism });
+        expect(raw.deviation).toEqual({ strictness });
+        expect(raw.review).toEqual({ enabled: def.review.enabled });
+        expect(raw.git).toEqual({ autoCommit: def.git.autoCommit });
+        vi.mocked(warn).mockClear();
+        const want = defaultConfig();
+        want.deviation.strictness = strictness;
+        want.docsDir = docsDir;
+        expect(await loadConfig(paths)).toEqual(want);
+        expect(vi.mocked(warn)).not.toHaveBeenCalled();
+        fs.rmSync(dir, { recursive: true, force: true });
+      });
+    }
+  }
 });
 
 describe("git.provisionDeps knob", () => {
@@ -191,19 +195,6 @@ describe("build.verifyCommands knob", () => {
   });
 });
 
-describe("build.zeroCostTokenCap knob", () => {
-  it("defaults to 0 (off)", () => {
-    expect(defaultConfig().build.zeroCostTokenCap).toBe(0);
-  });
-
-  it("a partial YAML override preserves sibling build knobs", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { zeroCostTokenCap: 750_000 } });
-    expect(merged.build.zeroCostTokenCap).toBe(750_000);
-    expect(merged.build.maxTokensPerItem).toBe(defaultConfig().build.maxTokensPerItem);
-    expect(merged.build.maxBudgetUsdPerItem).toBe(defaultConfig().build.maxBudgetUsdPerItem);
-  });
-});
-
 describe("run-level budget knobs (maxBudgetUsdPerRun / maxWallClockMinutesPer{Item,Run})", () => {
   it("default to 0 (off)", () => {
     const b = defaultConfig().build;
@@ -229,51 +220,6 @@ describe("run-level budget knobs (maxBudgetUsdPerRun / maxWallClockMinutesPer{It
   });
 });
 
-describe("build.assertionEscalateAfter knob (U2)", () => {
-  it("defaults to 2", () => {
-    expect(defaultConfig().build.assertionEscalateAfter).toBe(2);
-  });
-
-  it("a YAML override (including 0 = disabled) is parsed and respected, siblings preserved", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
-    const paths = new Paths(dir);
-    await paths.ensureScaffold();
-    fs.writeFileSync(paths.config, "build:\n  assertionEscalateAfter: 0\n");
-    const cfg = await loadConfig(paths);
-    expect(cfg.build.assertionEscalateAfter).toBe(0);
-    expect(cfg.build.maxRoundsPerItem).toBe(defaultConfig().build.maxRoundsPerItem);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("a partial YAML override preserves sibling build knobs (deepMerge)", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { build: { assertionEscalateAfter: 4 } });
-    expect(merged.build.assertionEscalateAfter).toBe(4);
-    expect(merged.build.escalateAfterRounds).toBe(defaultConfig().build.escalateAfterRounds);
-    expect(merged.build.verifyCommands).toEqual(defaultConfig().build.verifyCommands);
-  });
-});
-
-describe("rubric.anchorFunctionality knob (Q4)", () => {
-  it("defaults to true", () => {
-    expect(defaultConfig().rubric.anchorFunctionality).toBe(true);
-  });
-
-  it("appears in the seeded config output (writeDefaultConfig YAML)", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
-    const paths = new Paths(dir);
-    await paths.ensureScaffold();
-    await writeDefaultConfig(paths, "existing");
-    const yaml = fs.readFileSync(paths.config, "utf8");
-    expect(yaml).toContain("anchorFunctionality: true");
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("a YAML override of false merges over the default, rubric siblings preserved", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { rubric: { anchorFunctionality: false } });
-    expect(merged.rubric.anchorFunctionality).toBe(false);
-    expect(merged.rubric.passThreshold).toBe(defaultConfig().rubric.passThreshold); // sibling survives
-  });
-});
 
 describe("evaluator.envBlockJudge (Jev env-blocked annotation)", () => {
   it("defaults equal the documented block, and are opt-in", () => {
@@ -281,39 +227,26 @@ describe("evaluator.envBlockJudge (Jev env-blocked annotation)", () => {
       enabled: false,
       model: "jev-1.13.0",
       apiKeyEnv: "TYPESAFE_API_KEY",
-      autoNoul: 0.8,
-      autoConfidence: 0.8,
-      suspectNoul: 0.5,
-      concurrency: 4,
-      timeoutMs: 8000,
     });
   });
 
   it("a config without it deep-merges to the defaults; a partial block merges over them (secondOpinion sibling kept)", () => {
     const merged = deepMerge<SparraConfig>(defaultConfig(), { evaluator: { secondOpinion: { enabled: true } } });
     expect(merged.evaluator.envBlockJudge).toEqual(defaultConfig().evaluator.envBlockJudge);
-    const partial = deepMerge<SparraConfig>(defaultConfig(), { evaluator: { envBlockJudge: { enabled: true, autoNoul: 0.9 } } });
-    expect(partial.evaluator.envBlockJudge).toEqual({ ...defaultConfig().evaluator.envBlockJudge, enabled: true, autoNoul: 0.9 });
+    const partial = deepMerge<SparraConfig>(defaultConfig(), { evaluator: { envBlockJudge: { enabled: true, model: "jev-2" } } });
+    expect(partial.evaluator.envBlockJudge).toEqual({ ...defaultConfig().evaluator.envBlockJudge, enabled: true, model: "jev-2" });
     expect(partial.evaluator.secondOpinion.enabled).toBe(false);
   });
 
   it("normalize: valid values pass through with no warn", () => {
     vi.mocked(warn).mockClear();
-    const good = { enabled: true, model: "jev-x", apiKeyEnv: "K", autoNoul: 0.9, autoConfidence: 0.7, suspectNoul: 0.9, concurrency: 2, timeoutMs: 100 };
+    const good = { enabled: true, model: "jev-x", apiKeyEnv: "K" };
     expect(normalizeEnvBlockJudgeConfig(good)).toEqual(good);
     expect(normalizeEnvBlockJudgeConfig(undefined)).toEqual(defaultConfig().evaluator.envBlockJudge);
     expect(vi.mocked(warn)).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["autoNoul: 1.5", { autoNoul: 1.5 }],
-    ["autoNoul: NaN", { autoNoul: Number.NaN }],
-    ["autoConfidence: -0.1", { autoConfidence: -0.1 }],
-    ["suspectNoul: '0.5'", { suspectNoul: "0.5" }],
-    ["concurrency: 0", { concurrency: 0 }],
-    ["concurrency: 1.5", { concurrency: 1.5 }],
-    ["timeoutMs: -1", { timeoutMs: -1 }],
-    ["timeoutMs: '5'", { timeoutMs: "5" }],
     ["model: ''", { model: "" }],
     ["apiKeyEnv: 7", { apiKeyEnv: 7 }],
   ])("normalize: invalid %s → default for it, exactly one warn", (_n, bad) => {
@@ -341,19 +274,11 @@ describe("evaluator.envBlockJudge (Jev env-blocked annotation)", () => {
     expect(vi.mocked(warn)).not.toHaveBeenCalled();
   });
 
-  it("normalize: suspectNoul above autoNoul falls back to BOTH defaults with one warn", () => {
-    vi.mocked(warn).mockClear();
-    const out = normalizeEnvBlockJudgeConfig({ suspectNoul: 0.95, autoNoul: 0.6 });
-    expect(out.suspectNoul).toBe(0.5);
-    expect(out.autoNoul).toBe(0.8);
-    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
-  });
-
   it("normalize: several invalid values still produce ONE warn naming them", () => {
     vi.mocked(warn).mockClear();
-    const out = normalizeEnvBlockJudgeConfig({ autoNoul: 1.5, concurrency: 0, timeoutMs: 0 } as never);
+    const out = normalizeEnvBlockJudgeConfig({ model: "", apiKeyEnv: 7 } as never);
     expect(out).toEqual(defaultConfig().evaluator.envBlockJudge);
     expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
-    expect(String(vi.mocked(warn).mock.calls[0]![0])).toMatch(/autoNoul.*concurrency.*timeoutMs/);
+    expect(String(vi.mocked(warn).mock.calls[0]![0])).toMatch(/model.*apiKeyEnv/);
   });
 });

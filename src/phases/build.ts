@@ -18,7 +18,13 @@ import { evaluateItem, readPriorRetirements } from "../build/evaluate.ts";
 import { reviewItem } from "../build/review.ts";
 import type { ReviewOutput } from "../build/review.ts";
 import type { Deviation } from "../build/generate.ts";
-import { updateStreaksAndDecide, updateAssertionStreaks, assertionsToEscalate } from "../build/pivot.ts";
+import {
+  updateStreaksAndDecide,
+  updateAssertionStreaks,
+  assertionsToEscalate,
+  ASSERTION_ESCALATE_AFTER,
+  PIVOT_THRESHOLD,
+} from "../build/pivot.ts";
 import { maybeResetWorkspace } from "../build/reset.ts";
 import { snapshotRound, restoreSnapshot, pruneSnapshotRefs, type SnapshotResult } from "../build/snapshot.ts";
 import { roundOutcomeFromVerdict, selectBestRound } from "../build/bestRound.ts";
@@ -30,12 +36,11 @@ import {
   tokensExceeded,
   remainingBudget,
   costUsdOrZero,
-  zeroCostTokenFallbackExceeded,
   runBudgetExceeded,
   runSpendUsd,
   wallClockExceeded,
 } from "../build/budget.ts";
-import { waitForLimit } from "../build/autoRestart.ts";
+import { waitForLimit, AUTO_RESTART_MAX_RESTARTS, AUTO_RESTART_POLL_SEC } from "../build/autoRestart.ts";
 import { recordDeviations, reconcilePlan } from "../build/reconcile.ts";
 import { measureAcceptedItem, renderMeasureLearning } from "../build/measure.ts";
 import { diffClaims, renderClaimGap } from "../build/claims.ts";
@@ -64,6 +69,7 @@ import {
   hasLearning,
   hasTechniqueNote,
   distillTechnique,
+  RELEVANT_TOKEN_BUDGET,
   type Learning,
 } from "../memory.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
@@ -115,6 +121,10 @@ export interface BuildDeps {
    *  tests so they never sleep). The provider-limit windows keep their own `Date.now()`. */
   now: () => number;
 }
+
+/** Flakiness rerun gate: how many times a PASSING round's contract verify commands are re-run
+ *  (formerly `build.flakinessReruns`). */
+const FLAKINESS_RERUNS = 2;
 
 const defaultDeps: BuildDeps = {
   ensureAutoProbed,
@@ -345,23 +355,11 @@ export async function cmdBuild(
   let totalCost = 0;
   const cap = ctx.config.build.maxBudgetUsdPerItem; // 0 = unlimited (opt-out)
   const tokenCap = ctx.config.build.maxTokensPerItem; // 0 = unlimited (opt-out)
-  const zeroCostTokenCap = ctx.config.build.zeroCostTokenCap; // 0 = unlimited (opt-out)
-  const overZeroCostFallback = (s: ItemState) =>
-    zeroCostTokenFallbackExceeded({
-      usdCap: cap,
-      explicitTokenCap: tokenCap,
-      zeroCostTokenCap,
-      spentUsd: s.costUsd ?? 0,
-      usedTokens: s.tokensUsed ?? 0,
-    });
-  const overBudget = (s: ItemState) => budgetExceeded(cap, s.costUsd ?? 0) || tokensExceeded(tokenCap, s.tokensUsed ?? 0) || overZeroCostFallback(s);
+  const overBudget = (s: ItemState) => budgetExceeded(cap, s.costUsd ?? 0) || tokensExceeded(tokenCap, s.tokensUsed ?? 0);
   const stamp = () => new Date().toISOString();
   const memoryCfg = normalizeMemoryConfig(ctx.config.memory);
-  const effectiveTokenCapName = (): string => {
-    if (tokenCap > 0) return `build.maxTokensPerItem (${tokenCap} tokens)`;
-    if (zeroCostTokenCap > 0) return `build.zeroCostTokenCap (${zeroCostTokenCap} tokens)`;
-    return "no token cap (build.maxTokensPerItem=0, build.zeroCostTokenCap=0)";
-  };
+  const effectiveTokenCapName = (): string =>
+    tokenCap > 0 ? `build.maxTokensPerItem (${tokenCap} tokens)` : "no token cap (build.maxTokensPerItem=0)";
   // ── Run-level + wall-clock caps. ONE check = the per-item USD/token guard ∪ item wall-clock ∪ run
   // USD ∪ run wall-clock (priority in that order for the halt reason). Every knob 0 = off. The run
   // spend is summed from PERSISTED item costs, so a resumed runId counts its prior spend. ──
@@ -400,12 +398,6 @@ export async function cmdBuild(
     // The per-item USD/token guard (which one bound, in priority order).
     if (tokensExceeded(tokenCap, s.tokensUsed ?? 0)) {
       return { which: `${s.tokensUsed} tokens ≥ cap ${tokenCap}`, capDesc: `build.maxTokensPerItem ${tokenCap}` };
-    }
-    if (overZeroCostFallback(s)) {
-      return {
-        which: `${s.tokensUsed} tokens ≥ build.zeroCostTokenCap ${zeroCostTokenCap} (USD cap ineffective: zero/unknown reported cost)`,
-        capDesc: `build.zeroCostTokenCap ${zeroCostTokenCap}`,
-      };
     }
     return { which: `$${(s.costUsd ?? 0).toFixed(3)} ≥ cap $${cap}`, capDesc: `build.maxBudgetUsdPerItem $${cap.toFixed(2)}` };
   };
@@ -890,7 +882,7 @@ export async function cmdBuild(
   ): Promise<"none" | "retry" | "halt"> => {
     if (!hit || !ar.enabled) return "none";
     const key = backendKey(roleUsed);
-    const until = hit.resetAt ?? Date.now() + ar.pollSec * 1000;
+    const until = hit.resetAt ?? Date.now() + AUTO_RESTART_POLL_SEC * 1000;
     // An auth failure is not a limit WINDOW and never a reason to switch backends (an expired login
     // doesn't fix itself; a fallback model would hide it). So the backend isn't marked limited —
     // which would make `pickRole` choose the fallback next round — and only the same-backend
@@ -910,15 +902,15 @@ export async function cmdBuild(
       await ctx.store.save();
       return "retry";
     }
-    // No fallback available → wait for the window to reopen (bounded by maxRestarts).
-    if (restarts >= ar.maxRestarts) {
-      warn(`${label}: ${key} ${hit.kind} limit and maxRestarts (${ar.maxRestarts}) reached — stopping. Re-run \`sparra build\` to resume.`);
+    // No fallback available → wait for the window to reopen (bounded by AUTO_RESTART_MAX_RESTARTS).
+    if (restarts >= AUTO_RESTART_MAX_RESTARTS) {
+      warn(`${label}: ${key} ${hit.kind} limit and the wait limit (${AUTO_RESTART_MAX_RESTARTS}) reached — stopping. Re-run \`sparra build\` to resume.`);
       return "halt";
     }
     b.build.restarts = ++restarts;
     b.build.waitingUntil = until;
     await ctx.store.save(); // checkpoint BEFORE sleeping: a kill mid-wait still resumes from disk
-    await d.waitForLimit(hit, ar, (m) => detail(m));
+    await d.waitForLimit(hit, (m) => detail(m));
     limitedUntil.delete(key); // window assumed reopened after the wait
     b.build.waitingUntil = undefined;
     persistLimits();
@@ -1044,7 +1036,7 @@ export async function cmdBuild(
     const priorLearnings =
       memoryCfg.retrieval === "relevant"
         ? renderLearnings(
-            selectLearnings(await d.readRecords(ctx.paths), { item: item.id, paths: item.relevantPaths, tokenBudget: memoryCfg.tokenBudget })
+            selectLearnings(await d.readRecords(ctx.paths), { item: item.id, paths: item.relevantPaths, tokenBudget: RELEVANT_TOKEN_BUDGET })
           )
         : await d.readMemory(ctx.paths);
 
@@ -1333,7 +1325,6 @@ export async function cmdBuild(
             persistedWorkspaceDir: b.build.workspaceDir,
             recordedBranch: b.build.branch,
             branchPrefix: ctx.config.git.branchPrefix, // ownership gate: never reset a non-Sparra branch
-            resetWorkspaceEnabled: ctx.config.pivot.resetWorkspace,
             autoCommit: ctx.config.git.autoCommit,
           });
         } catch (e) {
@@ -1546,29 +1537,25 @@ export async function cmdBuild(
       }
 
       if (ev.verdict.verdict === "pass") {
-        // Flakiness RERUN gate (no model): re-run the contract's verify commands K times. ANY
-        // non-ok result prevents a clean pass — mixed exits = FLAKY, deterministic nonzero =
-        // failing-as-shipped, UNSAFE (safety rules rejected it, never ran — the contracted
-        // command can never be witnessed exiting 0) — demoted with the command + output as
-        // blocking feedback.
-        const reruns = ctx.config.build.flakinessReruns;
-        const rerunBad =
-          reruns > 0
-            ? (
-                await rerunVerifyCommands(
-                  workspaceDir,
-                  extractVerifyCommands(contract.text),
-                  reruns,
-                  d.execVerifyCommand,
-                  ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist
-                  mergedBuildEnv(ctx.config),
-                  // Opt-in concurrent-load pass — surfaces a suite that only times out under machine
-                  // load. No-op unless build.flakinessLoadRerun is on (default off keeps CI unaffected).
-                  { enabled: ctx.config.build.flakinessLoadRerun }
-                )
-              ).filter((r) => r.status !== "ok")
-            : [];
-        if (reruns > 0 && (await checkCaps("rerun-gate"))) break; // the reruns' wall time counts
+        // Flakiness RERUN gate (no model): re-run the contract's verify commands
+        // FLAKINESS_RERUNS times. ANY non-ok result prevents a clean pass — mixed exits = FLAKY,
+        // deterministic nonzero = failing-as-shipped, UNSAFE (safety rules rejected it, never ran —
+        // the contracted command can never be witnessed exiting 0) — demoted with the command +
+        // output as blocking feedback.
+        const rerunBad = (
+          await rerunVerifyCommands(
+            workspaceDir,
+            extractVerifyCommands(contract.text),
+            FLAKINESS_RERUNS,
+            d.execVerifyCommand,
+            ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist
+            mergedBuildEnv(ctx.config),
+            // Opt-in concurrent-load pass — surfaces a suite that only times out under machine
+            // load. No-op unless build.flakinessLoadRerun is on (default off keeps CI unaffected).
+            { enabled: ctx.config.build.flakinessLoadRerun }
+          )
+        ).filter((r) => r.status !== "ok");
+        if (await checkCaps("rerun-gate")) break; // the reruns' wall time counts
         if (rerunBad.length) {
           const holdout = await readHoldout(ctx);
           const describe = (r: (typeof rerunBad)[number]) =>
@@ -1580,7 +1567,7 @@ export async function cmdBuild(
           const lines = rerunBad.map(
             (r) => `- \`${r.command}\` is ${describe(r)}${r.exitCodes.length ? ` [exits: ${r.exitCodes.join(", ")}]` : ""}\n${r.detail}`
           );
-          warn(`${item.id}: pass demoted by the rerun gate — ${rerunBad.length} verify command(s) did not stay green over ${reruns} rerun(s).`);
+          warn(`${item.id}: pass demoted by the rerun gate — ${rerunBad.length} verify command(s) did not stay green over ${FLAKINESS_RERUNS} rerun(s).`);
           noteFailedRound();
           await appendItemLearning(st, item, {
             item: item.id,
@@ -1598,7 +1585,7 @@ export async function cmdBuild(
           );
           // Blocking feedback through the existing (holdout-redacted) feedback path.
           feedback = redactHoldout(
-            `Your implementation passed the evaluator, but the HARNESS RERUN GATE demoted it: the contract's verify commands must be harness-runnable and exit 0 on EVERY rerun (${reruns}×). Fix the flakiness/failure/unsafe command — rerun-to-green does not pass:\n${lines.join("\n")}`,
+            `Your implementation passed the evaluator, but the HARNESS RERUN GATE demoted it: the contract's verify commands must be harness-runnable and exit 0 on EVERY rerun (${FLAKINESS_RERUNS}×). Fix the flakiness/failure/unsafe command — rerun-to-green does not pass:\n${lines.join("\n")}`,
             holdout
           );
           fresh = false;
@@ -1855,14 +1842,14 @@ export async function cmdBuild(
         fresh = true;
         feedback = renderPivotFeedback(ev.verdict, {
           criterion: decision.criterion ?? "(criterion)",
-          threshold: ctx.config.pivot.threshold,
+          threshold: PIVOT_THRESHOLD,
           rounds: ctx.config.pivot.N,
         });
         warn(`${item.id}: GAN pivot on "${decision.criterion}" → restarting from scratch (pivot #${st.pivots}).`);
         await appendItemLearning(st, item, {
           item: item.id,
           kind: "pivot",
-          detail: `criterion "${decision.criterion}" stayed <${ctx.config.pivot.threshold} for ${ctx.config.pivot.N} rounds → rebuilt from scratch (pivot #${st.pivots}). Blocking: ${(ev.verdict.blocking.join("; ") || ev.verdict.notes || "n/a").slice(0, 200)}`,
+          detail: `criterion "${decision.criterion}" stayed <${PIVOT_THRESHOLD} for ${ctx.config.pivot.N} rounds → rebuilt from scratch (pivot #${st.pivots}). Blocking: ${(ev.verdict.blocking.join("; ") || ev.verdict.notes || "n/a").slice(0, 200)}`,
           at: stamp(),
         });
       } else {
@@ -1873,12 +1860,12 @@ export async function cmdBuild(
           `patch: ${ev.verdict.blocking.slice(0, 3).join("; ") || ev.verdict.notes}`,
         );
         // Escalation register (between patch and pivot): assertions that have failed the SAME check
-        // for `build.assertionEscalateAfter` consecutive rounds get UNCAPPED evidence + a
+        // for `ASSERTION_ESCALATE_AFTER` consecutive rounds get UNCAPPED evidence + a
         // diagnose-first instruction naming them, so a thrashing generator stops patching symptoms.
-        const escalateIds = assertionsToEscalate(st.assertionFailStreak ?? {}, ev.verdict, ctx.config.build.assertionEscalateAfter);
+        const escalateIds = assertionsToEscalate(st.assertionFailStreak ?? {}, ev.verdict, ASSERTION_ESCALATE_AFTER);
         feedback = renderPatchFeedback(ev.verdict, escalateIds.length ? { escalateAssertionIds: escalateIds } : {});
         if (escalateIds.length) {
-          detail(`${item.id}: escalating assertion(s) ${escalateIds.map((i) => `#${i}`).join(", ")} (streak ≥ ${ctx.config.build.assertionEscalateAfter}) for round ${st.round + 1}.`);
+          detail(`${item.id}: escalating assertion(s) ${escalateIds.map((i) => `#${i}`).join(", ")} (streak ≥ ${ASSERTION_ESCALATE_AFTER}) for round ${st.round + 1}.`);
         } else {
           detail(`${item.id}: patching for round ${st.round + 1}.`);
         }
@@ -2065,7 +2052,7 @@ export async function cmdBuild(
   // the work is resumable. State (including the mid-flight item and limit windows) is on disk.
   if (stopRun) {
     banner("BUILD PAUSED — provider limit");
-    warn(`Paused after ${restarts} auto-restart wait(s) (maxRestarts ${ar.maxRestarts}). State is saved; re-run \`sparra build\` to resume from where it stopped.`);
+    warn(`Paused after ${restarts} auto-restart wait(s) (limit ${AUTO_RESTART_MAX_RESTARTS}). State is saved; re-run \`sparra build\` to resume from where it stopped.`);
     return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
   }
 

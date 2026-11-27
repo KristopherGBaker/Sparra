@@ -134,7 +134,6 @@ export function rubricText(ctx: Ctx): string {
 
 /** List calibration reference files (good vs slop) so the evaluator anchors its taste. */
 export function calibrationText(ctx: Ctx): string {
-  if (!ctx.config.rubric.useCalibration) return "";
   const goodDir = path.join(ctx.paths.calibration, "good");
   const slopDir = path.join(ctx.paths.calibration, "slop");
   const ls = (d: string) => {

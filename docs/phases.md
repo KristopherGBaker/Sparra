@@ -156,7 +156,7 @@ sparra worktree prune --merged [--into <ref>] [--yes]
 ```
 
 - **`gc`** lists every role scratch folder (`sprj-*` in the temp dir) with its state — `live`
-  (owner pid running), `orphan` (owner gone, or owner-less and idle ≥ `scratch.orphanAgeHours` /
+  (owner pid running), `orphan` (owner gone, or owner-less and idle ≥ 6h (fixed) or
   `--older-than`), `recent`, `foreign` — and size, and with `--yes` deletes the orphans. A live run's
   folder is never touched, and neither is a `foreign` one: only a real directory (not a symlink)
   owned by the current uid, with a regular own-uid owner file (if any), can be an orphan. Scratch is

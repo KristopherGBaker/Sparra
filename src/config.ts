@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import YAML from "yaml";
 import { readText, writeText, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
@@ -210,45 +211,17 @@ export interface SparraConfig {
     weights: { design: number; originality: number; craft: number; functionality: number };
     /** 0..100. An item round must reach this weighted score to pass. */
     passThreshold: number;
-    /** Use calibration/ good-vs-slop references to anchor taste. */
-    useCalibration: boolean;
-    /** Cap the functionality score at round(100 × passed/total) when any contract assertion
-     *  FAILED — a conservative ceiling only (never a boost), so functionality can't contradict
-     *  the assertion outcomes. No assertions listed → no cap. */
-    anchorFunctionality: boolean;
   };
 
   pivot: {
-    /** Discard & restart an item from scratch if it stays below `threshold` on the
-     *  SAME criterion for `N` consecutive rounds (GAN-style). */
+    /** Discard & restart an item from scratch if it stays below `PIVOT_THRESHOLD`
+     *  (src/build/pivot.ts) on the SAME criterion for `N` consecutive rounds (GAN-style). */
     N: number;
-    threshold: number;
-    /**
-     * On a pivot, also RESET the workspace to the item-start state (revert tracked changes +
-     * remove non-ignored untracked files; gitignored scratch survives — `clean` without `-x`)
-     * so the fresh generator can't re-anchor on the failed attempt's files. Default true, but
-     * INERT unless an exact Sparra-owned anchor holds at reset time: `git.autoCommit` on
-     * (HEAD == item-start), a recorded Sparra branch, and the workspace's live git state
-     * matching it (see src/build/reset.ts). In-place runs never reset.
-     */
-    resetWorkspace: boolean;
   };
 
   contract: {
-    /** Force this many concrete, individually-checkable assertions. */
-    assertionMin: number;
-    assertionMax: number;
     /** Max gen↔eval ping-pong rounds before forcing convergence. */
     maxNegotiationRounds: number;
-    /**
-     * Harness verify-PROBE (no model): on CONTRACT: AGREED, dry-run each command in the
-     * contract's "I will verify by" section (safe executor, cwd=workspace). A USAGE error
-     * (command not found / unknown flag / usage text) or an UNSAFE command (rejected by the
-     * safety rules — the harness can never run it) bounces the contract back into
-     * negotiation with the probe output; an expected BEHAVIORAL failure (artifact not built
-     * yet) does not. Default true; false skips the probe.
-     */
-    probeVerifyCommands: boolean;
   };
 
   build: {
@@ -273,16 +246,6 @@ export interface SparraConfig {
      */
     escalateAfterRounds: number;
     /**
-     * Per-ASSERTION escalation threshold (K). Once the SAME contract assertion FAILS this many
-     * consecutive evaluated rounds, its next patch feedback ESCALATES: the harness uncaps that
-     * assertion's evidence (no per-assertion cap) and prepends a diagnose-first instruction naming
-     * the id ("state the root cause of #N before editing"). Other assertions stay capped. A register
-     * between a plain patch and a full GAN pivot — it does not touch the pivot/blocked/un-run/review
-     * branches. Blocked and all-un-run rounds don't advance assertion streaks; a pivot resets them.
-     * Default 2; 0 disables escalation (feedback stays the normal patch feedback).
-     */
-    assertionEscalateAfter: number;
-    /**
      * Per-item cumulative USD budget guard. The loop "starts closed": when an
      * item's accumulated cost crosses this cap it halts as BUDGET_EXCEEDED and — unless a
      * run cap (`maxBudgetUsdPerRun` / `maxWallClockMinutesPerRun`) tripped at the same
@@ -299,11 +262,6 @@ export interface SparraConfig {
      * USD cap: crossing it halts the item as BUDGET_EXCEEDED. 0 = no cap.
      */
     maxTokensPerItem: number;
-    /**
-     * Fallback TOKEN ceiling used only when the USD cap is active, reported cost stays
-     * zero/unknown, and `maxTokensPerItem` is off. Same convention: 0 = no fallback cap.
-     */
-    zeroCostTokenCap: number;
     /**
      * Run-level cumulative USD budget: the total spend across ALL items of one `sparra build`
      * run (summed from the persisted per-item `costUsd`, so a resumed run counts the prior spend
@@ -346,20 +304,12 @@ export interface SparraConfig {
      * Auto-restart on a provider rate/usage/session limit. When the generator or evaluator
      * hits a real provider limit (vs. our own per-item caps), the loop WAITS for the window
      * to reopen and retries the same round instead of burning it. The "heartbeat" that lets
-     * an unattended build survive a subscription window closing.
-     *   enabled     off by default (opt-in; an unattended build can then sleep for hours).
-     *   maxWaitSec  cap on a SINGLE wait. Default 21600 (6h) — long enough to wait out a
-     *               Claude 5-hour plan window in one sleep. A longer window → wait the cap,
-     *               retry, and (if still limited) wait again, counting against maxRestarts.
-     *   pollSec     when the backend gives no reset time (e.g. Codex), recheck cadence.
-     *   maxRestarts total wait cycles per run before giving up and stopping (resumable: just
-     *               re-run `sparra build`). The hard stop so a stuck limit can't loop forever.
+     * an unattended build survive a subscription window closing. Off by default (opt-in; an
+     * unattended build can then sleep for hours). The wait bounds are fixed constants in
+     * src/build/autoRestart.ts: one wait ≤ 6h, a 300s recheck, 20 wait cycles per run.
      */
     autoRestart: {
       enabled: boolean;
-      maxWaitSec: number;
-      pollSec: number;
-      maxRestarts: number;
     };
     /**
      * Extra directories the build may READ beyond the work dir (+ repo root) — added to the
@@ -389,23 +339,16 @@ export interface SparraConfig {
      */
     verifyCommands: string[];
     /**
-     * Flakiness RERUN gate (no model): after a PASSING verdict, the harness re-runs the
-     * contract's verify commands this many times. ANY non-ok result demotes the pass to a
-     * failed round with the command + output as blocking feedback — mixed exits = FLAKY,
-     * deterministic nonzero = failing-as-shipped, UNSAFE (safety-rule-rejected, never ran)
-     * demotes the same way; only all-runs-exit-0 keeps the pass. Default 2; 0 = off.
-     */
-    flakinessReruns: number;
-    /**
-     * Concurrent-LOAD flakiness rerun (no model): when on AND the flakiness gate itself runs
-     * (`flakinessReruns >= 1`), the rerun gate ADDS ≥1 further pass of each verify command executed
-     * while a bounded, self-terminating background CPU-load process runs concurrently — it does NOT
+     * Concurrent-LOAD flakiness rerun (no model). After a PASSING verdict the flakiness rerun gate
+     * re-runs the contract's verify commands `FLAKINESS_RERUNS` (2, src/phases/build.ts) times;
+     * when this is on, the gate ADDS ≥1 further pass of each verify command executed while a
+     * bounded, self-terminating background CPU-load process runs concurrently — it does NOT
      * replace or drop the quiet-determinism reruns. This deterministically surfaces a suite that
      * only times out under machine load (e.g. a test that fires a live network/SDK call, visible
      * only as a load-dependent hang): a command that fails/times out under load is classified
-     * flaky/failing exactly as a mixed/nonzero quiet rerun. When `flakinessReruns` is 0 (gate off)
-     * OR this knob is off, it is a NO-OP (no load process is spawned). Off by default so Sparra's
-     * own CI is unaffected; projects with load-sensitive gates opt in. See docs/build-loop.md.
+     * flaky/failing exactly as a mixed/nonzero quiet rerun. Off → a NO-OP (no load process is
+     * spawned). Off by default so Sparra's own CI is unaffected; projects with load-sensitive
+     * gates opt in. See docs/build-loop.md.
      */
     flakinessLoadRerun: boolean;
     /**
@@ -438,15 +381,10 @@ export interface SparraConfig {
     enabled: boolean;
     /**
      * Explicit formatter command. Use the `{file}` placeholder for the touched path
-     * (e.g. "prettier --write {file}"). Empty → auto-detect (see `autodetect`).
+     * (e.g. "prettier --write {file}"). Empty → auto-detect the formatter by file type
+     * (existing repos also read CODEBASE_MAP.md, e.g. swiftformat/swiftlint for iOS).
      */
     command: string;
-    /**
-     * Auto-detect the formatter when `command` is empty: greenfield defaults to a
-     * prettier-style formatter by file type; existing repos detect from CODEBASE_MAP.md
-     * (e.g. swiftformat/swiftlint for iOS).
-     */
-    autodetect: boolean;
   };
 
   /**
@@ -481,12 +419,6 @@ export interface SparraConfig {
     mechanism: ExerciseMechanism;
     /** On existing projects, also run the repo's own test suite; new failures = hard fail. */
     runExistingTests: boolean;
-    /** Observed-run gate: demote a PASS verdict to FAIL when the harness observed ZERO
-     *  mcp__exercise__ activity (`exerciseStatus() === "none"`) — an unobserved pass rests on
-     *  pure self-report. Applies to mechanisms `cli` and `web`, where run_command/http_request
-     *  ARE the exercise path; `ios`/`computer-use`/`custom` are exempt (exercising there
-     *  legitimately flows through tools the classifier can't see). `false` opts out. */
-    requireObservedRun: boolean;
     /** Sandbox the evaluator's EXERCISE runs under on a backend with a native OS sandbox (Codex).
      *  "workspace-write" (default) lets the exercise write the scratch that test/build tools need
      *  (e.g. node_modules/.vite-temp, tsc/test caches) so `npm test`/`tsc` actually run; a
@@ -517,14 +449,9 @@ export interface SparraConfig {
      *             simulator — build & run the .app on the host; UI is observed/driven via an
      *             XCUITest target run with `macos test` + xcresult screenshots, plus
      *             screencapture). Default "ios".
-     *   visual    (iOS only, default true) inject the VISUAL-VERIFICATION recipe into the
-     *             evaluator guidance: capture a Simulator screenshot AND — for animations —
-     *             a `recordVideo`→ffmpeg contact sheet the multimodal evaluator READS, plus
-     *             the `#if DEBUG` launch-arg deterministic-reach convention and the honest
-     *             statement of what the Simulator can/can't prove. Off → the pre-recipe
-     *             iOS guidance (byte-identical to before the knob existed).
+     * iOS (Simulator) guidance always carries the visual-verification recipe (src/sdk/exercise.ts).
      */
-    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos"; visual: boolean };
+    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos" };
   };
 
   deviation: {
@@ -644,10 +571,6 @@ export interface SparraConfig {
     /** Keep each session's scratch folder after it ends (debugging). Default false; the
      *  `SPARRA_KEEP_SCRATCH=1` env var does the same. */
     keep: boolean;
-    /** Age fallback (hours idle) after which a scratch with no owner file counts as an orphan. */
-    orphanAgeHours: number;
-    /** Delete orphaned scratch folders when the CLI (role-launching commands) or sparra-run-mcp starts. */
-    sweepOnStart: boolean;
   };
 
   /** Disk-space preflight before a sandboxed role session launches. 0 disables a check. */
@@ -676,14 +599,6 @@ export interface ReflectDedupeConfig {
   model: string;
   /** NAME of the env var holding the TypeSafe API key — never the key itself. */
   apiKeyEnv: string;
-  /** Noul score ≥ this (and relation `same_defect`) auto-merges into the live finding. */
-  autoThreshold: number;
-  /** Noul score ≥ this (below auto) surfaces a `POSSIBLE-RECURRENCE-OF:` suggestion. */
-  suggestThreshold: number;
-  /** Max suggestion lines per new finding. */
-  maxSuggestions: number;
-  /** Max concurrent pair-judge requests. */
-  concurrency: number;
 }
 
 /**
@@ -699,15 +614,6 @@ export interface EnvBlockJudgeConfig {
   model: string;
   /** NAME of the env var holding the TypeSafe API key — never the key itself. */
   apiKeyEnv: string;
-  /** Auto band: noul ≥ this AND choice `environment_blocked` AND confidence ≥ `autoConfidence`. */
-  autoNoul: number;
-  autoConfidence: number;
-  /** Suspect band: noul ≥ this and not auto (informational only). Must be ≤ `autoNoul`. */
-  suspectNoul: number;
-  /** Max concurrent requests per verdict. */
-  concurrency: number;
-  /** Whole-classification budget (ms) per verdict. */
-  timeoutMs: number;
 }
 
 /** `memory` — how the roles' PRIOR LEARNINGS are retrieved (see `src/memory.ts`). */
@@ -715,11 +621,10 @@ export interface MemoryConfig {
   /**
    * `"recent"` (default): inject the most recent memory.md text — byte-identical to before.
    * `"relevant"`: rank `.sparra/memory.jsonl` records by path overlap with the item's
-   * `relevantPaths` (then same item, then recency), drop superseded ones, fill to `tokenBudget`.
+   * `relevantPaths` (then same item, then recency), drop superseded ones, fill to
+   * `RELEVANT_TOKEN_BUDGET` (src/memory.ts).
    */
   retrieval: "recent" | "relevant";
-  /** Token budget (chars/4) for the `"relevant"` selection's rendered lines. */
-  tokenBudget: number;
 }
 
 /**
@@ -734,10 +639,6 @@ export function normalizeMemoryConfig(cfg: Partial<MemoryConfig> | null | undefi
   if (src.retrieval !== undefined) {
     if (src.retrieval === "recent" || src.retrieval === "relevant") out.retrieval = src.retrieval;
     else bad.push("retrieval");
-  }
-  if (src.tokenBudget !== undefined) {
-    if (typeof src.tokenBudget === "number" && Number.isFinite(src.tokenBudget) && src.tokenBudget > 0) out.tokenBudget = src.tokenBudget;
-    else bad.push("tokenBudget");
   }
   if (bad.length > 0) warn(`memory: invalid ${bad.join(", ")} — using defaults for ${bad.length === 1 ? "it" : "them"}.`);
   return out;
@@ -780,15 +681,12 @@ export function defaultConfig(): SparraConfig {
     rubric: {
       weights: { design: 0.25, originality: 0.15, craft: 0.3, functionality: 0.3 },
       passThreshold: 75,
-      useCalibration: true,
-      anchorFunctionality: true,
     },
-    pivot: { N: 3, threshold: 50, resetWorkspace: true },
-    // Range is an upper guide, scaled down per item — small items use far fewer.
+    pivot: { N: 3 },
     // maxNegotiationRounds 6: meaty items (foundational data models, etc.) often still have
     // genuine evaluator objections open at 4 → force-agree with real gaps. Contract rounds are
     // cheap text (no build); 6 lets the negotiation actually converge before the expensive build.
-    contract: { assertionMin: 6, assertionMax: 20, maxNegotiationRounds: 6, probeVerifyCommands: true },
+    contract: { maxNegotiationRounds: 6 },
     // Start closed: a real per-item USD budget by default; set to 0 to opt out.
     // maxTokensPerItem defaults to off (the USD cap is the default bound); set it
     // for a direct token ceiling, which is the meaningful lever on a subscription.
@@ -799,17 +697,14 @@ export function defaultConfig(): SparraConfig {
       maxTurnsPerSession: 60,
       // Quality escalation is off by default; pair a >0 value with roles.generator.escalation.
       escalateAfterRounds: 0,
-      // Per-assertion feedback escalation after K consecutive same-assertion fails (0 disables).
-      assertionEscalateAfter: 2,
       maxBudgetUsdPerItem: 5,
       maxTokensPerItem: 0,
-      zeroCostTokenCap: 0,
       // Run-level caps (total USD per runId; item/run active wall-clock minutes) — off by default.
       maxBudgetUsdPerRun: 0,
       maxWallClockMinutesPerItem: 0,
       maxWallClockMinutesPerRun: 0,
       // Off by default: opting in lets an unattended build sleep for hours waiting out a limit.
-      autoRestart: { enabled: false, maxWaitSec: 21600, pollSec: 300, maxRestarts: 20 },
+      autoRestart: { enabled: false },
       env: {},
       skills: [],
       extraReadDirs: [],
@@ -823,7 +718,6 @@ export function defaultConfig(): SparraConfig {
         "cargo build", "cargo test", "cargo check", "go build", "go test", "go vet",
         "make test", "make build", "make check",
       ],
-      flakinessReruns: 2,
       // Off by default so Sparra's own CI is unaffected; opting in adds a concurrent-CPU-load
       // rerun so a suite that only times out under machine load is caught deterministically.
       flakinessLoadRerun: false,
@@ -832,18 +726,17 @@ export function defaultConfig(): SparraConfig {
       // On by default: a failed/over-budget item ends holding its BEST round's code, not its last.
       roundSnapshots: true,
     },
-    format: { enabled: true, command: "", autodetect: true },
+    format: { enabled: true, command: "" },
     // Off by default: measure runs the project's OWN QA harness after accept (signal, non-blocking).
     measure: { enabled: false, command: "", baselineFile: "", regressionThreshold: 0.05, defaultGoal: "min" },
     exercise: {
       mechanism: "cli",
       runExistingTests: true,
-      requireObservedRun: true,
       sandbox: "workspace-write",
       existingTestCommand: "",
       customRecipe: "",
       web: { startCommand: "", baseUrl: "http://localhost:3000" },
-      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios", visual: true }, // simulator: "" → auto-discover; platform: "macos" for a Mac app; visual: true → screenshot+animation recipe
+      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios" }, // simulator: "" → auto-discover; platform: "macos" for a Mac app
     },
     deviation: { strictness: "moderate" },
     review: { enabled: false, blockOn: "high" },
@@ -851,16 +744,7 @@ export function defaultConfig(): SparraConfig {
     evaluator: {
       secondOpinion: { enabled: false },
       // Off by default: opting in sends holdout-redacted failed-assertion evidence to TypeSafe.
-      envBlockJudge: {
-        enabled: false,
-        model: "jev-1.13.0",
-        apiKeyEnv: "TYPESAFE_API_KEY",
-        autoNoul: 0.8,
-        autoConfidence: 0.8,
-        suspectNoul: 0.5,
-        concurrency: 4,
-        timeoutMs: 8000,
-      },
+      envBlockJudge: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" },
     },
     batch: { K: 3 },
     conduct: {
@@ -872,19 +756,11 @@ export function defaultConfig(): SparraConfig {
     docsDir: "",
     scriptHooks: {},
     // "recent" = today's most-recent memory.md injection, byte-identical; "relevant" opts into retrieval.
-    memory: { retrieval: "recent", tokenBudget: 1000 },
-    scratch: { keep: false, orphanAgeHours: 6, sweepOnStart: true },
+    memory: { retrieval: "recent" },
+    scratch: { keep: false },
     disk: { warnFreeGb: 50, minFreeGb: 10 },
     reflect: {
-      dedupe: {
-        enabled: false,
-        model: "jev-1.13.0",
-        apiKeyEnv: "TYPESAFE_API_KEY",
-        autoThreshold: 0.9,
-        suggestThreshold: 0.5,
-        maxSuggestions: 3,
-        concurrency: 8,
-      },
+      dedupe: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" },
     },
   };
 }
@@ -934,58 +810,143 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   return deepMerge(def, withoutRemovedConfig(parsed, configPath, def));
 }
 
+/** A removed key, addressed by a dotted path of any depth (`build.refute`). */
+export interface RemovedConfigKey {
+  path: string;
+  /** True for the value the old init template wrote (the user never chose it, and the feature was
+   *  off): the key is then dropped SILENTLY instead of named in the warning. */
+  silentIf: (value: unknown) => boolean;
+}
+
+/** A removed block the template wrote with `enabled: false`. A block turning the feature ON warns. */
+const disabledBlock = (value: unknown): boolean => isMap(value) && value.enabled === false;
+const equalTo = (expected: unknown) => (value: unknown): boolean => isDeepStrictEqual(value, expected);
+
 /**
- * Config keys whose features were removed (2026-11-27). Existing project configs still carry them
- * (each `enabled: false`), so they load, are dropped before the merge, and ONE warning names the ones
- * present. None is command-bearing, so the trust hash (`src/trust.ts`) never sees them.
+ * Config keys whose features were removed (2026-11-27). Existing project configs still carry them, so
+ * they load and are dropped before the merge; one at its template value is dropped silently, any
+ * other is named in the ONE warning. None is command-bearing, so the trust hash (`src/trust.ts`)
+ * never sees them.
  */
-export const REMOVED_CONFIG_KEYS: readonly (readonly [section: string, key: string])[] = [
-  ["conduct", "shadowJudge"],
-  ["reflect", "shippedCheck"],
-  ["reflect", "ratchet"],
-  ["build", "refute"],
-  ["build", "preflightVerify"],
-  ["roles", "refuter"],
+export const REMOVED_CONFIG_KEYS: readonly RemovedConfigKey[] = [
+  { path: "conduct.shadowJudge", silentIf: disabledBlock },
+  { path: "reflect.shippedCheck", silentIf: equalTo({ commits: 30, threshold: 0.8, concurrency: 8 }) },
+  { path: "reflect.ratchet", silentIf: disabledBlock },
+  { path: "build.refute", silentIf: disabledBlock },
+  { path: "build.preflightVerify", silentIf: equalTo(false) },
+  { path: "roles.refuter", silentIf: equalTo({ model: "sonnet", effort: "high" }) },
 ];
 
 /**
- * Config VALUES whose modes were removed (2026-11-27), as `[section, key, value]`: the key survives
- * but that value no longer exists (`conduct.brain: llm` — `hybrid` is the only brain). A config still
- * setting one loads; the value is dropped before the merge, so the key's default applies, and it is
- * named in the same ONE warning as {@link REMOVED_CONFIG_KEYS}. None is command-bearing.
+ * Config VALUES whose modes were removed (2026-11-27): the key survives but that value no longer
+ * exists (`conduct.brain: llm` — `hybrid` is the only brain). A config still setting one loads; the
+ * value is dropped before the merge, so the key's default applies, and it is named in the same ONE
+ * warning as {@link REMOVED_CONFIG_KEYS}. None is command-bearing.
  */
-export const REMOVED_CONFIG_VALUES: readonly (readonly [section: string, key: string, value: string])[] = [
-  ["conduct", "brain", "llm"],
+export const REMOVED_CONFIG_VALUES: readonly { path: string; value: string }[] = [
+  { path: "conduct.brain", value: "llm" },
 ];
 
-/** A shallow copy of `parsed` without any {@link REMOVED_CONFIG_KEYS} or {@link REMOVED_CONFIG_VALUES};
- *  warns once when any was present. */
-function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraConfig): unknown {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return parsed;
-  const out: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
-  const drop = (section: string, key: string): void => {
-    const { [key]: _removed, ...rest } = out[section] as Record<string, unknown>;
-    out[section] = rest;
-  };
-  const keys: string[] = [];
-  for (const [section, key] of REMOVED_CONFIG_KEYS) {
-    const block = out[section];
-    if (!block || typeof block !== "object" || Array.isArray(block) || !(key in block)) continue;
-    drop(section, key);
-    keys.push(`${section}.${key}`);
+/**
+ * Knobs retired into constants (2026-11-28) — internal tuning no project ever changed — each with
+ * the value now fixed in code (its former default; the constant lives next to the code that uses
+ * it). A config still carrying one loads: at the fixed value (the init template wrote it) it is
+ * dropped silently, at any other value it is dropped and named in the ONE warning with the fixed
+ * value now used. None is command-bearing.
+ */
+export const RETIRED_CONFIG_KNOBS: readonly { path: string; value: boolean | number }[] = [
+  { path: "rubric.useCalibration", value: true },
+  { path: "rubric.anchorFunctionality", value: true },
+  { path: "pivot.threshold", value: 50 },
+  { path: "pivot.resetWorkspace", value: true },
+  { path: "contract.assertionMin", value: 6 },
+  { path: "contract.assertionMax", value: 20 },
+  { path: "contract.probeVerifyCommands", value: true },
+  { path: "build.assertionEscalateAfter", value: 2 },
+  { path: "build.zeroCostTokenCap", value: 0 },
+  { path: "build.flakinessReruns", value: 2 },
+  { path: "build.autoRestart.maxWaitSec", value: 21600 },
+  { path: "build.autoRestart.pollSec", value: 300 },
+  { path: "build.autoRestart.maxRestarts", value: 20 },
+  { path: "exercise.requireObservedRun", value: true },
+  { path: "exercise.ios.visual", value: true },
+  { path: "evaluator.envBlockJudge.autoNoul", value: 0.8 },
+  { path: "evaluator.envBlockJudge.autoConfidence", value: 0.8 },
+  { path: "evaluator.envBlockJudge.suspectNoul", value: 0.5 },
+  { path: "evaluator.envBlockJudge.concurrency", value: 4 },
+  { path: "evaluator.envBlockJudge.timeoutMs", value: 8000 },
+  { path: "reflect.dedupe.autoThreshold", value: 0.9 },
+  { path: "reflect.dedupe.suggestThreshold", value: 0.5 },
+  { path: "reflect.dedupe.maxSuggestions", value: 3 },
+  { path: "reflect.dedupe.concurrency", value: 8 },
+  { path: "scratch.orphanAgeHours", value: 6 },
+  { path: "scratch.sweepOnStart", value: true },
+  { path: "memory.tokenBudget", value: 1000 },
+  { path: "format.autodetect", value: true },
+];
+
+function isMap(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+const ABSENT = Symbol("absent");
+
+/** The value at `segs` (a dotted path split), or `ABSENT` when a segment is missing or not a map. */
+function valueAt(obj: unknown, segs: readonly string[]): unknown {
+  let cur = obj;
+  for (const seg of segs) {
+    if (!isMap(cur) || !(seg in cur)) return ABSENT;
+    cur = cur[seg];
   }
+  return cur;
+}
+
+/** A copy of `obj` without the key at `segs` (present — see `valueAt`); each map on the path is
+ *  copied, so the parsed source (the trust-checked bytes) is never mutated. */
+function withoutPath(obj: Record<string, unknown>, segs: readonly string[]): Record<string, unknown> {
+  const [head, ...rest] = segs as [string, ...string[]];
+  if (rest.length === 0) {
+    const { [head]: _dropped, ...kept } = obj;
+    return kept;
+  }
+  return { ...obj, [head]: withoutPath(obj[head] as Record<string, unknown>, rest) };
+}
+
+const shown = (value: unknown): string => (isMap(value) || Array.isArray(value) ? JSON.stringify(value) : String(value));
+
+/** `parsed` without any {@link REMOVED_CONFIG_KEYS}, {@link REMOVED_CONFIG_VALUES} or
+ *  {@link RETIRED_CONFIG_KNOBS} — the ONE place old config shapes are handled; warns once naming
+ *  every dropped entry the user actually chose. */
+function withoutRemovedConfig(parsed: unknown, configPath: string, def: SparraConfig): unknown {
+  if (!isMap(parsed)) return parsed;
+  let out = parsed;
+  const keys: string[] = [];
   const values: string[] = [];
-  for (const [section, key, value] of REMOVED_CONFIG_VALUES) {
-    const block = out[section];
-    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
-    if ((block as Record<string, unknown>)[key] !== value) continue;
-    drop(section, key);
-    const fallback = (def as unknown as Record<string, Record<string, unknown>>)[section]?.[key];
-    values.push(`${section}.${key}: ${value} (using the default, ${String(fallback)})`);
+  const retired: string[] = [];
+  for (const { path, silentIf } of REMOVED_CONFIG_KEYS) {
+    const segs = path.split(".");
+    const value = valueAt(out, segs);
+    if (value === ABSENT) continue;
+    out = withoutPath(out, segs);
+    if (!silentIf(value)) keys.push(path);
+  }
+  for (const { path, value: removed } of REMOVED_CONFIG_VALUES) {
+    const segs = path.split(".");
+    if (valueAt(out, segs) !== removed) continue;
+    out = withoutPath(out, segs);
+    values.push(`${path}: ${removed} (using the default, ${shown(valueAt(def, segs))})`);
+  }
+  for (const { path, value: fixed } of RETIRED_CONFIG_KNOBS) {
+    const segs = path.split(".");
+    const value = valueAt(out, segs);
+    if (value === ABSENT) continue;
+    out = withoutPath(out, segs);
+    if (!isDeepStrictEqual(value, fixed)) retired.push(`${path}: ${shown(value)} (fixed at ${shown(fixed)})`);
   }
   const parts = [
     ...(keys.length > 0 ? [`removed config keys ignored: ${keys.join(", ")}`] : []),
     ...(values.length > 0 ? [`removed config values ignored: ${values.join(", ")}`] : []),
+    ...(retired.length > 0 ? [`retired config knobs ignored: ${retired.join(", ")}`] : []),
   ];
   if (parts.length > 0) warn(`${configPath}: ${parts.join("; ")} — delete them from the config.`);
   return out;
@@ -1090,11 +1051,26 @@ export async function writeDefaultConfig(
   docsDir = ""
 ): Promise<void> {
   if (exists(paths.config)) return;
-  const cfg = defaultConfig();
-  // Deviation default depends on mode.
-  cfg.deviation.strictness = mode === "greenfield" ? "free" : "moderate";
-  cfg.docsDir = docsDir;
-  const header = `# Sparra configuration — every knob lives here.
+  // Only the settings a user is expected to edit, each at its default (`roles` in full so the model
+  // split is visible). Everything else keeps its `defaultConfig()` value without being written, so
+  // loading this file yields `defaultConfig()` plus the mode-dependent deviation and the docsDir.
+  const def = defaultConfig();
+  const cfg = {
+    roles: def.roles,
+    build: {
+      verifyCommands: def.build.verifyCommands,
+      maxBudgetUsdPerItem: def.build.maxBudgetUsdPerItem,
+      maxTurnsPerSession: def.build.maxTurnsPerSession,
+    },
+    exercise: { mechanism: def.exercise.mechanism },
+    // Deviation default depends on mode.
+    deviation: { strictness: mode === "greenfield" ? "free" : "moderate" },
+    review: { enabled: def.review.enabled },
+    git: { autoCommit: def.git.autoCommit },
+    ...(docsDir ? { docsDir } : {}),
+  };
+  const header = `# Sparra configuration — the settings you are most likely to edit.
+# Every other knob has a default; see docs/configuration.md for the full reference.
 # Models accept SDK aliases: opus | sonnet | haiku | fable (or a full model id).
 # Detected mode: ${mode}.  Edit and re-run any phase; changes are picked up live.
 `;

@@ -206,7 +206,7 @@ describe("best == last → no restore, truthfully stated (assertion 6)", () => {
 describe("pivot lineage stays eligible (assertion 7)", () => {
   it("r1 fail(1) → pivot → r2 fail(3) → r3 fail(2): reset still called at the pivot AND restore targets r1", async () => {
     const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 3 }, (c) => {
-      c.pivot = { ...c.pivot, N: 1, threshold: 50 };
+      c.pivot = { ...c.pivot, N: 1 };
     });
     try {
       const low = { design: 10, originality: 10, craft: 10, functionality: 10 };
@@ -433,7 +433,7 @@ describe("pre-evaluation budget halt (assertion 19)", () => {
 describe("pre-round halt on an already-recorded round (terminal record survives the per-round dedupe)", () => {
   it("r1 pivot, r2 pivot, then budget trips at the NEXT pre-round check → ONE terminal record with the restore; status shows it", async () => {
     const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 6, maxBudgetUsdPerItem: 5 }, (c) => {
-      c.pivot = { ...c.pivot, N: 1, threshold: 50 };
+      c.pivot = { ...c.pivot, N: 1 };
     });
     try {
       const low = { design: 10, originality: 10, craft: 10, functionality: 10 };

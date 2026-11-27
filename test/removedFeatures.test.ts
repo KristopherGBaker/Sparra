@@ -6,7 +6,14 @@ import YAML from "yaml";
 
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
-import { defaultConfig, loadConfig, readConfigSource, REMOVED_CONFIG_KEYS } from "../src/config.ts";
+import { defaultConfig, loadConfig, readConfigSource, REMOVED_CONFIG_KEYS, RETIRED_CONFIG_KNOBS } from "../src/config.ts";
+import { PIVOT_THRESHOLD, ASSERTION_ESCALATE_AFTER } from "../src/build/pivot.ts";
+import { CONTRACT_ASSERTION_MIN, CONTRACT_ASSERTION_MAX } from "../src/build/contract.ts";
+import { AUTO_RESTART_MAX_RESTARTS, AUTO_RESTART_MAX_WAIT_SEC, AUTO_RESTART_POLL_SEC } from "../src/build/autoRestart.ts";
+import { ENV_BLOCK_BANDS, ENV_BLOCK_CONCURRENCY, ENV_BLOCK_TIMEOUT_MS } from "../src/build/envBlockJudge.ts";
+import { DEDUPE_BANDS, DEDUPE_CONCURRENCY } from "../src/phases/reflectDedupe.ts";
+import { DEFAULT_ORPHAN_AGE_HOURS } from "../src/util/scratch.ts";
+import { RELEVANT_TOKEN_BUDGET } from "../src/memory.ts";
 import { loadCtx, loadCtxForRole, type Ctx } from "../src/context.ts";
 import { commandBearingSubset, configTrustHash, recordTrust } from "../src/trust.ts";
 import { dispatchPhase, runCli } from "../src/cli.ts";
@@ -28,8 +35,20 @@ import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
  * run.json files written by those features still parse and render. Offline: temp dirs, no model calls.
  */
 
-/** Today's project configs: every removed block present and disabled. */
+/** Every removed block present with a value the user chose (features ON / non-template) — each warns. */
 const ALL_REMOVED_YAML = `conduct:
+  shadowJudge: { enabled: true, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY, timeoutMs: 5000 }
+reflect:
+  shippedCheck: { commits: 10, threshold: 0.8, concurrency: 8 }
+  ratchet: { enabled: true, roles: [evaluator], maxBudgetUsd: 10, maxCases: 10 }
+build:
+  refute: { enabled: true, maxBudgetUsd: 1, maxAssertions: 8 }
+  preflightVerify: true
+roles:
+  refuter: { backend: codex, model: gpt-5.5 }
+`;
+/** Today's project configs: every removed block exactly as the old init template wrote it — silent. */
+const TEMPLATE_REMOVED_YAML = `conduct:
   shadowJudge: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY, timeoutMs: 5000 }
 reflect:
   shippedCheck: { commits: 30, threshold: 0.8, concurrency: 8 }
@@ -38,7 +57,7 @@ build:
   refute: { enabled: false, maxBudgetUsd: 1, maxAssertions: 8 }
   preflightVerify: false
 roles:
-  refuter: { backend: codex, model: gpt-5.5 }
+  refuter: { model: sonnet, effort: high }
 `;
 const ALL_REMOVED_KEYS = [
   "conduct.shadowJudge",
@@ -84,8 +103,11 @@ async function projectWith(yaml: string): Promise<{ dir: string; paths: Paths }>
 describe("defaultConfig and SparraConfig no longer carry the removed knobs", () => {
   it("none of the six removed keys is in defaultConfig()", () => {
     const def = defaultConfig() as unknown as Record<string, Record<string, unknown>>;
-    for (const [section, key] of REMOVED_CONFIG_KEYS) expect(def[section]).not.toHaveProperty(key);
-    expect(REMOVED_CONFIG_KEYS.map(([s, k]) => `${s}.${k}`).sort()).toEqual([...ALL_REMOVED_KEYS].sort());
+    for (const { path: p } of REMOVED_CONFIG_KEYS) {
+      const [section, key] = p.split(".") as [string, string];
+      expect(def[section]).not.toHaveProperty(key);
+    }
+    expect(REMOVED_CONFIG_KEYS.map((k) => k.path).sort()).toEqual([...ALL_REMOVED_KEYS].sort());
   });
 });
 
@@ -96,7 +118,8 @@ describe("a config carrying removed keys loads with ONE warning", () => {
       const cfg = await loadConfig(paths);
       expect(removedWarnings()).toHaveLength(1);
       for (const k of ALL_REMOVED_KEYS) expect(removedWarnings()[0]).toContain(k);
-      for (const [section, key] of REMOVED_CONFIG_KEYS) {
+      for (const { path: p } of REMOVED_CONFIG_KEYS) {
+        const [section, key] = p.split(".") as [string, string];
         expect((cfg as unknown as Record<string, Record<string, unknown>>)[section]).not.toHaveProperty(key);
       }
       // Surviving siblings in the same blocks are untouched.
@@ -129,7 +152,7 @@ describe("a config carrying removed keys loads with ONE warning", () => {
   });
 
   it("only build.refute + roles.refuter → the warning names exactly those two", async () => {
-    const { dir, paths } = await projectWith("build:\n  refute: { enabled: false }\nroles:\n  refuter: { model: sonnet }\n");
+    const { dir, paths } = await projectWith("build:\n  refute: { enabled: true }\nroles:\n  refuter: { model: sonnet }\n");
     try {
       await loadConfig(paths);
       const lines = removedWarnings();
@@ -570,6 +593,136 @@ describe("simp-e2: a pre-removal run.json with `brain: \"llm\"` resumes as hybri
       expect(kinds).toEqual(["generator", "evaluator"]);
       const onDisk = JSON.parse(fs.readFileSync(path.join(runDir, "run.json"), "utf8")) as ConductRunState;
       expect(onDisk.brain).toBe("hybrid");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ─────────────────────── simp-g1: never-tuned knobs retired into constants ───────────────────────
+
+/** A nested config object from dotted paths. */
+function nested(entries: readonly { path: string; value: unknown }[]): Record<string, unknown> {
+  const acc: Record<string, unknown> = {};
+  for (const { path: p, value } of entries) {
+    const segs = p.split(".");
+    let cur = acc;
+    for (const s of segs.slice(0, -1)) cur = (cur[s] ??= {}) as Record<string, unknown>;
+    cur[segs.at(-1)!] = value;
+  }
+  return acc;
+}
+const configWarnings = () => out.join("").split("\n").filter((l) => /config (keys|values|knobs) ignored/.test(l));
+
+describe("simp-g1: retired knobs load through the one removed/retired mechanism", () => {
+  it("every retired knob is gone from defaultConfig(), and its fixed value equals the code constant", () => {
+    const def = defaultConfig() as unknown as Record<string, unknown>;
+    expect(RETIRED_CONFIG_KNOBS).toHaveLength(28);
+    for (const { path: p } of RETIRED_CONFIG_KNOBS) {
+      const segs = p.split(".");
+      const parent = segs.slice(0, -1).reduce<unknown>((o, s) => (o as Record<string, unknown>)?.[s], def);
+      expect(parent, p).toBeTypeOf("object");
+      expect(parent as object, p).not.toHaveProperty(segs.at(-1)!);
+    }
+    const fixed = Object.fromEntries(RETIRED_CONFIG_KNOBS.map((k) => [k.path, k.value]));
+    expect(fixed).toMatchObject({
+      "pivot.threshold": PIVOT_THRESHOLD,
+      "build.assertionEscalateAfter": ASSERTION_ESCALATE_AFTER,
+      "contract.assertionMin": CONTRACT_ASSERTION_MIN,
+      "contract.assertionMax": CONTRACT_ASSERTION_MAX,
+      "build.autoRestart.maxWaitSec": AUTO_RESTART_MAX_WAIT_SEC,
+      "build.autoRestart.pollSec": AUTO_RESTART_POLL_SEC,
+      "build.autoRestart.maxRestarts": AUTO_RESTART_MAX_RESTARTS,
+      "evaluator.envBlockJudge.autoNoul": ENV_BLOCK_BANDS.autoNoul,
+      "evaluator.envBlockJudge.autoConfidence": ENV_BLOCK_BANDS.autoConfidence,
+      "evaluator.envBlockJudge.suspectNoul": ENV_BLOCK_BANDS.suspectNoul,
+      "evaluator.envBlockJudge.concurrency": ENV_BLOCK_CONCURRENCY,
+      "evaluator.envBlockJudge.timeoutMs": ENV_BLOCK_TIMEOUT_MS,
+      "reflect.dedupe.autoThreshold": DEDUPE_BANDS.autoThreshold,
+      "reflect.dedupe.suggestThreshold": DEDUPE_BANDS.suggestThreshold,
+      "reflect.dedupe.maxSuggestions": DEDUPE_BANDS.maxSuggestions,
+      "reflect.dedupe.concurrency": DEDUPE_CONCURRENCY,
+      "scratch.orphanAgeHours": DEFAULT_ORPHAN_AGE_HOURS,
+      "memory.tokenBudget": RELEVANT_TOKEN_BUDGET,
+    });
+  });
+
+  it("an old template config (every retired knob at its former default + the removed blocks as the template wrote them) loads SILENTLY to defaultConfig()", async () => {
+    const parsed = YAML.parse(TEMPLATE_REMOVED_YAML) as Record<string, Record<string, unknown>>;
+    const retired = nested(RETIRED_CONFIG_KNOBS) as Record<string, Record<string, unknown>>;
+    for (const [k, v] of Object.entries(retired)) parsed[k] = { ...(parsed[k] ?? {}), ...v };
+    parsed.build!.autoRestart = { enabled: false, ...(retired.build!.autoRestart as object) }; // kept sibling of a depth-3 key
+    const { dir, paths } = await projectWith(YAML.stringify(parsed));
+    try {
+      expect(await loadConfig(paths)).toEqual(defaultConfig());
+      expect(configWarnings()).toEqual([]);
+      out = [];
+      const ctx = await loadCtx(dir, { allowUntrusted: true });
+      expect(ctx.config).toEqual(defaultConfig());
+      expect(configWarnings()).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pivot.threshold: 40 + build.refute.enabled: true → exactly ONE warning naming both (with the fixed value); loads to defaultConfig()", async () => {
+    const { dir, paths } = await projectWith("pivot:\n  threshold: 40\n  N: 3\nbuild:\n  refute: { enabled: true }\n");
+    try {
+      expect(await loadConfig(paths)).toEqual(defaultConfig());
+      const lines = configWarnings();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("pivot.threshold: 40 (fixed at 50)");
+      expect(lines[0]).toContain("build.refute");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("depth-3 retired keys drop without disturbing kept siblings; only a non-default one warns", async () => {
+    const yaml = "evaluator:\n  envBlockJudge: { enabled: true, autoNoul: 0.6, concurrency: 4 }\nbuild:\n  autoRestart: { enabled: true, maxRestarts: 20 }\n";
+    const { dir, paths } = await projectWith(yaml);
+    try {
+      const cfg = await loadConfig(paths);
+      expect(cfg.evaluator.envBlockJudge).toEqual({ ...defaultConfig().evaluator.envBlockJudge, enabled: true });
+      expect(cfg.build.autoRestart).toEqual({ enabled: true });
+      const lines = configWarnings();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("evaluator.envBlockJudge.autoNoul: 0.6 (fixed at 0.8)");
+      expect(lines[0]).not.toContain("concurrency");
+      expect(lines[0]).not.toContain("maxRestarts");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("conduct.brain: llm still warns as before and resolves to defaultConfig()", async () => {
+    const { dir, paths } = await projectWith("conduct:\n  brain: llm\n");
+    try {
+      expect(await loadConfig(paths)).toEqual(defaultConfig());
+      expect(configWarnings()).toHaveLength(1);
+      expect(configWarnings()[0]).toContain("conduct.brain: llm (using the default, hybrid)");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retired + removed keys never reach the trust hash; a trusted config carrying them stays trusted", async () => {
+    const COMMANDS = "build:\n  verifyCommands: [npm test]\nformat:\n  command: prettier --write {file}\n";
+    const base = YAML.parse(COMMANDS);
+    const withRetired = YAML.parse(COMMANDS);
+    withRetired.build = { ...withRetired.build, flakinessReruns: 5, zeroCostTokenCap: 0, autoRestart: { maxRestarts: 3 } };
+    withRetired.format = { ...withRetired.format, autodetect: false };
+    withRetired.pivot = { threshold: 40, resetWorkspace: true };
+    withRetired.conduct = { shadowJudge: { enabled: false } };
+    const h = configTrustHash(commandBearingSubset(base));
+    expect(h).not.toBeNull();
+    expect(configTrustHash(commandBearingSubset(withRetired))).toBe(h);
+    const { dir } = await projectWith(YAML.stringify(withRetired));
+    try {
+      recordTrust(h!);
+      const ctx = await loadCtx(dir);
+      expect(ctx.config.build.verifyCommands).toEqual(["npm test"]);
+      expect(ctx.config.build).not.toHaveProperty("flakinessReruns");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

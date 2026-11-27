@@ -326,7 +326,7 @@ describe("restoreSnapshot — assertion 8: ownership gates (real git; dirty file
     const f = fixture();
     try {
       // The pivot reset requires git.autoCommit; the restore deliberately does not.
-      const reset = maybeResetWorkspace({ ...gate(f.ws), resetWorkspaceEnabled: true, autoCommit: false });
+      const reset = maybeResetWorkspace({ ...gate(f.ws), autoCommit: false });
       expect(reset).toEqual({ reset: false, reason: expect.stringMatching(/autoCommit/) });
       f.assertUntouched();
       const r = restoreSnapshot({ ...gate(f.ws), ref: f.ref });

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { chooseFormatter, runFormatter, makeFormatHook, type FormatOptions } from "../src/sdk/format.ts";
 
-const base: FormatOptions = { enabled: true, command: "", autodetect: true, mode: "greenfield", codebaseMap: null };
+const base: FormatOptions = { enabled: true, command: "", mode: "greenfield", codebaseMap: null };
 
 /** A `fileExists` seam that reports the named config file(s) as present at every level up-tree (i.e.
  *  "discoverable"); any other probe is absent. Deterministic — no real filesystem. */
@@ -58,10 +58,6 @@ describe("chooseFormatter", () => {
 
   it("returns null for an unknown extension", () => {
     expect(chooseFormatter("/x/data.bin", base)).toBeNull();
-  });
-
-  it("returns null when autodetect is off and no command is set", () => {
-    expect(chooseFormatter("/x/a.ts", { ...base, autodetect: false })).toBeNull();
   });
 });
 

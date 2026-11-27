@@ -22,9 +22,15 @@ import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 // now lives in holdout.ts so the autonomous build-loop forbid roles share the exact same wall.
 export { makeHoldoutReadDecider };
 import { contractModeClauses, deviationPolicy, rubricText, calibrationText, existingTestsText, selfVerifyGuidance, verifyGateWarning } from "./modeText.ts";
-import { RE_CRITIQUE_INSTRUCTION, ACCEPTED_BLOCKING_INSTRUCTION, RETIRED_HOLDOUT_INSTRUCTION } from "./contract.ts";
+import {
+  RE_CRITIQUE_INSTRUCTION,
+  ACCEPTED_BLOCKING_INSTRUCTION,
+  RETIRED_HOLDOUT_INSTRUCTION,
+  CONTRACT_ASSERTION_MIN,
+  CONTRACT_ASSERTION_MAX,
+} from "./contract.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
-import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection } from "../memory.ts";
+import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection, RELEVANT_TOKEN_BUDGET } from "../memory.ts";
 import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { annotateEnvBlock, renderEnvBlockSection, type EnvBlockDeps } from "./envBlockJudge.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict } from "./types.ts";
@@ -843,8 +849,8 @@ async function roleSystemPrompt(
     EXISTING_TESTS: existingTestsText(ctx),
     RUBRIC: rubricText(ctx),
     CALIBRATION: calibrationText(ctx),
-    ASSERTION_MIN: String(ctx.config.contract.assertionMin),
-    ASSERTION_MAX: String(ctx.config.contract.assertionMax),
+    ASSERTION_MIN: String(CONTRACT_ASSERTION_MIN),
+    ASSERTION_MAX: String(CONTRACT_ASSERTION_MAX),
     MODE_CLAUSES: contractModeClauses(ctx),
     // U-2: pass the same worktree-boundary signal so the prompt's SELF-VERIFY guidance is
     // enabled deterministically on a linked worktree — consistent with the guard and warning.
@@ -1067,7 +1073,7 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
     const v = Number(parsed.scores[c] ?? 0);
     parsed.scores[c] = Math.max(0, Math.min(100, isFinite(v) ? v : 0));
   }
-  // Anchor functionality to the assertion outcomes (rubric.anchorFunctionality) — the SAME cap
+  // Anchor functionality to the assertion outcomes (always on) — the SAME cap
   // the autonomous evaluator applies (evaluate.ts), so an interactive eval scores an artifact
   // identically: with any FAILED assertion, functionality is CEILINGED at
   // round(100 × passed/total) — a cap only lowers, never raises, so an already-low score
@@ -1086,15 +1092,13 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
       }))
     : [];
   const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
-  if (ctx.config.rubric.anchorFunctionality) {
-    const runnable = runnableAssertions(assertions, unrunAssertionIds);
-    const passed = runnable.filter((a) => a.pass).length;
-    if (runnable.length > 0 && passed < runnable.length) {
-      const cap = Math.round((100 * passed) / runnable.length);
-      if (parsed.scores.functionality > cap) {
-        capNote = `functionality capped at ${cap} (model scored ${parsed.scores.functionality}; ${passed}/${runnable.length} assertions passed${unrunAssertionIds.length ? `; ${unrunAssertionIds.length} un-run excluded` : ""} — rubric.anchorFunctionality)`;
-        parsed.scores.functionality = cap;
-      }
+  const runnable = runnableAssertions(assertions, unrunAssertionIds);
+  const passed = runnable.filter((a) => a.pass).length;
+  if (runnable.length > 0 && passed < runnable.length) {
+    const cap = Math.round((100 * passed) / runnable.length);
+    if (parsed.scores.functionality > cap) {
+      capNote = `functionality capped at ${cap} (model scored ${parsed.scores.functionality}; ${passed}/${runnable.length} assertions passed${unrunAssertionIds.length ? `; ${unrunAssertionIds.length} un-run excluded` : ""} — anchored to the assertion outcomes)`;
+      parsed.scores.functionality = cap;
     }
   }
   const weighted = computeWeighted(ctx, parsed.scores);
@@ -1788,7 +1792,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const memoryCfg = normalizeMemoryConfig(ctx.config.memory);
   const memory = memorySection(
     memoryCfg.retrieval === "relevant"
-      ? renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: req.relevantPaths, tokenBudget: memoryCfg.tokenBudget }))
+      ? renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: req.relevantPaths, tokenBudget: RELEVANT_TOKEN_BUDGET }))
       : await readMemory(ctx.paths)
   );
   const conventions = roleKind === "generator" || roleKind === "reviewer" ? await conventionsBlock(ctx) : "";
@@ -2120,9 +2124,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     const tokenBound =
       ctx.config.build.maxTokensPerItem > 0
         ? `build.maxTokensPerItem (${ctx.config.build.maxTokensPerItem} tokens)`
-        : ctx.config.build.zeroCostTokenCap > 0
-        ? `build.zeroCostTokenCap (${ctx.config.build.zeroCostTokenCap} tokens)`
-        : "no token cap configured (build.maxTokensPerItem=0, build.zeroCostTokenCap=0)";
+        : "no token cap configured (build.maxTokensPerItem=0)";
     warn(
       `role-run-${roleKind}: USD cap $${effectiveUsdCap} cannot bind because reported cost was zero or unknown; effective token bound: ${tokenBound}.`
     );

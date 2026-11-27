@@ -156,10 +156,10 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   set `codex` to run that role on Codex. `roles.generatorLocal` + item `gen: "local"` hybrid-routes
   trivial items to a local model. Roles: orienter, planner, decomposer, prototyper,
   contractGenerator, contractEvaluator, generator, evaluator, evaluatorSecond, reviewer, reflector.
-- **`build.maxBudgetUsdPerItem` / `maxTokensPerItem` / `zeroCostTokenCap`** — per-item spend caps;
+- **`build.maxBudgetUsdPerItem` / `maxTokensPerItem`** — per-item spend caps;
   crossing halts the item `BUDGET_EXCEEDED`, and the build proceeds unless a run cap also tripped
-  (`0` = no cap). `zeroCostTokenCap`
-  is the fallback when the USD cap is active but cost reports `$0`/unknown. The USD cap is a
+  (`0` = no cap). `maxTokensPerItem` is the only bound when cost reports `$0`/unknown (the old
+  `zeroCostTokenCap` fallback was retired). The USD cap is a
   **pre-re-ask** ceiling: a cap death that forfeited its report adds one bounded recovery turn
   (≤ **$4**), so size for `cap + min($4, cap)` (`build.jsonReask: false` makes it absolute).
 - **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
@@ -194,7 +194,7 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   outside its dir is rejected.
 - **Eval integrity & reliability** — provenance guards (`expectedHead`/`evalBaseRef`), a verified
   baseline (`baselineCommand`), fallback/`sameModelGrade` signaling, `build.autoRestart` (provider
-  limits) and `build.escalateAfterRounds`/`assertionEscalateAfter` (quality escalation),
+  limits) and `build.escalateAfterRounds` (quality escalation; per-assertion escalation is fixed at K=2),
   and `build.distillTechnique` — all detailed in the subskill.
 
 See **[subskills/configure.md](subskills/configure.md)** for the exact semantics of every knob
@@ -210,8 +210,7 @@ roles:
   evaluator:  { backend: claude, model: opus, effort: high } # independent grader
 ```
 Two rules of thumb: **keep `decomposer` on Claude** even when Codex builds (Codex tends to
-over-split), and on a **subscription or with Codex, cap with `maxTokensPerItem`** (or set
-`zeroCostTokenCap` as the fallback when `maxTokensPerItem` is intentionally off) — Codex
+over-split), and on a **subscription or with Codex, cap with `maxTokensPerItem`** — Codex
 reports tokens and often `costUsd: 0`, so a dollar cap alone can't bind.
 Needs `npm i @openai/codex-sdk` + the `codex` CLI (auth from `~/.codex`).
 
@@ -225,7 +224,7 @@ app and reads it. Needs Xcode + `xcodebuildmcp` + `xcodegen`. Set **`exercise.io
   target (`macos test`) + `xcresulttool` screenshots + `screencapture` (xcodebuildmcp's screenshot/
   ui-automation is simulator-only). The generator includes a UI-test target.
 
-**`exercise.ios.visual`** (iOS only, default `true`) injects the **visual-verification recipe**: a
+iOS (Simulator) guidance always injects the **visual-verification recipe**: a
 static **screenshot** chain (Read the PNG + a11y-hierarchy dump) **and** an **animation** chain
 (`simctl io … recordVideo --codec=h264` → `ffmpeg … "fps=N,scale=W:-2,tile=CxR"` → Read ONE contact
 sheet, judged start→mid→end, coarse-then-dense), plus the `#if DEBUG` launch-arg reach convention,
@@ -297,8 +296,8 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   project's own dir, not nested.
 - **Swift/Xcode + Codex judge → `exercise.sandbox: danger-full-access`.** Under `workspace-write`
   most build/test gates come back UN-RUN (83% of past verdicts vs 3%); the runner warns when it's missing.
-- **Budgets on a subscription/Codex**: use `maxTokensPerItem`; `zeroCostTokenCap` is only the
-  fallback when USD is active but cost is `$0`/unknown and `maxTokensPerItem` is off.
+- **Budgets on a subscription/Codex**: use `maxTokensPerItem` — it is the only bound when cost
+  reports `$0`/unknown.
 - **`BUDGET_EXCEEDED` ≠ crash** — the item halts; the build proceeds to the next item unless a run cap
   (`maxBudgetUsdPerRun` / `maxWallClockMinutesPerRun`) stopped it (`BUILD STOPPED — run cap`, resumable).
 - **Contracts are proportionate**: a handful of *observable product-behavior* assertions,

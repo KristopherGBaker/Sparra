@@ -4,6 +4,13 @@ import { assertionKey, assertionKeySet } from "./assertionId.ts";
 import { autoEnvBlockedKeys } from "./envBlockJudge.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type Verdict } from "./types.ts";
 
+/** A criterion scoring below this counts toward the GAN-pivot streak (formerly `pivot.threshold`). */
+export const PIVOT_THRESHOLD = 50;
+
+/** A failed assertion's streak at which its patch feedback escalates — uncapped evidence plus a
+ *  diagnose-first instruction (formerly `build.assertionEscalateAfter`). */
+export const ASSERTION_ESCALATE_AFTER = 2;
+
 export interface PivotDecision {
   pivot: boolean;
   criterion?: string;
@@ -40,7 +47,7 @@ export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config
 
   for (const c of RUBRIC_CRITERIA) {
     const score = verdict.scores[c] ?? 0;
-    if (score < config.pivot.threshold) {
+    if (score < PIVOT_THRESHOLD) {
       streaks[c] = (streaks[c] ?? 0) + 1;
       if (streaks[c]! >= config.pivot.N) {
         pivot = true;
@@ -56,7 +63,7 @@ export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config
 
 /**
  * Per-ASSERTION fail streaks — the finer-grained companion to the per-criterion GAN streaks,
- * feeding the escalation register (`build.assertionEscalateAfter`) in the patch branch.
+ * feeding the escalation register (`ASSERTION_ESCALATE_AFTER`) in the patch branch.
  *
  * Mirrors `updateStreaksAndDecide`'s guards: a BLOCKED exercise or an ALL-un-run verdict is
  * inconclusive (environment, not the artifact) and advances NO streak. Otherwise each FAILED, RUN

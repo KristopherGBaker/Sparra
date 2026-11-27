@@ -10,6 +10,7 @@ import { Paths } from "../src/paths.ts";
 import { StateStore, newState, type ItemState } from "../src/state.ts";
 import { validateDepGraph } from "../src/build/depGraph.ts";
 import { maybeResetWorkspace, type ResetDeps } from "../src/build/reset.ts";
+import { AUTO_RESTART_MAX_RESTARTS } from "../src/build/autoRestart.ts";
 import { APPROACH_CAP, FAILURE_CAP } from "../src/build/attempts.ts";
 import { TRUNCATION_MARKER } from "../src/build/feedback.ts";
 import { defaultConfig, type SparraConfig } from "../src/config.ts";
@@ -151,49 +152,29 @@ describe("cmdBuild — per-item budget guard (CHANGE 1)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("halts on build.zeroCostTokenCap when the USD cap is active but reported cost is zero", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, zeroCostTokenCap: 1000, maxRoundsPerItem: 6 });
-    const out = captureStdout();
-    const deps: Partial<BuildDeps> = {
-      ...baseDeps(),
-      decompose: async () => [items[0]!],
-      generateItem: async () => genOut({ costUsd: 0, tokens: 1000 }),
-      evaluateItem: async () => evalOut(true),
-    };
-
-    const res = await cmdBuild(ctx, { workspaceOverride: dir }, deps);
-    out.restore();
-
-    expect(ctx.store.data.build.items["item-001"]!.status).toBe("budget_exceeded");
-    expect(res.budgetExceeded).toBe(1);
-    expect(out.lines()).toMatch(/build\.zeroCostTokenCap 1000/i);
-    expect(out.lines()).toMatch(/USD cap did not bind because reported cost was zero or unknown/i);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("treats missing costUsd as zero for the fallback cap and keeps item cost finite", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, zeroCostTokenCap: 1000, maxRoundsPerItem: 6 });
+  it("treats missing costUsd as zero, keeps item cost finite, and warns the USD cap did not bind", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, maxRoundsPerItem: 6 });
     const out = captureStdout();
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
       decompose: async () => [items[0]!],
       generateItem: async () => ({ ...genOut({ tokens: 1000 }), costUsd: undefined as unknown as number }),
-      evaluateItem: async () => evalOut(true),
+      evaluateItem: async () => evalOut(true, { costUsd: undefined as unknown as number }),
     };
 
     await cmdBuild(ctx, { workspaceOverride: dir }, deps);
     out.restore();
 
     const st = ctx.store.data.build.items["item-001"]!;
-    expect(st.status).toBe("budget_exceeded");
+    expect(st.status).toBe("passed");
     expect(Number.isFinite(st.costUsd)).toBe(true);
     expect(st.costUsd).toBe(0);
-    expect(out.lines()).toMatch(/zero or unknown/i);
+    expect(out.lines()).toMatch(/USD cap did not bind because reported cost was zero or unknown; effective token bound: no token cap/i);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("does not halt on the zero-cost fallback when build.zeroCostTokenCap is 0", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, zeroCostTokenCap: 0, maxRoundsPerItem: 2 });
+  it("does not halt on a zero-cost item when maxTokensPerItem is off (no zero-cost fallback cap)", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, maxRoundsPerItem: 2 });
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
       decompose: async () => [items[0]!],
@@ -208,8 +189,8 @@ describe("cmdBuild — per-item budget guard (CHANGE 1)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("names explicit maxTokensPerItem as the effective cap when it overrides zeroCostTokenCap", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 50_000, zeroCostTokenCap: 1000, maxRoundsPerItem: 2 });
+  it("names explicit maxTokensPerItem as the effective cap", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 50_000, maxRoundsPerItem: 2 });
     const out = captureStdout();
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -222,12 +203,11 @@ describe("cmdBuild — per-item budget guard (CHANGE 1)", () => {
     out.restore();
 
     expect(out.lines()).toMatch(/build\.maxTokensPerItem \(50000 tokens\)/);
-    expect(out.lines()).not.toMatch(/effective token bound: build\.zeroCostTokenCap/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("does not warn or fallback-halt when reported cost is nonzero", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, zeroCostTokenCap: 1000, maxRoundsPerItem: 2 });
+  it("does not warn when reported cost is nonzero", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxTokensPerItem: 0, maxRoundsPerItem: 2 });
     const out = captureStdout();
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -513,7 +493,7 @@ describe("cmdBuild — per-assertion escalation register (U2)", () => {
   }
 
   it("escalates after K same-assertion fails: round-3 feedback uncaps #2's evidence + diagnose-first; earlier round not escalated", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 3, assertionEscalateAfter: 2 });
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 3 });
     const feedbacks: (string | undefined)[] = [];
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -538,29 +518,8 @@ describe("cmdBuild — per-assertion escalation register (U2)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("disabled (assertionEscalateAfter:0): never escalates even after repeated same-assertion fails", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 3, assertionEscalateAfter: 0 });
-    const feedbacks: (string | undefined)[] = [];
-    const deps: Partial<BuildDeps> = {
-      ...baseDeps(),
-      decompose: async () => [items[0]!],
-      generateItem: async (args) => {
-        feedbacks.push(args.feedback);
-        return genOut();
-      },
-      evaluateItem: async () => patchFailEval(),
-    };
-    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
-    for (const fb of feedbacks) {
-      if (!fb) continue;
-      expect(fb).not.toContain("DIAGNOSE FIRST");
-      expect(fb).not.toContain(longEvidence);
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it("reset on GAN pivot: the generate right after the pivot sees an empty assertionFailStreak (cleared with criterionFailStreak)", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4, assertionEscalateAfter: 2 });
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4 });
     const streaksAtGen: Record<string, number>[] = [];
     const critAtGen: Record<string, number>[] = [];
     const deps: Partial<BuildDeps> = {
@@ -1071,23 +1030,6 @@ describe("cmdBuild — flakiness RERUN gate (Q3)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("build.flakinessReruns=0 disables the gate (executor never called)", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2, flakinessReruns: 0 });
-    const exec = scriptedExec([1, 1]); // would demote if it ran
-    const deps: Partial<BuildDeps> = {
-      ...baseDeps(),
-      negotiateContract: contractWithVerify,
-      decompose: async () => one,
-      generateItem: async () => genOut(),
-      evaluateItem: async () => evalOut(true),
-      execVerifyCommand: exec.fn,
-    };
-    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
-    expect(ctx.store.data.build.items["item-001"]!.status).toBe("passed");
-    expect(exec.calls).toEqual([]); // gate is OFF — no reruns at all
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it("a contract with no verify commands leaves the pass untouched (nothing to rerun)", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2 });
     const exec = scriptedExec([1]);
@@ -1276,7 +1218,7 @@ describe("cmdBuild — quality escalation routing (Q5)", () => {
 
   it("limit interplay: a limitHit on the ESCALATED role still routes through its own fallback chain", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6, escalateAfterRounds: 1 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.generator = {
       backend: "codex", model: "mid-model",
       escalation: { backend: "codex", model: "strong-model", fallback: { backend: "claude", model: "opus" } },
@@ -1303,7 +1245,7 @@ describe("cmdBuild — quality escalation routing (Q5)", () => {
 
   it("limit interplay: a limit-triggered fallback round does NOT advance the escalation counter", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4, escalateAfterRounds: 2 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.generator = {
       backend: "codex", model: "mid-model",
       fallback: { backend: "claude", model: "fb-model" },
@@ -1375,7 +1317,6 @@ describe("cmdBuild — pivot workspace reset + attempt ledger (Q6)", () => {
       persistedWorkspaceDir: dir,
       recordedBranch: "sparra/test",
       branchPrefix: "sparra/", // ownership gate threaded from ctx.config.git.branchPrefix
-      resetWorkspaceEnabled: true,
       autoCommit: true,
     });
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1424,26 +1365,6 @@ describe("cmdBuild — pivot workspace reset + attempt ledger (Q6)", () => {
     };
     await cmdBuild(ctx, {}, deps);
     expect(ctx.store.data.build.items["item-001"]!.pivots).toBe(1); // the pivot DID fire
-    expect(calls).toEqual({ restore: 0, clean: 0 });
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("gate (c): pivot.resetWorkspace: false → pivot happens with NO reset op", async () => {
-    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4 });
-    ctx.config.git.autoCommit = true;
-    ctx.config.pivot.resetWorkspace = false;
-    const { calls, deps: resetDeps } = countingResetDeps();
-    const deps: Partial<BuildDeps> = {
-      ...baseDeps(),
-      prepareWorkspace: () => ({ dir, branch: "sparra/test", note: "t" }),
-      commitItem: async () => ({ ok: true, commits: 0 }),
-      decompose: async () => one,
-      maybeResetWorkspace: (args) => maybeResetWorkspace(args, resetDeps),
-      generateItem: async () => genOut(),
-      evaluateItem: failCraft,
-    };
-    await cmdBuild(ctx, {}, deps);
-    expect(ctx.store.data.build.items["item-001"]!.pivots).toBe(1);
     expect(calls).toEqual({ restore: 0, clean: 0 });
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -2371,7 +2292,7 @@ describe("cmdBuild — evaluator limitHit takes INFRA-RETRY path: round given ba
   it("evaluator limitHit → round given back (no weightedTotal:0 applied to st.lastScore); second attempt passes", async () => {
     // Wire autoRestart + fallback so the onLimit handler fires without sleeping.
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 3 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 10 };
+    ctx.config.build.autoRestart = { enabled: true };
     // A fallback model ensures onLimit returns "retry" immediately (no sleep needed).
     ctx.config.roles.evaluator = { model: "primary-eval", fallback: { model: "fallback-eval" } };
     let evalCalls = 0;
@@ -2405,7 +2326,7 @@ describe("cmdBuild — evaluator limitHit takes INFRA-RETRY path: round given ba
     // If the round were consumed as a fail, the escalation counter (failedRounds) would advance;
     // with INFRA-RETRY it must NOT.
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4, escalateAfterRounds: 1 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 10 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.evaluator = { model: "primary-eval", fallback: { model: "fallback-eval" } };
     ctx.config.roles.generator = { model: "gen-model" };
     let evalCalls = 0;
@@ -3009,7 +2930,7 @@ describe("cmdBuild — run-level budgets (U5)", () => {
   it("run wall-clock cap counts the autoRestart wait and halts the run; contrast cap 0 completes", async () => {
     const run = async (runWallCap: number) => {
       const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxWallClockMinutesPerRun: runWallCap, maxRoundsPerItem: 3 });
-      ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+      ctx.config.build.autoRestart = { enabled: true };
       ctx.config.roles.generator = { backend: "claude", model: "gen-model" }; // no fallback → must wait
       const clock = fakeClock();
       const waits: string[] = [];
@@ -3117,7 +3038,8 @@ describe("cmdBuild — run-level budgets (U5)", () => {
 
     // (c) a provider-limit pause (maxRestarts exhausted) persists the elapsed accrued up to the pause.
     const { ctx: ctx2, dir: dir2 } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 3 });
-    ctx2.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 0 };
+    ctx2.config.build.autoRestart = { enabled: true };
+    ctx2.store.data.build.restarts = AUTO_RESTART_MAX_RESTARTS; // every wait cycle already spent
     ctx2.config.roles.generator = { backend: "claude", model: "gen-model" };
     const clock2 = fakeClock();
     const { deps: deps2 } = u5Deps(clock2, two, { gen: () => (clock2.advance(2), genOut({ costUsd: 0.001, limitHit: RATE })) });

@@ -110,10 +110,6 @@ describe("reflect.dedupe config", () => {
       enabled: false,
       model: "jev-1.13.0",
       apiKeyEnv: "TYPESAFE_API_KEY",
-      autoThreshold: 0.9,
-      suggestThreshold: 0.5,
-      maxSuggestions: 3,
-      concurrency: 8,
     });
   });
 
@@ -125,8 +121,8 @@ describe("reflect.dedupe config", () => {
       fs.writeFileSync(paths.config, YAML.stringify({ permission: { mode: "auto" } }));
       expect((await loadConfig(paths)).reflect.dedupe).toEqual(defaultConfig().reflect.dedupe);
 
-      fs.writeFileSync(paths.config, YAML.stringify({ reflect: { dedupe: { enabled: true, concurrency: 2 } } }));
-      expect((await loadConfig(paths)).reflect.dedupe).toEqual({ ...defaultConfig().reflect.dedupe, enabled: true, concurrency: 2 });
+      fs.writeFileSync(paths.config, YAML.stringify({ reflect: { dedupe: { enabled: true, model: "jev-2" } } }));
+      expect((await loadConfig(paths)).reflect.dedupe).toEqual({ ...defaultConfig().reflect.dedupe, enabled: true, model: "jev-2" });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -358,7 +354,7 @@ describe("routeUpstreamFinding — semantic dedupe", () => {
     const { judge } = fakeJudge({
       L1: same(0.52), L2: same(0.7), L3: same(0.55), L4: same(0.6), L5: same(0.49, "same_defect"),
     });
-    const dest = await routeUpstreamFinding("proj", "s", "### New\nbody\n", { dedupe: dedupeCfg({ maxSuggestions: 3 }), judge });
+    const dest = await routeUpstreamFinding("proj", "s", "### New\nbody\n", { dedupe: dedupeCfg(), judge });
     const lines = fs.readFileSync(dest!, "utf8").split("\n");
     expect(lines[0]).toBe("### New");
     expect(lines.slice(1, 4)).toEqual([
@@ -370,16 +366,11 @@ describe("routeUpstreamFinding — semantic dedupe", () => {
     expect(lines[4]).toBe("body");
   });
 
-  it("A7 below suggestThreshold adds no line; maxSuggestions: 0 adds none", async () => {
+  it("A7 below suggestThreshold adds no line", async () => {
     const home = withTempHome();
     seedInbox(home, { a: "### L1\nb\n" });
     const low = await routeUpstreamFinding("p", "s1", "### N\nb\n", { dedupe: dedupeCfg(), judge: fakeJudge({ L1: same(0.49) }).judge });
     expect(fs.readFileSync(low!, "utf8")).toBe("### N\nb\n");
-    const none = await routeUpstreamFinding("p", "s2", "### N\nb\n", {
-      dedupe: dedupeCfg({ maxSuggestions: 0 }),
-      judge: fakeJudge({ L1: same(0.7) }).judge,
-    });
-    expect(fs.readFileSync(none!, "utf8")).toBe("### N\nb\n");
   });
 
   it("A7 a POSSIBLE-RECURRENCE-OF line in a later routing is not a RECURRENCE-OF claim", async () => {
@@ -518,7 +509,7 @@ describe("routeUpstreamFinding — semantic dedupe", () => {
 
   it("concurrency bound is respected (peak in-flight ≤ concurrency)", async () => {
     const home = withTempHome();
-    seedInbox(home, Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`f${i}`, `### L${i}\nb\n`])));
+    seedInbox(home, Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i}`, `### L${i}\nb\n`])));
     let active = 0;
     let peak = 0;
     const judge: PairJudge = async () => {
@@ -528,21 +519,16 @@ describe("routeUpstreamFinding — semantic dedupe", () => {
       active--;
       return same(0.1, "unrelated");
     };
-    await routeUpstreamFinding("p", "s", "### N\nb\n", { dedupe: dedupeCfg({ concurrency: 2 }), judge });
-    expect(peak).toBe(2);
+    await routeUpstreamFinding("p", "s", "### N\nb\n", { dedupe: dedupeCfg(), judge });
+    expect(peak).toBe(8); // the fixed reflectDedupe concurrency (12 pairs queued)
   });
 
   it("A18 invalid config values normalize to defaults with ONE warn and still route", async () => {
     const bads: Partial<Record<keyof ReflectDedupeConfig, unknown>>[] = [
-      { autoThreshold: NaN },
-      { autoThreshold: 1.5 },
-      { suggestThreshold: -0.2 },
-      { suggestThreshold: 0.95 }, // > autoThreshold default
-      { concurrency: 0 },
-      { concurrency: 2.5 },
-      { maxSuggestions: -1 },
-      { maxSuggestions: 1.5 },
-      { autoThreshold: "high", concurrency: 0 }, // several bad values → still one warn
+      { model: "" },
+      { model: 5 },
+      { apiKeyEnv: "  " },
+      { model: "", apiKeyEnv: 7 }, // several bad values → still one warn
     ];
     for (const bad of bads) {
       const home = withTempHome();
@@ -568,7 +554,7 @@ describe("routeUpstreamFinding — semantic dedupe", () => {
     const cap = captureLog();
     try {
       await routeUpstreamFinding("p", "s", "### N\nb\n", {
-        dedupe: dedupeCfg({ autoThreshold: 0.8, suggestThreshold: 0.8 }),
+        dedupe: dedupeCfg({ model: "jev-1.14.0" }),
         judge: fakeJudge({}).judge,
       });
     } finally {

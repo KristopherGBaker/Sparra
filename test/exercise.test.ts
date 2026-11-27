@@ -45,7 +45,7 @@ describe("iosGuidance", () => {
   it("drives the configured CLI help-first and uses screenshots + the UI hierarchy", () => {
     const cfg = defaultConfig();
     cfg.exercise.mechanism = "ios";
-    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "MyApp", simulator: "iPhone 16", platform: "ios", visual: true };
+    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "MyApp", simulator: "iPhone 16", platform: "ios" };
     const g = iosGuidance(cfg);
     expect(g).toContain("xcodebuildmcp --help"); // help-first discovery
     expect(g).toContain("MyApp");
@@ -59,7 +59,7 @@ describe("iosGuidance", () => {
 
   it("tells the evaluator to discover an available simulator when none is pinned", () => {
     const cfg = defaultConfig();
-    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios", visual: true };
+    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios" };
     const g = iosGuidance(cfg);
     expect(g).toMatch(/simctl list devices available/);
     expect(g).toMatch(/pick an available/i);
@@ -67,7 +67,7 @@ describe("iosGuidance", () => {
 
   it("falls back to raw Apple tooling when no CLI is configured", () => {
     const cfg = defaultConfig();
-    cfg.exercise.ios = { cli: "", scheme: "", simulator: "iPhone 16", platform: "ios", visual: true };
+    cfg.exercise.ios = { cli: "", scheme: "", simulator: "iPhone 16", platform: "ios" };
     const g = iosGuidance(cfg);
     expect(g).toMatch(/xcrun simctl/);
     expect(g).toMatch(/Read tool/);
@@ -76,7 +76,7 @@ describe("iosGuidance", () => {
   it("for a macOS app, drives XCUITest + xcresult/screencapture and AVOIDS the simulator path", () => {
     const cfg = defaultConfig();
     cfg.exercise.mechanism = "ios";
-    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos", visual: true };
+    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos" };
     const g = iosGuidance(cfg);
     expect(g).toMatch(/macOS app/);
     expect(g).toMatch(/XCUITest/); // the deterministic UI spine
@@ -91,24 +91,24 @@ describe("iosGuidance", () => {
   it("wires the ios guidance into the exerciser for the ios mechanism", () => {
     const cfg = defaultConfig();
     cfg.exercise.mechanism = "ios";
-    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "App", simulator: "iPhone 16", platform: "ios", visual: true };
+    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "App", simulator: "iPhone 16", platform: "ios" };
     const ex = buildExerciser(cfg, "/tmp/work");
     expect(ex.guidance).toContain("xcodebuildmcp");
     expect(ex.allowedTools).toContain("mcp__exercise__run_command");
   });
 });
 
-/** iOS config with the visual knob on (the default) — used across the visual-recipe assertions. */
+/** iOS Simulator config — used across the visual-recipe assertions. */
 function iosVisualOn(): ReturnType<typeof defaultConfig> {
   const cfg = defaultConfig();
   cfg.exercise.mechanism = "ios";
-  cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "MyApp", simulator: "iPhone 16", platform: "ios", visual: true };
+  cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "MyApp", simulator: "iPhone 16", platform: "ios" };
   return cfg;
 }
 
 describe("iosGuidance — visual verification recipe (exercise.ios.visual)", () => {
-  it("defaults the visual knob ON so the real iosGuidance carries the recipe", () => {
-    expect(defaultConfig().exercise.ios.visual).toBe(true);
+  it("always carries the recipe (the retired exercise.ios.visual knob is gone)", () => {
+    expect(defaultConfig().exercise.ios).not.toHaveProperty("visual");
     const g = iosGuidance(iosVisualOn());
     expect(g).toMatch(/VISUAL VERIFICATION/);
   });
@@ -180,38 +180,15 @@ describe("iosGuidance — visual verification recipe (exercise.ios.visual)", () 
     expect(g).toMatch(/launch-arg hooks/);
   });
 
-  // Assertion 9: byte-identical off-paths — the recipe is a pure appended suffix, nothing else changes.
-  it("knob-OFF iOS guidance is byte-identical to the pre-recipe output (visual section is a pure suffix)", () => {
-    const on = iosVisualOn();
-    const off = iosVisualOn();
-    off.exercise.ios.visual = false;
-    const gOn = iosGuidance(on);
-    const gOff = iosGuidance(off);
-    expect(gOn).not.toBe(gOff); // the knob actually flips the section on
-    expect(gOn.startsWith(gOff)).toBe(true); // and does so purely by appending — the prefix is untouched
-    expect(gOff).not.toMatch(/VISUAL VERIFICATION|recordVideo|ffmpeg/); // no recipe leaks into the off-path
+  it("the raw-tooling (no-CLI) iOS path carries the recipe too", () => {
+    const cfg = iosVisualOn();
+    cfg.exercise.ios = { cli: "", scheme: "", simulator: "iPhone 16", platform: "ios" };
+    expect(iosGuidance(cfg)).toContain("recordVideo");
   });
 
-  it("knob-OFF also holds for the raw-tooling (no-CLI) iOS path", () => {
-    const on = iosVisualOn();
-    on.exercise.ios = { cli: "", scheme: "", simulator: "iPhone 16", platform: "ios", visual: true };
-    const off = iosVisualOn();
-    off.exercise.ios = { cli: "", scheme: "", simulator: "iPhone 16", platform: "ios", visual: false };
-    const gOn = iosGuidance(on);
-    const gOff = iosGuidance(off);
-    expect(gOn.startsWith(gOff)).toBe(true);
-    expect(gOff).not.toMatch(/VISUAL VERIFICATION|recordVideo/);
-    expect(gOn).toContain("recordVideo");
-  });
-
-  it("macOS guidance is unaffected by the visual knob (byte-identical) and never carries the simulator recipe", () => {
-    const on = iosVisualOn();
-    on.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos", visual: true };
-    const off = iosVisualOn();
-    off.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos", visual: false };
-    const gOn = iosGuidance(on);
-    const gOff = iosGuidance(off);
-    expect(gOn).toBe(gOff); // visual knob is a no-op on macOS
-    expect(gOn).not.toMatch(/recordVideo|VISUAL VERIFICATION/);
+  it("macOS guidance never carries the simulator recipe", () => {
+    const cfg = iosVisualOn();
+    cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos" };
+    expect(iosGuidance(cfg)).not.toMatch(/recordVideo|VISUAL VERIFICATION/);
   });
 });

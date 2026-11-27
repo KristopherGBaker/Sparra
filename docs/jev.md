@@ -10,7 +10,7 @@ exactly as it would without Jev. Jev **never grades an artifact** and never deci
 
 | Knob | Where it asks | What Jev's answer does | Sent to TypeSafe |
 |---|---|---|---|
-| [`reflect.dedupe`](configuration.md) | each finding routed to the upstream reflect inbox, paired with each live entry | top band (≥ `autoThreshold`, 0.9) auto-merges as a recurrence; the middle band is printed as a suggestion | holdout-redacted finding text |
+| [`reflect.dedupe`](configuration.md) | each finding routed to the upstream reflect inbox, paired with each live entry | top band (≥ 0.9, fixed in `DEDUPE_BANDS`) auto-merges as a recurrence; the middle band is printed as a suggestion | holdout-redacted finding text |
 | `reflect.shippedCheck` (`reflect --upstream --check-shipped`) — **removed 2026-11-27** | each live inbox finding × each recent non-merge commit | printed ready-to-run `--done` suggestions; never triaged | finding text + commit subject/body |
 | [`evaluator.envBlockJudge`](configuration.md) | each FAILED runnable assertion in a verdict | the strict `auto` band freezes pivot / per-assertion streaks and surfaces `envBlockedAssertionIds` to the conductor; the verdict is **never** changed | redacted evidence for that one assertion (holdout-marked evidence is skipped) |
 | `conduct.shadowJudge` — **removed 2026-11-27** | every `sparra conduct` judgment point | recorded as `shadow` beside the real resolution in `run.json` — calibration data only, never obeyed | the decision's holdout-safe question + scalar context |

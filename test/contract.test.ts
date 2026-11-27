@@ -324,14 +324,13 @@ describe("negotiateContract — harness verify-probe on agreement", () => {
     fs.rmSync(wt, { recursive: true, force: true });
   });
 
-  it("contract.probeVerifyCommands=false skips the probe entirely (executor never called)", async () => {
+  it("the probe is always on: the retired contract.probeVerifyCommands key no longer exists", async () => {
+    expect(defaultConfig().contract).not.toHaveProperty("probeVerifyCommands");
     const { ctx, root, wt } = await makeCtx();
-    ctx.config.contract.probeVerifyCommands = false;
     const session = fakeSession(() => "mytool --bogus");
     const exec = vi.fn<CommandExecutor>(async (_ws, cmd) => usage(cmd));
-    const res = await negotiateContract(ctx, item, wt, 1, "", wt, session.fn, exec);
-    expect(res.agreed).toBe(true); // broken command sails through — probe is OFF
-    expect(exec).not.toHaveBeenCalled();
+    await negotiateContract(ctx, item, wt, 1, "", wt, session.fn, exec);
+    expect(exec).toHaveBeenCalled();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(wt, { recursive: true, force: true });
   });
@@ -634,10 +633,10 @@ describe("U-B delta-critique — prompt + skill + docs", () => {
 });
 
 describe("Q3 config defaults + prompt edits", () => {
-  it("knobs default on: contract.probeVerifyCommands=true, build.flakinessReruns=2", () => {
+  it("the probe and the flakiness rerun count are fixed, not config knobs", () => {
     const cfg = defaultConfig();
-    expect(cfg.contract.probeVerifyCommands).toBe(true);
-    expect(cfg.build.flakinessReruns).toBe(2);
+    expect(cfg.contract).not.toHaveProperty("probeVerifyCommands");
+    expect(cfg.build).not.toHaveProperty("flakinessReruns");
   });
 
   it("contract prompts no longer demand a model-side dry-run, still check the real surface, and reference the harness probe", () => {

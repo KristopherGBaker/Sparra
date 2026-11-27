@@ -28,7 +28,7 @@ export interface ItemState {
   criterionFailStreak: Record<string, number>;
   /** Consecutive rounds each ASSERTION (keyed by id) has FAILED — the finer-grained companion to
    *  `criterionFailStreak`. Drives the escalation register: once an id reaches
-   *  `build.assertionEscalateAfter`, the patch feedback uncaps its evidence + demands a root-cause
+   *  `ASSERTION_ESCALATE_AFTER` (src/build/pivot.ts), the patch feedback uncaps its evidence + demands a root-cause
    *  diagnosis. Advanced only on evaluated, non-blocked, non-all-un-run rounds (un-run ids excluded);
    *  reset to `{}` on a GAN pivot alongside `criterionFailStreak`. */
   assertionFailStreak?: Record<string, number>;
@@ -153,7 +153,7 @@ export interface SparraState {
     workspaceNote?: string;
     /** Monotonic trace-file sequence within the run. */
     traceSeq?: number;
-    /** Total auto-restart wait cycles spent this run (bounded by build.autoRestart.maxRestarts). */
+    /** Total auto-restart wait cycles spent this run (bounded by AUTO_RESTART_MAX_RESTARTS). */
     restarts?: number;
     /** Epoch-ms the current limit window reopens, while the loop is sleeping on it (else unset).
      *  Surfaced by `status` so a paused build reads as "waiting until …", not hung. */

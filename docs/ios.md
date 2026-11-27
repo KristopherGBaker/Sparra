@@ -13,7 +13,7 @@ Two platforms, set by **`exercise.ios.platform`**:
 - **`xcodebuildmcp`** CLI: `brew tap getsentry/xcodebuildmcp && brew install xcodebuildmcp` (or `npm i -g xcodebuildmcp@latest`).
 - **XcodeGen**: `brew install xcodegen` (projects are defined by `project.yml`, not a hand-authored `.pbxproj`).
 - *(optional)* **SwiftFormat** + **SwiftLint** for format-on-write: `brew install swiftformat swiftlint`.
-- *(optional)* **ffmpeg**: `brew install ffmpeg`. Needed only for **animation** verification (`exercise.ios.visual: true`, the default) — the evaluator tiles a Simulator screen recording into one contact sheet with `ffmpeg`. Absent → the animation gate is **UN-RUN** (environment-blocked), never failed; static screenshots don't need it.
+- *(optional)* **ffmpeg**: `brew install ffmpeg`. Needed only for **animation** verification (the visual-verification recipe, always on) — the evaluator tiles a Simulator screen recording into one contact sheet with `ffmpeg`. Absent → the animation gate is **UN-RUN** (environment-blocked), never failed; static screenshots don't need it.
 - *(optional)* **xcbeautify**: `brew install xcbeautify`. When present, the guidance has the agent pipe raw `xcodebuild` through `xcbeautify -qq` (with `set -o pipefail`) for concise build logs — fewer tokens, easier to read; it re-runs verbose to diagnose a failure. Absent → plain `xcodebuild`.
 
 ## Config
@@ -48,7 +48,7 @@ On `mechanism: ios` the generator is given the house Swift conventions automatic
 - **Deterministic-reach hooks** — the generator exposes `#if DEBUG` **launch-arg hooks** (reading `ProcessInfo.processInfo.arguments`) so the evaluator can jump straight to a UI state via `simctl launch … <args>` (a feature flag, skip-onboarding, seed a fixture, optionally auto-trigger the interaction). This is what makes the screenshots/animation captures below *reliable* — the evaluator reaches the exact state under test instead of hand-navigating.
 
 ## Visual verification (screenshots + animation contact sheets)
-With **`exercise.ios.visual: true`** (the default), the iOS exerciser guidance carries a **visual-verification recipe** so the multimodal evaluator can put *eyes* on Simulator-runnable UI **and animation** — the dimension code review is blind to. The evaluator runs these commands itself (Sparra encodes the recipe, it doesn't run a capture pipeline).
+The iOS (Simulator) exerciser guidance always carries a **visual-verification recipe** so the multimodal evaluator can put *eyes* on Simulator-runnable UI **and animation** — the dimension code review is blind to. The evaluator runs these commands itself (Sparra encodes the recipe, it doesn't run a capture pipeline).
 
 **Static UI → screenshot.** Boot a simulator (`xcrun simctl boot <udid>`), build into a **repo-local `-derivedDataPath`**, named **`DerivedData/`** (that name — and any `DerivedData*`/`derived-data*` variant — is excluded from the source-integrity guard; an unrecognized output dir is not, and its intermediates get reported as artifact writes that void the verdict) — passing **`CODE_SIGNING_ALLOWED=NO`** when driving raw `xcodebuild` for an unsigned Simulator build (unsigned Sim + SPM resource bundles) — then `xcrun simctl install <udid> <app>`, `xcrun simctl launch <udid> <bundle> <launch-args>`, and `xcrun simctl io <udid> screenshot <file>.png`. The evaluator **Reads the PNG** and judges it, complemented by an **accessibility-hierarchy dump** for deterministic assertions.
 
@@ -63,8 +63,7 @@ The evaluator **Reads the single contact sheet** and judges the **start→mid→
 
 **Honest boundary (the evidence must state it).** These captures **prove** geometry / layout / nav structure / transition *shape*. They do **not** prove motion feel, jank, frame pacing (120 Hz), gesture interruptibility, or Simulator-gated **GPU/ML** (Metal / Neural Engine) paths — the evaluator must **not** claim those from a screenshot or contact sheet.
 
-**UN-RUN semantics.** If the Simulator is unavailable (or `recordVideo`/`ffmpeg` for an animation gate), the affected visual gates — **static screenshot gates included** — are **UN-RUN** (environment-blocked), **never failed** and **never passed via a weaker fallback**. A screenshot only *supplements* a static-UI check; it **never** substitutes for an animation gate. Set `exercise.ios.visual: false` for the pre-recipe guidance (byte-identical to before the knob existed).
-
+**UN-RUN semantics.** If the Simulator is unavailable (or `recordVideo`/`ffmpeg` for an animation gate), the affected visual gates — **static screenshot gates included** — are **UN-RUN** (environment-blocked), **never failed** and **never passed via a weaker fallback**. A screenshot only *supplements* a static-UI check; it **never** substitutes for an animation gate.
 ## macOS apps (no simulator)
 Set `exercise.ios.platform: macos`. A Mac app runs on the host, and xcodebuildmcp's `screenshot`/`ui-automation` tools are **simulator-only** (its `macos` workflow has build/launch/`stop`/`test` but no UI tools). So Sparra verifies a Mac UI through **XCUITest**, not simulator screenshots:
 

@@ -606,16 +606,6 @@ describe("evaluateItem — exercising evaluator scratch + integrity guard", () =
     }
   });
 
-  it("exercise.requireObservedRun: false opts out — cli + 'none' + model pass stays PASS (Q2)", async () => {
-    const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.mechanism = "cli";
-    ctx.config.exercise.requireObservedRun = false;
-    const out = await runWithExerciser(recorder(PASS_JSON), "none", dir, ctx);
-    expect(out.verdict.verdict).toBe("pass");
-    expect(out.verdict.blocking.join(" ")).not.toContain(UNOBSERVED_NOTE);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it("a FAILING verdict with 'none' observed stays fail WITHOUT the unobserved-pass note (gate targets passes only) (Q2)", async () => {
     const failJson =
       '```json\n{"assertions":[{"id":1,"pass":false,"evidence":"broken"}],' +
@@ -814,7 +804,7 @@ describe("evaluateItem — JSON re-ask on no-parseable-verdict (Q7d)", () => {
 
   it("re-asks ONCE, resuming the SAME session; a valid verdict on the re-ask is parsed, NOT forced FAIL", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false; // isolate the re-ask from the observed-run gate
+    ctx.config.exercise.mechanism = "custom"; // isolate the re-ask from the observed-run gate (custom is exempt)
     const rec = seqRecorder(["no verdict json here", PASS_JSON]);
     const out = await runSeq(ctx, dir, rec);
     expect(rec.calls).toHaveLength(2);
@@ -896,7 +886,7 @@ describe("evaluateItem — re-ask is tightCap/text-only + model-aware budget flo
 
   it("resumed re-ask request is one turn, text-only, and read-only via the shared reportReaskOverrides tightCap", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const rec = seqRecorder(["no verdict json here", PASS_JSON]);
     await runSeq(ctx, dir, rec);
     expect(rec.calls).toHaveLength(2);
@@ -915,7 +905,7 @@ describe("evaluateItem — re-ask is tightCap/text-only + model-aware budget flo
 
   it("wrong-shape re-ask keeps the field-targeted verdictReaskPrompt under the same tightCap", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const wrongShape = '```json\n{"verdict":"fail","blocking":["broken"],"notes":"n"}\n```'; // has verdict, no scores
     const rec = seqRecorder([wrongShape, PASS_JSON]);
     await runSeq(ctx, dir, rec);
@@ -929,7 +919,7 @@ describe("evaluateItem — re-ask is tightCap/text-only + model-aware budget flo
 
   it("(budget floor) constrained run cap ($1) → resumed maxBudgetUsd clamped in (0, 1]", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const rec = seqRecorder(["no verdict json here", PASS_JSON]);
     await runSeq(ctx, dir, rec, 1);
     expect(rec.calls[1]!.maxBudgetUsd).toBeGreaterThan(0);
@@ -939,7 +929,7 @@ describe("evaluateItem — re-ask is tightCap/text-only + model-aware budget flo
 
   it("(budget floor) unlimited run cap (0) → resumed maxBudgetUsd covers an expensive opus turn ($1.5775)", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const rec = seqRecorder(["no verdict json here", PASS_JSON]);
     await runSeq(ctx, dir, rec, 0);
     expect(rec.calls[1]!.maxBudgetUsd).toBeGreaterThan(1.5775);
@@ -948,7 +938,7 @@ describe("evaluateItem — re-ask is tightCap/text-only + model-aware budget flo
 
   it("(budget floor) roomy run cap ($25) → resumed maxBudgetUsd covers the expensive turn AND stays tighter than the run", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const rec = seqRecorder(["no verdict json here", PASS_JSON]);
     await runSeq(ctx, dir, rec, 25);
     expect(rec.calls[1]!.maxBudgetUsd).toBeGreaterThan(1.5775);
@@ -1009,7 +999,7 @@ describe("evaluateItem — TARGETED re-ask on a WRONG-SHAPE verdict (U-C #7)", (
 
   it("a valid verdict on the wrong-shape re-ask is parsed and used (no forced FAIL)", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.exercise.requireObservedRun = false;
+    ctx.config.exercise.mechanism = "custom"; // exempt from the observed-run gate
     const rec = seqRecorder([GAMEABLE_WRONG_SHAPE, PASS_JSON]);
     const out = await runSeq(ctx, dir, rec);
     expect(rec.calls).toHaveLength(2);
@@ -1114,15 +1104,6 @@ describe("evaluateItem — assertion-anchored functionality cap (Q4, rubric.anch
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("opt-out: rubric.anchorFunctionality=false ⇒ no cap even with failures", async () => {
-    const { ctx, dir } = await makeCtx();
-    ctx.config.rubric.anchorFunctionality = false;
-    const out = await run(ctx, dir, recorder(verdictJson([true, true, false, false], 95)), cleanIntegrityDeps);
-    expect(out.verdict.scores.functionality).toBe(95);
-    expect(out.verdict.weightedTotal).toBe(91.5);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it("zero assertions listed ⇒ no cap (division guard), existing behavior preserved", async () => {
     const { ctx, dir } = await makeCtx();
     const out = await run(ctx, dir, recorder(verdictJson([], 95)), cleanIntegrityDeps);
@@ -1133,9 +1114,9 @@ describe("evaluateItem — assertion-anchored functionality cap (Q4, rubric.anch
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("the knob defaults ON: a fresh defaultConfig applies the cap with no config edits", async () => {
+  it("always on: a fresh defaultConfig applies the cap with no config edits", async () => {
     const { ctx, dir } = await makeCtx();
-    expect(ctx.config.rubric.anchorFunctionality).toBe(true); // default
+    expect(ctx.config.rubric).not.toHaveProperty("anchorFunctionality"); // retired into code
     const out = await run(ctx, dir, recorder(verdictJson([false], 100)), cleanIntegrityDeps);
     expect(out.verdict.scores.functionality).toBe(0); // 0/1 passed
     fs.rmSync(dir, { recursive: true, force: true });

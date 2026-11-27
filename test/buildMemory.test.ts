@@ -15,6 +15,7 @@ import {
   renderLearnings,
   selectLearnings,
   TECHNIQUE_MARKER,
+  RELEVANT_TOKEN_BUDGET,
   type MemoryRecord,
 } from "../src/memory.ts";
 import type { Ctx } from "../src/context.ts";
@@ -67,7 +68,6 @@ async function makeCtx(over: { build?: Partial<SparraConfig["build"]>; memory?: 
   const config = defaultConfig();
   config.build = { ...config.build, ...over.build };
   if (over.memory) config.memory = { ...config.memory, ...over.memory };
-  config.pivot = { ...config.pivot, resetWorkspace: false };
   return { ctx: { root: dir, paths, config, store }, dir };
 }
 function baseDeps(): Partial<BuildDeps> {
@@ -130,30 +130,29 @@ describe("build per-item memory read — memory.retrieval", () => {
   });
 
   it("contrast 'relevant': path-ranked text from item.relevantPaths, different from the recent text", async () => {
-    const { ctx, dir } = await makeCtx({ build: { maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 }, memory: { retrieval: "relevant", tokenBudget: 60 } });
+    const { ctx, dir } = await makeCtx({ build: { maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 }, memory: { retrieval: "relevant" } });
     await seedMemory(ctx.paths);
     const recent = await readMemory(ctx.paths);
-    const want = renderLearnings(selectLearnings(await readRecords(ctx.paths), { item: "item-001", paths: ["src/build/pivot.ts"], tokenBudget: 60 }));
+    const want = renderLearnings(selectLearnings(await readRecords(ctx.paths), { item: "item-001", paths: ["src/build/pivot.ts"], tokenBudget: RELEVANT_TOKEN_BUDGET }));
     const { seen, deps } = capturingDeps(withPaths);
     await cmdBuild(ctx, { workspaceOverride: dir }, deps);
     for (const got of [seen.contract, seen.gen, seen.eval]) {
       expect(got).toBe(want);
       expect(got).toContain(RELEVANT);
       expect(got).not.toBe(recent);
-      expect(Math.ceil(got!.length / 4)).toBeLessThanOrEqual(60);
+      expect(Math.ceil(got!.length / 4)).toBeLessThanOrEqual(RELEVANT_TOKEN_BUDGET);
     }
   });
 
   it("'relevant' with NO relevantPaths: non-empty, most-recent selection within the budget", async () => {
-    const { ctx, dir } = await makeCtx({ build: { maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 }, memory: { retrieval: "relevant", tokenBudget: 60 } });
+    const { ctx, dir } = await makeCtx({ build: { maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 }, memory: { retrieval: "relevant" } });
     await seedMemory(ctx.paths);
     const recs = await readRecords(ctx.paths);
     const { seen, deps } = capturingDeps(noPaths);
     await cmdBuild(ctx, { workspaceOverride: dir }, deps);
     const got = seen.gen!;
     expect(got.length).toBeGreaterThan(0);
-    expect(Math.ceil(got.length / 4)).toBeLessThanOrEqual(60);
-    expect(got).not.toContain(RELEVANT);
+    expect(Math.ceil(got.length / 4)).toBeLessThanOrEqual(RELEVANT_TOKEN_BUDGET);
     // exactly the newest records (by `at`, ties → later appended) that fit
     const newest = [...recs].reverse().sort((a, b) => (a.at! < b.at! ? 1 : a.at! > b.at! ? -1 : 0));
     const lines = got.split("\n");
@@ -330,26 +329,25 @@ describe("roleRun memory read — memory.retrieval", () => {
   });
 
   it("contrast 'relevant': RoleRunRequest.relevantPaths drives a different, path-ranked section", async () => {
-    const { ctx } = await makeCtx({ memory: { retrieval: "relevant", tokenBudget: 60 } });
+    const { ctx } = await makeCtx({ memory: { retrieval: "relevant" } });
     await seedMemory(ctx.paths);
     const rec = recorder();
     await runRole({ ctx, roleKind: "generator", brief: "Build it.", relevantPaths: ["src/build/pivot.ts"], runSessionFn: rec.fn });
-    const want = memorySection(renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: ["src/build/pivot.ts"], tokenBudget: 60 })));
+    const want = memorySection(renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: ["src/build/pivot.ts"], tokenBudget: RELEVANT_TOKEN_BUDGET })));
     expect(rec.calls[0]!.prompt).toContain(want);
     expect(rec.calls[0]!.prompt).toContain(RELEVANT);
     expect(rec.calls[0]!.prompt).not.toContain(memorySection(await readMemory(ctx.paths)));
   });
 
   it("'relevant' without relevantPaths: a non-empty most-recent section within the budget", async () => {
-    const { ctx } = await makeCtx({ memory: { retrieval: "relevant", tokenBudget: 60 } });
+    const { ctx } = await makeCtx({ memory: { retrieval: "relevant" } });
     await seedMemory(ctx.paths);
     const rec = recorder();
     await runRole({ ctx, roleKind: "generator", brief: "Build it.", runSessionFn: rec.fn });
-    const text = renderLearnings(selectLearnings(await readRecords(ctx.paths), { tokenBudget: 60 }));
+    const text = renderLearnings(selectLearnings(await readRecords(ctx.paths), { tokenBudget: RELEVANT_TOKEN_BUDGET }));
     expect(text.length).toBeGreaterThan(0);
-    expect(Math.ceil(text.length / 4)).toBeLessThanOrEqual(60);
+    expect(Math.ceil(text.length / 4)).toBeLessThanOrEqual(RELEVANT_TOKEN_BUDGET);
     expect(rec.calls[0]!.prompt).toContain(memorySection(text));
-    expect(rec.calls[0]!.prompt).not.toContain(RELEVANT);
   });
 });
 

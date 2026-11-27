@@ -14,7 +14,7 @@ import fs from "node:fs";
 export interface GcOpts {
   /** Delete the orphans. Without it, gc only lists (dry-run). */
   yes?: boolean;
-  /** Override `scratch.orphanAgeHours` for owner-less folders. */
+  /** Override `DEFAULT_ORPHAN_AGE_HOURS` for owner-less folders. */
   olderThanHours?: number;
   json?: boolean;
 }
@@ -44,7 +44,7 @@ export interface GcDeps {
  * `sparra gc [--yes] [--older-than <hours>] [--json]` — list every `sprj-*` role scratch folder in the
  * temp dir with its state (live / orphan / recent / foreign) and size, and with `--yes` delete the
  * orphans. A folder whose owner pid is running is never deleted; an owner-less (older-Sparra) folder
- * is an orphan only once idle for `--older-than` (default `scratch.orphanAgeHours`); a `foreign`
+ * is an orphan only once idle for `--older-than` (default `DEFAULT_ORPHAN_AGE_HOURS`, 6); a `foreign`
  * entry (a symlink, another uid's dir, or a symlinked / other-uid owner file) is never deleted.
  * Dry-run by default.
  */
@@ -52,7 +52,7 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
   const scan = deps.scan ?? scanScratch;
   const sizeOf = deps.sizeOf ?? dirSizeBytes;
   const remove = deps.remove ?? ((d: string) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 2 }));
-  const orphanAgeHours = opts.olderThanHours ?? config?.scratch?.orphanAgeHours ?? DEFAULT_ORPHAN_AGE_HOURS;
+  const orphanAgeHours = opts.olderThanHours ?? DEFAULT_ORPHAN_AGE_HOURS;
   // A foreign entry is never sized (no walk of a tree this user can't prove it owns) or deleted.
   const rows: GcRow[] = scan({ baseDir: os.tmpdir(), ...deps.scanOpts, orphanAgeHours }).map((e) => ({
     ...e,

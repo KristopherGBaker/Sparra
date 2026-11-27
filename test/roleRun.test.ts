@@ -544,9 +544,8 @@ describe("runRole — safety intent + wiring", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("warns on missing role-run cost under an active USD cap and names zeroCostTokenCap when it is the configured fallback", async () => {
+  it("warns on missing role-run cost under an active USD cap and names the (absent) token cap", async () => {
     const { ctx, dir } = await makeCtx();
-    ctx.config.build.zeroCostTokenCap = 9999;
     const out = captureStdout();
     const fn = async (): Promise<RunResult> => ({
       ok: true,
@@ -566,7 +565,7 @@ describe("runRole — safety intent + wiring", () => {
     out.restore();
 
     expect(out.lines()).toMatch(/zero or unknown/i);
-    expect(out.lines()).toMatch(/build\.zeroCostTokenCap \(9999 tokens\)/);
+    expect(out.lines()).toMatch(/no token cap configured \(build\.maxTokensPerItem=0\)/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -3065,17 +3064,6 @@ describe("runRole evaluator — anchored functionality cap (parity with evaluate
     expect(r.verdict?.notes).toContain("model scored 90");
     expect(r.verdict?.notes).toContain("1/2 assertions passed");
     expect(r.verdict?.notes).toContain("model notes"); // the model's own notes survive the append
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("anchorFunctionality OFF → uncapped, no note", async () => {
-    const { ctx, dir } = await makeCtx();
-    ctx.config.rubric.anchorFunctionality = false;
-    const ev = recorder(anchorEvalJson(MIXED_ASSERTS, 90));
-    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: ev.fn, integrityDeps: cleanIntegrityDeps });
-    expect(r.verdict?.scores.functionality).toBe(90);
-    expect(r.verdict?.weightedTotal).toBe(88.5);
-    expect(r.verdict?.notes).not.toContain("capped");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

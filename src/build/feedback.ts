@@ -39,7 +39,7 @@ export interface FeedbackOptions {
   evidenceCap?: number;
   /** Assertion ids to ESCALATE: render their evidence UNCAPPED and prepend a diagnose-first
    *  instruction naming them (set by the patch branch once an assertion's fail streak reaches
-   *  `build.assertionEscalateAfter`). Other assertions stay capped. */
+   *  `ASSERTION_ESCALATE_AFTER`, src/build/pivot.ts). Other assertions stay capped. */
   escalateAssertionIds?: AssertionId[];
 }
 

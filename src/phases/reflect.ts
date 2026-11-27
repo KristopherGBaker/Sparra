@@ -143,7 +143,7 @@ export async function routeUpstreamFinding(
     if (!judge) {
       warn(`reflect.dedupe is enabled but $${cfg.apiKeyEnv} is not set — using exact RECURRENCE-OF matching only.`);
     } else {
-      const { decisions, failures, errorNames } = await judgeNewFindings(pending.map((p) => p.text), liveFindings, judge, cfg);
+      const { decisions, failures, errorNames } = await judgeNewFindings(pending.map((p) => p.text), liveFindings, judge);
       if (failures > 0) {
         warn(`reflect.dedupe: ${failures} pair judgment(s) failed (${errorNames.join(", ")}) — treated as no match.`);
       }

@@ -34,7 +34,6 @@ const gateInput = (over: Partial<ResetGateInput> = {}): ResetGateInput => ({
   persistedWorkspaceDir: "/ws",
   recordedBranch: "sparra/run",
   branchPrefix: "sparra/",
-  resetWorkspaceEnabled: true,
   autoCommit: true,
   ...over,
 });
@@ -42,11 +41,6 @@ const gateInput = (over: Partial<ResetGateInput> = {}): ResetGateInput => ({
 const g = (dir: string, args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" });
 
 describe("maybeResetWorkspace — safety gates (each refuses with NO reset op)", () => {
-  it("(c) pivot.resetWorkspace off → no reset", () => {
-    const { deps, calls } = fakeResetDeps();
-    expect(maybeResetWorkspace(gateInput({ resetWorkspaceEnabled: false }), deps).reset).toBe(false);
-    expect(calls).toEqual({ restore: 0, clean: 0 });
-  });
   it("(b) autoCommit off → no reset (HEAD isn't the item-start state)", () => {
     const { deps, calls } = fakeResetDeps();
     expect(maybeResetWorkspace(gateInput({ autoCommit: false }), deps).reset).toBe(false);

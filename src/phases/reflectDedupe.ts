@@ -131,8 +131,6 @@ export function createJevJudge(
   };
 }
 
-const isFraction = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
-
 /**
  * Sanitize a possibly-hand-edited `reflect.dedupe` block. Every bad value falls back to its default;
  * ONE `warn` names them all. Never throws.
@@ -148,27 +146,22 @@ export function normalizeDedupeConfig(cfg: Partial<ReflectDedupeConfig> | null |
     if (typeof src[k] === "string" && (src[k] as string).trim() !== "") out[k] = src[k] as string;
     else bad.push(k);
   }
-  for (const k of ["autoThreshold", "suggestThreshold"] as const) {
-    if (src[k] === undefined) continue;
-    if (isFraction(src[k])) out[k] = src[k] as number;
-    else bad.push(k);
-  }
-  if (out.suggestThreshold > out.autoThreshold) {
-    bad.push("suggestThreshold (above autoThreshold)");
-    out.suggestThreshold = def.suggestThreshold;
-    out.autoThreshold = def.autoThreshold;
-  }
-  if (src.concurrency !== undefined) {
-    if (Number.isInteger(src.concurrency) && (src.concurrency as number) >= 1) out.concurrency = src.concurrency as number;
-    else bad.push("concurrency");
-  }
-  if (src.maxSuggestions !== undefined) {
-    if (Number.isInteger(src.maxSuggestions) && (src.maxSuggestions as number) >= 0) out.maxSuggestions = src.maxSuggestions as number;
-    else bad.push("maxSuggestions");
-  }
   if (bad.length > 0) warn(`reflect.dedupe: invalid ${bad.join(", ")} — using defaults for ${bad.length === 1 ? "it" : "them"}.`);
   return out;
 }
+
+/** Decision bands (formerly `reflect.dedupe.autoThreshold`/`suggestThreshold`/`maxSuggestions`). */
+export interface DedupeBands {
+  /** Noul score ≥ this (and relation `same_defect`) auto-merges into the live finding. */
+  autoThreshold: number;
+  /** Noul score ≥ this (below auto) surfaces a `POSSIBLE-RECURRENCE-OF:` suggestion. */
+  suggestThreshold: number;
+  /** Max suggestion lines per new finding. */
+  maxSuggestions: number;
+}
+export const DEDUPE_BANDS: DedupeBands = { autoThreshold: 0.9, suggestThreshold: 0.5, maxSuggestions: 3 };
+/** Max concurrent pair-judge requests (formerly `reflect.dedupe.concurrency`). */
+export const DEDUPE_CONCURRENCY = 8;
 
 /** A live finding that scored ≥ suggestThreshold against a new finding. */
 export interface Candidate {
@@ -186,7 +179,7 @@ export interface DedupeDecision {
  * Pure decision over one new finding's verdicts (`verdicts[i]` is against `live[i]`, null = failed
  * pair). Depends only on scores and live-inbox order — never on completion timing.
  */
-export function decide(live: InboxFinding[], verdicts: (PairVerdict | null)[], cfg: ReflectDedupeConfig): DedupeDecision {
+export function decide(live: InboxFinding[], verdicts: (PairVerdict | null)[], cfg: DedupeBands = DEDUPE_BANDS): DedupeDecision {
   const scored: (Candidate & { order: number; relation: Relation })[] = [];
   verdicts.forEach((v, order) => {
     if (v) scored.push({ finding: live[order]!, same: v.same, relation: v.relation, order });
@@ -213,7 +206,6 @@ export async function judgeNewFindings(
   newTexts: string[],
   live: InboxFinding[],
   judge: PairJudge,
-  cfg: ReflectDedupeConfig,
 ): Promise<{ decisions: DedupeDecision[]; failures: number; errorNames: string[] }> {
   const pairs = newTexts.flatMap((_, n) => live.map((_l, l) => ({ n, l })));
   const errorNames = new Set<string>();
@@ -229,9 +221,9 @@ export async function judgeNewFindings(
         return null;
       }
     },
-    { concurrency: cfg.concurrency },
+    { concurrency: DEDUPE_CONCURRENCY },
   );
-  const decisions = newTexts.map((_, n) => decide(live, results.slice(n * live.length, (n + 1) * live.length), cfg));
+  const decisions = newTexts.map((_, n) => decide(live, results.slice(n * live.length, (n + 1) * live.length)));
   return { decisions, failures, errorNames: [...errorNames] };
 }
 

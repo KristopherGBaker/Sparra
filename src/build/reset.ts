@@ -9,7 +9,6 @@ import { spawnSync } from "node:child_process";
  * DESTRUCTIVE BY DESIGN, so it only fires when an EXACT, Sparra-owned anchor exists — every
  * gate below must hold (config AND runtime-verified), otherwise it refuses and the loop keeps
  * today's no-reset behavior:
- *   - `pivot.resetWorkspace` (config, default true)
  *   - `git.autoCommit` on — accepted prior items are committed, so HEAD == item-start exactly
  *   - a recorded Sparra branch (`state.build.branch`) — never an in-place run
  *   - the recorded branch is SPARRA-OWNED — it carries the project's `git.branchPrefix`
@@ -54,8 +53,6 @@ export interface ResetGateInput {
    * literal, so non-default prefixes keep working.
    */
   branchPrefix: string;
-  /** `pivot.resetWorkspace` (config). */
-  resetWorkspaceEnabled: boolean;
   /** `git.autoCommit` (config) — required so HEAD is exactly the item-start state. */
   autoCommit: boolean;
 }
@@ -69,7 +66,6 @@ export type ResetResult = { reset: true } | { reset: false; reason: string };
  * generator against the dirty tree.
  */
 export function maybeResetWorkspace(input: ResetGateInput, deps: ResetDeps = realResetDeps()): ResetResult {
-  if (!input.resetWorkspaceEnabled) return { reset: false, reason: "pivot.resetWorkspace is off" };
   if (!input.autoCommit) return { reset: false, reason: "git.autoCommit is off (HEAD is not the item-start state)" };
   const refusal = workspaceOwnershipRefusal(input, deps);
   if (refusal) return { reset: false, reason: refusal };

@@ -219,11 +219,11 @@ describe("orphan detection — never touches a live run's folder", () => {
 
   it("the startup sweep is off under vitest unless opted in", async () => {
     const dead = plant("sprj-0000002b", { pid: 222 });
-    expect(startupScratchSweep({ sweepOnStart: true }, { baseDir: base, isAlive: () => false })).toBeUndefined();
+    expect(startupScratchSweep({}, { baseDir: base, isAlive: () => false })).toBeUndefined();
     expect(fs.existsSync(dead)).toBe(true);
     const env = { ...process.env, SPARRA_SCRATCH_SWEEP_IN_TESTS: "1" };
-    expect(startupScratchSweep({ sweepOnStart: false }, { baseDir: base, env, isAlive: () => false })).toBeUndefined();
-    const r = await startupScratchSweep({ sweepOnStart: true }, { baseDir: base, env, isAlive: () => false });
+    expect(startupScratchSweep({ keep: true }, { baseDir: base, env, isAlive: () => false })).toBeUndefined();
+    const r = await startupScratchSweep({}, { baseDir: base, env, isAlive: () => false });
     expect(r!.removed).toEqual([dead]);
   });
 });

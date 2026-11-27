@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cmdBuild, type BuildDeps } from "../src/phases/build.ts";
-import { waitMsFor, type AutoRestartConfig } from "../src/build/autoRestart.ts";
+import { waitMsFor, AUTO_RESTART_MAX_RESTARTS, AUTO_RESTART_MAX_WAIT_SEC } from "../src/build/autoRestart.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig, type SparraConfig } from "../src/config.ts";
@@ -54,22 +54,22 @@ function baseDeps(): Partial<BuildDeps> {
 const oneItem: WorkItem[] = [{ id: "item-001", title: "first", summary: "", dependsOn: [], rationale: "" }];
 
 describe("waitMsFor", () => {
-  const cfg: AutoRestartConfig = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
-  it("sleeps until a known reset (+5s cushion), capped by maxWaitSec", () => {
+  it("sleeps until a known reset (+5s cushion), capped by AUTO_RESTART_MAX_WAIT_SEC (6h)", () => {
     const now = 1_000_000;
-    expect(waitMsFor({ kind: "usage", resetAt: now + 60_000, raw: "" }, cfg, now)).toBe(65_000);
-    // a reset far past the cap clamps to maxWaitSec
-    expect(waitMsFor({ kind: "usage", resetAt: now + 10 * 3600_000, raw: "" }, cfg, now)).toBe(3600_000);
+    expect(waitMsFor({ kind: "usage", resetAt: now + 60_000, raw: "" }, now)).toBe(65_000);
+    // a reset far past the cap clamps to the 6h single-wait cap
+    expect(AUTO_RESTART_MAX_WAIT_SEC).toBe(21_600);
+    expect(waitMsFor({ kind: "usage", resetAt: now + 10 * 3600_000, raw: "" }, now)).toBe(21_600_000);
   });
   it("falls back to one poll interval when there is no reset time", () => {
-    expect(waitMsFor({ kind: "rate", raw: "" }, cfg, 1_000_000)).toBe(300_000);
+    expect(waitMsFor({ kind: "rate", raw: "" }, 1_000_000)).toBe(300_000);
   });
 });
 
 describe("cmdBuild — auto-restart on provider limit", () => {
   it("waits for the window then retries the SAME round (no fallback configured)", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     let waited = 0;
     const genModels: string[] = [];
     let call = 0;
@@ -96,7 +96,7 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("switches to a fallback model on a DIFFERENT backend instead of waiting", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
     let waited = 0;
     const genModels: string[] = [];
@@ -126,7 +126,7 @@ describe("cmdBuild — auto-restart on provider limit", () => {
   // limit keeps the SAME-backend wait-and-retry (the INFRA path) and never switches backends.
   it("an AUTH limit does NOT switch to the other-backend fallback — it waits and retries the SAME backend", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
     let waited = 0;
     let call = 0;
@@ -156,7 +156,7 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("an evaluator AUTH limit with an other-backend fallback also stays on its backend", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: true };
     ctx.config.roles.evaluator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
     let waited = 0;
     const evalModels: string[] = [];
@@ -182,7 +182,8 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("a persistent AUTH limit with a fallback configured halts (resumable) without ever trying the fallback", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 1 };
+    ctx.config.build.autoRestart = { enabled: true };
+    ctx.store.data.build.restarts = AUTO_RESTART_MAX_RESTARTS - 1; // one wait cycle left in this run
     ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
     const genBackends: string[] = [];
     const deps: Partial<BuildDeps> = {
@@ -207,7 +208,8 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("halts the run (resumable) when maxRestarts is reached, leaving the item mid-flight", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 1 };
+    ctx.config.build.autoRestart = { enabled: true };
+    ctx.store.data.build.restarts = AUTO_RESTART_MAX_RESTARTS - 1; // one wait cycle left in this run
     let waited = 0;
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -232,7 +234,7 @@ describe("cmdBuild — auto-restart on provider limit", () => {
   // carries is NEVER consumed — st.lastScore stays unset from that round.
   it("treats an evaluator auth limit as a limit: gives the round back, never scores the 0-verdict", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 5 };
+    ctx.config.build.autoRestart = { enabled: true };
     let waited = 0;
     let evalCall = 0;
     const deps: Partial<BuildDeps> = {
@@ -262,7 +264,8 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("halts (resumable) on a persistent evaluator auth limit — never marks the item FAILED", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 6 });
-    ctx.config.build.autoRestart = { enabled: true, maxWaitSec: 3600, pollSec: 300, maxRestarts: 1 };
+    ctx.config.build.autoRestart = { enabled: true };
+    ctx.store.data.build.restarts = AUTO_RESTART_MAX_RESTARTS - 1; // one wait cycle left in this run
     let waited = 0;
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),
@@ -286,7 +289,7 @@ describe("cmdBuild — auto-restart on provider limit", () => {
 
   it("ignores limits when auto-restart is disabled (limitHit treated as a normal round)", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2 });
-    ctx.config.build.autoRestart = { enabled: false, maxWaitSec: 3600, pollSec: 300, maxRestarts: 20 };
+    ctx.config.build.autoRestart = { enabled: false };
     let waited = 0;
     const deps: Partial<BuildDeps> = {
       ...baseDeps(),

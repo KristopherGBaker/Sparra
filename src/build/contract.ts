@@ -21,6 +21,11 @@ import { isLinkedWorktree } from "../util/git.ts";
 import { parseContractAgreement } from "../roleEnvelope.ts";
 const SECTION = "## AGREED CONTRACT";
 
+/** The contract's assertion-count guide (an upper guide, scaled down per item), filled into both
+ *  contract-role prompts by this file and `roleRun.ts` (formerly `contract.assertionMin`/`Max`). */
+export const CONTRACT_ASSERTION_MIN = 6;
+export const CONTRACT_ASSERTION_MAX = 20;
+
 // Delta marker injected on round>1 evaluator calls (alongside the prior critiques). The FULL
 // re-critique rule (grade only the delta, don't reopen settled ground, don't reverse without
 // citing the round, style nits non-blocking) lives ONCE in the contract-evaluator's own system
@@ -117,8 +122,8 @@ export async function negotiateContract(
       : [];
   const vars = {
     MODE: ctx.store.data.mode,
-    ASSERTION_MIN: String(ctx.config.contract.assertionMin),
-    ASSERTION_MAX: String(ctx.config.contract.assertionMax),
+    ASSERTION_MIN: String(CONTRACT_ASSERTION_MIN),
+    ASSERTION_MAX: String(CONTRACT_ASSERTION_MAX),
     MODE_CLAUSES: contractModeClauses(ctx),
   };
   const genSystem = fill(await loadForbidRolePrompt(ctx, "contract-generator"), vars);
@@ -246,15 +251,13 @@ export async function negotiateContract(
       // rules, never spawned — the harness can never run it, so it's broken-as-shipped too).
       // A BEHAVIORAL failure is expected pre-build and does not bounce.
       const brokenCommands: string[] = [];
-      if (ctx.config.contract.probeVerifyCommands) {
-        for (const cmd of extractVerifyCommands(proposal)) {
-          // build.verifyCommands = the explicit opt-in past the executor's argv[0] allowlist.
-          const o = await exec(workspaceDir ?? ctx.root, cmd, {
-            allowPrefixes: ctx.config.build.verifyCommands,
-            env: judgeSessionEnv(),
-          });
-          if (!o.ran || classifyExec(o) === "usage") brokenCommands.push(renderExecOutcome(o));
-        }
+      for (const cmd of extractVerifyCommands(proposal)) {
+        // build.verifyCommands = the explicit opt-in past the executor's argv[0] allowlist.
+        const o = await exec(workspaceDir ?? ctx.root, cmd, {
+          allowPrefixes: ctx.config.build.verifyCommands,
+          env: judgeSessionEnv(),
+        });
+        if (!o.ran || classifyExec(o) === "usage") brokenCommands.push(renderExecOutcome(o));
       }
       if (brokenCommands.length === 0) {
         // Drop guard composes with the (clean) probe: an uncited assertion drop this round voids
