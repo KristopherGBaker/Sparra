@@ -1,5 +1,4 @@
 import { assertionKey, assertionKeySet } from "./assertionId.ts";
-import { autoEnvBlockedKeys } from "./envBlockJudge.ts";
 import type { Verdict } from "./types.ts";
 
 /**
@@ -10,8 +9,8 @@ import type { Verdict } from "./types.ts";
  * excluded; there is no grade to rank), best first:
  *   1. a PASSING verdict beats a failing one (even at a lower weighted score);
  *   2. FEWER failed assertions — an assertion counts as failed only when it did not pass AND it is
- *      neither un-run (`unrunAssertionIds`) nor Jev-judged environment-blocked (`envBlock` auto
- *      band), the same exclusion `build/pivot.ts` applies (no behavioral signal ≠ a failure);
+ *      not un-run (`unrunAssertionIds`), the same exclusion `build/pivot.ts` applies (no
+ *      behavioral signal ≠ a failure);
  *   3. FEWER blocking items;
  *   4. HIGHER weighted total;
  *   5. a full tie → the LATER round (it carries the most feedback).
@@ -30,15 +29,10 @@ export interface RoundOutcome {
 /** An evaluated round (what {@link selectBestRound} returns). */
 export type EvaluatedRoundOutcome = RoundOutcome & { verdict: "pass" | "fail" };
 
-/** Genuinely-failed assertions in a verdict: `!pass`, excluding un-run and env-blocked (auto) ids. */
-export function countFailedAssertions(verdict: Pick<Verdict, "assertions" | "unrunAssertionIds" | "envBlock">): number {
+/** Genuinely-failed assertions in a verdict: `!pass`, excluding un-run ids. */
+export function countFailedAssertions(verdict: Pick<Verdict, "assertions" | "unrunAssertionIds">): number {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
-  const envBlocked = autoEnvBlockedKeys(verdict);
-  return verdict.assertions.filter((a) => {
-    if (a.pass) return false;
-    const key = assertionKey(a.id);
-    return !unrun.has(key) && !envBlocked.has(key);
-  }).length;
+  return verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id))).length;
 }
 
 /** The rankable outcome of one evaluated round, from its (already redacted) verdict. */

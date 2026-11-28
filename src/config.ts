@@ -481,8 +481,6 @@ export interface SparraConfig {
     secondOpinion: {
       enabled: boolean;
     };
-    /** Opt-in Jev "couldn't run vs ran-and-failed" annotation of FAILED assertions. */
-    envBlockJudge: EnvBlockJudgeConfig;
   };
 
   batch: { K: number };
@@ -519,40 +517,6 @@ export interface SparraConfig {
     /** Refuse to launch below this many free GB. Default 10. */
     minFreeGb: number;
   };
-
-  /** `reflect` phase knobs. */
-  reflect: {
-    /** Opt-in semantic recurrence matching for the upstream (harness-level) inbox. */
-    dedupe: ReflectDedupeConfig;
-  };
-}
-
-/**
- * Semantic dedupe of routed harness findings against the live upstream inbox via TypeSafe's Jev
- * model (`src/phases/reflectDedupe.ts`). Enabling it SENDS holdout-redacted finding text to TypeSafe.
- */
-export interface ReflectDedupeConfig {
-  /** Opt-in. Off → exact `RECURRENCE-OF` routing only, byte-identical to before. */
-  enabled: boolean;
-  /** Pinned Jev version ID (not the moving `jev-latest` alias). */
-  model: string;
-  /** NAME of the env var holding the TypeSafe API key — never the key itself. */
-  apiKeyEnv: string;
-}
-
-/**
- * TypeSafe Jev annotation of failed assertions that likely COULD NOT EXECUTE in the grader's
- * environment (`src/build/envBlockJudge.ts`). It never changes a verdict; an `auto`-band assertion
- * only stops advancing the pivot streaks. Enabling it SENDS the holdout-redacted evidence of each
- * failed assertion (`#<id>: <evidence>`, ≤1500 chars) to TypeSafe — nothing else.
- */
-export interface EnvBlockJudgeConfig {
-  /** Opt-in. Off → no client is built, no `envBlock` field, every artifact byte-identical. */
-  enabled: boolean;
-  /** Pinned Jev version ID (not the moving `jev-latest` alias). */
-  model: string;
-  /** NAME of the env var holding the TypeSafe API key — never the key itself. */
-  apiKeyEnv: string;
 }
 
 /** `memory` — how the roles' PRIOR LEARNINGS are retrieved (see `src/memory.ts`). */
@@ -681,8 +645,6 @@ export function defaultConfig(): SparraConfig {
     // Off by default: opting in re-grades a PASS with a second evaluator on a different backend/model.
     evaluator: {
       secondOpinion: { enabled: false },
-      // Off by default: opting in sends holdout-redacted failed-assertion evidence to TypeSafe.
-      envBlockJudge: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" },
     },
     batch: { K: 3 },
     docsDir: "",
@@ -691,9 +653,6 @@ export function defaultConfig(): SparraConfig {
     memory: { retrieval: "recent" },
     scratch: { keep: false },
     disk: { warnFreeGb: 50, minFreeGb: 10 },
-    reflect: {
-      dedupe: { enabled: false, model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" },
-    },
   };
 }
 
@@ -757,6 +716,14 @@ export interface RemovedConfigKey {
 const disabledBlock = (value: unknown): boolean => isMap(value) && value.enabled === false;
 const equalTo = (expected: unknown) => (value: unknown): boolean => isDeepStrictEqual(value, expected);
 
+/** A removed block with `enabled: false` and every other key it carries at the value an old init
+ *  template wrote (`template`) — anything else is a value the user chose, so it warns. */
+const disabledTemplateBlock = (template: Record<string, unknown>) => (value: unknown): boolean =>
+  disabledBlock(value) &&
+  Object.entries(value as Record<string, unknown>).every(([k, v]) => k === "enabled" || (k in template && isDeepStrictEqual(v, template[k])));
+/** The TypeSafe Jev blocks (`evaluator.envBlockJudge`, `reflect.dedupe`), as `sparra init` wrote them. */
+const JEV_TEMPLATE = { model: "jev-1.13.0", apiKeyEnv: "TYPESAFE_API_KEY" };
+
 /** An empty leftover block (`conduct:` with nothing under it once its known keys are dropped). */
 const emptyBlock = (value: unknown): boolean => value === null || (isMap(value) && Object.keys(value).length === 0);
 /** A removed COMMAND-BEARING key: never dropped silently. */
@@ -764,10 +731,12 @@ const never = (): boolean => false;
 
 /**
  * Config keys whose features were removed (2026-11-27; the whole `sparra conduct` section,
- * `roles.conductor` and the conduct-only `scriptHooks` events 2026-11-28). Existing project configs
+ * `roles.conductor`, the conduct-only `scriptHooks` events and the TypeSafe Jev blocks
+ * `evaluator.envBlockJudge` + `reflect.dedupe` 2026-11-28). Existing project configs
  * still carry them, so they load and are dropped before the merge; one at its template value is
  * dropped silently, any other is named in the ONE warning. Entries apply in order, so the `conduct.*`
- * keys go first and the trailing `conduct` entry sees only what is left (silent when nothing is). The
+ * / `reflect.*` keys go first and the trailing `conduct` / `reflect` entry sees only what is left
+ * (silent when nothing is). The
  * `scriptHooks.*` events ARE command-bearing, so they always warn; the trust hash (`src/trust.ts`) is
  * computed over the config as written, so dropping them here never changes it.
  */
@@ -781,6 +750,17 @@ export const REMOVED_CONFIG_KEYS: readonly RemovedConfigKey[] = [
   { path: "conduct", silentIf: emptyBlock },
   { path: "reflect.shippedCheck", silentIf: equalTo({ commits: 30, threshold: 0.8, concurrency: 8 }) },
   { path: "reflect.ratchet", silentIf: disabledBlock },
+  // Template values include the band/concurrency knobs `sparra init` wrote before simp-g1 retired them.
+  {
+    path: "reflect.dedupe",
+    silentIf: disabledTemplateBlock({ ...JEV_TEMPLATE, autoThreshold: 0.9, suggestThreshold: 0.5, maxSuggestions: 3, concurrency: 8 }),
+  },
+  // `reflect` held only removed blocks; once they are dropped, an empty leftover is silent.
+  { path: "reflect", silentIf: emptyBlock },
+  {
+    path: "evaluator.envBlockJudge",
+    silentIf: disabledTemplateBlock({ ...JEV_TEMPLATE, autoNoul: 0.8, autoConfidence: 0.8, suspectNoul: 0.5, concurrency: 4, timeoutMs: 8000 }),
+  },
   { path: "build.refute", silentIf: disabledBlock },
   { path: "build.preflightVerify", silentIf: equalTo(false) },
   { path: "roles.refuter", silentIf: equalTo({ model: "sonnet", effort: "high" }) },
@@ -816,15 +796,6 @@ export const RETIRED_CONFIG_KNOBS: readonly { path: string; value: boolean | num
   { path: "build.autoRestart.maxRestarts", value: 20 },
   { path: "exercise.requireObservedRun", value: true },
   { path: "exercise.ios.visual", value: true },
-  { path: "evaluator.envBlockJudge.autoNoul", value: 0.8 },
-  { path: "evaluator.envBlockJudge.autoConfidence", value: 0.8 },
-  { path: "evaluator.envBlockJudge.suspectNoul", value: 0.5 },
-  { path: "evaluator.envBlockJudge.concurrency", value: 4 },
-  { path: "evaluator.envBlockJudge.timeoutMs", value: 8000 },
-  { path: "reflect.dedupe.autoThreshold", value: 0.9 },
-  { path: "reflect.dedupe.suggestThreshold", value: 0.5 },
-  { path: "reflect.dedupe.maxSuggestions", value: 3 },
-  { path: "reflect.dedupe.concurrency", value: 8 },
   { path: "scratch.orphanAgeHours", value: 6 },
   { path: "scratch.sweepOnStart", value: true },
   { path: "memory.tokenBudget", value: 1000 },

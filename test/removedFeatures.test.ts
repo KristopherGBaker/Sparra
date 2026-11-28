@@ -7,11 +7,17 @@ import YAML from "yaml";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig, loadConfig, readConfigSource, REMOVED_CONFIG_KEYS, RETIRED_CONFIG_KNOBS } from "../src/config.ts";
-import { PIVOT_THRESHOLD, ASSERTION_ESCALATE_AFTER } from "../src/build/pivot.ts";
+import { PIVOT_THRESHOLD, ASSERTION_ESCALATE_AFTER, assertionsToEscalate, updateAssertionStreaks, updateStreaksAndDecide } from "../src/build/pivot.ts";
+import { countFailedAssertions, roundOutcomeFromVerdict, selectBestRound } from "../src/build/bestRound.ts";
+import { renderPatchFeedback } from "../src/build/feedback.ts";
+import { evaluateItem, readPriorRetirements } from "../src/build/evaluate.ts";
+import { parseVerdict } from "../src/build/roleRun.ts";
+import type { Verdict } from "../src/build/types.ts";
+import type { ItemState } from "../src/state.ts";
+import { cmdTrace, parseTraceArgs } from "../src/phases/trace.ts";
+import { realLineageFs } from "../src/lineage.ts";
 import { CONTRACT_ASSERTION_MIN, CONTRACT_ASSERTION_MAX } from "../src/build/contract.ts";
 import { AUTO_RESTART_MAX_RESTARTS, AUTO_RESTART_MAX_WAIT_SEC, AUTO_RESTART_POLL_SEC } from "../src/build/autoRestart.ts";
-import { ENV_BLOCK_BANDS, ENV_BLOCK_CONCURRENCY, ENV_BLOCK_TIMEOUT_MS } from "../src/build/envBlockJudge.ts";
-import { DEDUPE_BANDS, DEDUPE_CONCURRENCY } from "../src/phases/reflectDedupe.ts";
 import { DEFAULT_ORPHAN_AGE_HOURS } from "../src/util/scratch.ts";
 import { RELEVANT_TOKEN_BUDGET } from "../src/memory.ts";
 import { loadCtx, loadCtxForRole, type Ctx } from "../src/context.ts";
@@ -78,6 +84,8 @@ const CONDUCT_REMOVED_KEYS = [
   "scriptHooks.onUnitComplete",
   "scriptHooks.onDecisionParked",
 ];
+/** simp-i2 (2026-11-28): the TypeSafe Jev blocks, and the `reflect` section they leave empty. */
+const JEV_REMOVED_KEYS = ["evaluator.envBlockJudge", "reflect.dedupe", "reflect"];
 /** The value at a dotted path, or undefined. */
 const at = (obj: unknown, p: string): unknown =>
   p.split(".").reduce<unknown>((cur, s) => (cur && typeof cur === "object" ? (cur as Record<string, unknown>)[s] : undefined), obj);
@@ -118,7 +126,7 @@ describe("defaultConfig and SparraConfig no longer carry the removed knobs", () 
   it("none of the six removed keys is in defaultConfig()", () => {
     const def = defaultConfig();
     for (const { path: p } of REMOVED_CONFIG_KEYS) expect(at(def, p), p).toBeUndefined();
-    expect(REMOVED_CONFIG_KEYS.map((k) => k.path).sort()).toEqual([...ALL_REMOVED_KEYS, ...CONDUCT_REMOVED_KEYS].sort());
+    expect(REMOVED_CONFIG_KEYS.map((k) => k.path).sort()).toEqual([...ALL_REMOVED_KEYS, ...CONDUCT_REMOVED_KEYS, ...JEV_REMOVED_KEYS].sort());
   });
 });
 
@@ -567,7 +575,9 @@ const configWarnings = () => out.join("").split("\n").filter((l) => /config (key
 describe("simp-g1: retired knobs load through the one removed/retired mechanism", () => {
   it("every retired knob is gone from defaultConfig(), and its fixed value equals the code constant", () => {
     const def = defaultConfig() as unknown as Record<string, unknown>;
-    expect(RETIRED_CONFIG_KNOBS).toHaveLength(28);
+    // 28 at simp-g1; the 9 `evaluator.envBlockJudge.*` / `reflect.dedupe.*` knobs left with their
+    // blocks (simp-i2, now template values of those REMOVED_CONFIG_KEYS).
+    expect(RETIRED_CONFIG_KNOBS).toHaveLength(19);
     for (const { path: p } of RETIRED_CONFIG_KNOBS) {
       const segs = p.split(".");
       const parent = segs.slice(0, -1).reduce<unknown>((o, s) => (o as Record<string, unknown>)?.[s], def);
@@ -583,15 +593,6 @@ describe("simp-g1: retired knobs load through the one removed/retired mechanism"
       "build.autoRestart.maxWaitSec": AUTO_RESTART_MAX_WAIT_SEC,
       "build.autoRestart.pollSec": AUTO_RESTART_POLL_SEC,
       "build.autoRestart.maxRestarts": AUTO_RESTART_MAX_RESTARTS,
-      "evaluator.envBlockJudge.autoNoul": ENV_BLOCK_BANDS.autoNoul,
-      "evaluator.envBlockJudge.autoConfidence": ENV_BLOCK_BANDS.autoConfidence,
-      "evaluator.envBlockJudge.suspectNoul": ENV_BLOCK_BANDS.suspectNoul,
-      "evaluator.envBlockJudge.concurrency": ENV_BLOCK_CONCURRENCY,
-      "evaluator.envBlockJudge.timeoutMs": ENV_BLOCK_TIMEOUT_MS,
-      "reflect.dedupe.autoThreshold": DEDUPE_BANDS.autoThreshold,
-      "reflect.dedupe.suggestThreshold": DEDUPE_BANDS.suggestThreshold,
-      "reflect.dedupe.maxSuggestions": DEDUPE_BANDS.maxSuggestions,
-      "reflect.dedupe.concurrency": DEDUPE_CONCURRENCY,
       "scratch.orphanAgeHours": DEFAULT_ORPHAN_AGE_HOURS,
       "memory.tokenBudget": RELEVANT_TOKEN_BUDGET,
     });
@@ -629,16 +630,16 @@ describe("simp-g1: retired knobs load through the one removed/retired mechanism"
   });
 
   it("depth-3 retired keys drop without disturbing kept siblings; only a non-default one warns", async () => {
-    const yaml = "evaluator:\n  envBlockJudge: { enabled: true, autoNoul: 0.6, concurrency: 4 }\nbuild:\n  autoRestart: { enabled: true, maxRestarts: 20 }\n";
+    const yaml = "exercise:\n  ios: { scheme: App, visual: false }\nbuild:\n  autoRestart: { enabled: true, maxRestarts: 20 }\n";
     const { dir, paths } = await projectWith(yaml);
     try {
       const cfg = await loadConfig(paths);
-      expect(cfg.evaluator.envBlockJudge).toEqual({ ...defaultConfig().evaluator.envBlockJudge, enabled: true });
+      expect(cfg.exercise.ios).toEqual({ ...defaultConfig().exercise.ios, scheme: "App" });
       expect(cfg.build.autoRestart).toEqual({ enabled: true });
       const lines = configWarnings();
       expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain("evaluator.envBlockJudge.autoNoul: 0.6 (fixed at 0.8)");
-      expect(lines[0]).not.toContain("concurrency");
+      expect(lines[0]).toContain("exercise.ios.visual: false (fixed at true)");
+      expect(lines[0]).not.toContain("scheme");
       expect(lines[0]).not.toContain("maxRestarts");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -672,6 +673,259 @@ describe("simp-g1: retired knobs load through the one removed/retired mechanism"
       const ctx = await loadCtx(dir);
       expect(ctx.config.build.verifyCommands).toEqual(["npm test"]);
       expect(ctx.config.build).not.toHaveProperty("flakinessReruns");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ─────────────────────── simp-i2: the TypeSafe Jev judgments removed ───────────────────────
+
+/** Both Jev blocks as `sparra init` last wrote them (next to a surviving `evaluator` sibling). */
+const TEMPLATE_JEV_YAML = `evaluator:
+  secondOpinion: { enabled: false }
+  envBlockJudge: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY }
+reflect:
+  dedupe: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY }
+`;
+/** The same blocks as the template wrote them before simp-g1 retired their band/concurrency knobs. */
+const PRE_G1_TEMPLATE_JEV_YAML = `evaluator:
+  envBlockJudge: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY, autoNoul: 0.8, autoConfidence: 0.8, suspectNoul: 0.5, concurrency: 4, timeoutMs: 8000 }
+reflect:
+  dedupe: { enabled: false, model: jev-1.13.0, apiKeyEnv: TYPESAFE_API_KEY, autoThreshold: 0.9, suggestThreshold: 0.5, maxSuggestions: 3, concurrency: 8 }
+`;
+const enableEnvBlock = (yaml: string) => yaml.replace("envBlockJudge: { enabled: false", "envBlockJudge: { enabled: true");
+const enableDedupe = (yaml: string) => yaml.replace("dedupe: { enabled: false", "dedupe: { enabled: true");
+
+describe("simp-i2: evaluator.envBlockJudge + reflect.dedupe go through the one removed-config mechanism", () => {
+  it("template blocks (current and pre-simp-g1 shapes, or a bare/empty one) load with NO warning to defaultConfig()", async () => {
+    for (const yaml of [TEMPLATE_JEV_YAML, PRE_G1_TEMPLATE_JEV_YAML, "reflect:\n  dedupe: { enabled: false }\n", "reflect:\n"]) {
+      const { dir, paths } = await projectWith(yaml);
+      try {
+        out = [];
+        expect(await loadConfig(paths)).toEqual(defaultConfig());
+        expect(configWarnings()).toEqual([]);
+        out = [];
+        expect((await loadCtxForRole(dir, { deferAutoProbe: true })).config).toEqual(defaultConfig());
+        expect(configWarnings()).toEqual([]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("enabled: true in either block → exactly ONE warning naming it (not the template sibling); resolves to defaultConfig()", async () => {
+    for (const [yaml, name, other] of [
+      [enableEnvBlock(TEMPLATE_JEV_YAML), "evaluator.envBlockJudge", "reflect.dedupe"],
+      [enableDedupe(TEMPLATE_JEV_YAML), "reflect.dedupe", "evaluator.envBlockJudge"],
+      [enableEnvBlock(PRE_G1_TEMPLATE_JEV_YAML), "evaluator.envBlockJudge", "reflect.dedupe"],
+    ] as const) {
+      const { dir, paths } = await projectWith(yaml);
+      try {
+        out = [];
+        expect(await loadConfig(paths)).toEqual(defaultConfig());
+        const lines = configWarnings();
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain(name);
+        expect(lines[0]).not.toContain(other);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("both enabled → still ONE warning, naming both", async () => {
+    const { dir, paths } = await projectWith(enableDedupe(enableEnvBlock(TEMPLATE_JEV_YAML)));
+    try {
+      expect(await loadConfig(paths)).toEqual(defaultConfig());
+      const lines = configWarnings();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("evaluator.envBlockJudge");
+      expect(lines[0]).toContain("reflect.dedupe");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("any other non-template value (a model pin, a former band knob, an unknown key, a leftover reflect key) is named", async () => {
+    for (const [yaml, name] of [
+      [TEMPLATE_JEV_YAML.replace("envBlockJudge: { enabled: false, model: jev-1.13.0", "envBlockJudge: { enabled: false, model: jev-2.0.0"), "evaluator.envBlockJudge"],
+      [PRE_G1_TEMPLATE_JEV_YAML.replace("autoThreshold: 0.9", "autoThreshold: 0.7"), "reflect.dedupe"],
+      ["evaluator:\n  envBlockJudge: { enabled: false, apiKeyEnv: MY_KEY }\n", "evaluator.envBlockJudge"],
+      ["reflect:\n  dedupe: { enabled: false, extra: 1 }\n", "reflect.dedupe"],
+      ["evaluator:\n  envBlockJudge: true\n", "evaluator.envBlockJudge"],
+      ["reflect:\n  somethingElse: 1\n", "reflect"],
+    ] as const) {
+      const { dir, paths } = await projectWith(yaml);
+      try {
+        out = [];
+        expect(await loadConfig(paths)).toEqual(defaultConfig());
+        const lines = configWarnings();
+        expect(lines, yaml).toHaveLength(1);
+        expect(lines[0]).toMatch(new RegExp(`ignored: (.*, )?${name.replace(".", "\\.")}( |,|$)`));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("neither block is command-bearing: the trust hash is identical with and without them; a trusted config stays trusted", async () => {
+    // A command no other test in this file trusts, so the untrusted-first check is meaningful.
+    const COMMANDS = "build:\n  verifyCommands: [npm run check-simp-i2]\n";
+    const h = configTrustHash(commandBearingSubset(YAML.parse(COMMANDS)));
+    expect(h).not.toBeNull();
+    for (const yaml of [TEMPLATE_JEV_YAML, enableDedupe(enableEnvBlock(PRE_G1_TEMPLATE_JEV_YAML))]) {
+      expect(configTrustHash(commandBearingSubset(YAML.parse(`${yaml}${COMMANDS}`)))).toBe(h);
+    }
+    const { dir } = await projectWith(`${enableEnvBlock(TEMPLATE_JEV_YAML)}${COMMANDS}`);
+    try {
+      await expect(loadCtx(dir)).rejects.toThrow(/trust/i);
+      recordTrust(h!);
+      const ctx = await loadCtx(dir);
+      expect(ctx.config.build.verifyCommands).toEqual(["npm run check-simp-i2"]);
+      expect(ctx.config).toEqual({ ...defaultConfig(), build: { ...defaultConfig().build, verifyCommands: ["npm run check-simp-i2"] } });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SparraConfig/defaultConfig carry no envBlockJudge, no dedupe and no reflect section", () => {
+    const def = defaultConfig();
+    expect(def.evaluator).toEqual({ secondOpinion: { enabled: false } });
+    expect(def).not.toHaveProperty("reflect");
+    // @ts-expect-error — `envBlockJudge` is no longer a SparraConfig field.
+    expect(def.evaluator.envBlockJudge).toBeUndefined();
+    // @ts-expect-error — nor is `reflect` (it held only `dedupe`).
+    expect(def.reflect?.dedupe).toBeUndefined();
+  });
+});
+
+describe("simp-i2: old verdicts carrying a Jev `envBlock` still parse, and the field has no effect", () => {
+  const lowScores = { design: 40, originality: 40, craft: 40, functionality: 40 };
+  /** Every failed assertion flagged `auto` — the case the judge used to freeze the streaks on. */
+  const ENV_BLOCK = {
+    model: "jev-1.13.0",
+    assertions: [
+      { id: 2, noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" },
+      { id: "3", noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" },
+    ],
+  };
+  const plain: Verdict = {
+    assertions: [
+      { id: 1, pass: true, evidence: "ok" },
+      { id: 2, pass: false, evidence: "EPERM" },
+      { id: 3, pass: false, evidence: "wrong sum" },
+    ],
+    scores: lowScores,
+    weightedTotal: 40,
+    verdict: "fail",
+    blocking: ["fix the sum"],
+    notes: "n",
+  };
+  const old = { ...plain, envBlock: ENV_BLOCK } as Verdict;
+
+  it("countFailedAssertions, best-round ranking, pivot/assertion streaks, escalation and feedback ignore it", () => {
+    expect(countFailedAssertions(old)).toBe(2);
+    expect(roundOutcomeFromVerdict(1, old)).toEqual(roundOutcomeFromVerdict(1, plain));
+    // A later round with ONE real failure beats the old round's two (the judge used to count them as 0).
+    const later = roundOutcomeFromVerdict(2, { ...plain, assertions: plain.assertions.slice(0, 2) });
+    expect(selectBestRound([roundOutcomeFromVerdict(1, old), later])?.round).toBe(2);
+    const item: ItemState = { status: "building", round: 1, pivots: 0, criterionFailStreak: { design: 2 }, assertionFailStreak: { "2": 1, "3": 1 } };
+    const cfg = defaultConfig();
+    const decision = updateStreaksAndDecide(item, old, cfg);
+    expect(decision).toEqual(updateStreaksAndDecide(item, plain, cfg));
+    expect(decision.pivot).toBe(true); // streaks advance — no auto-band freeze
+    const streaks = updateAssertionStreaks(item, old);
+    expect(streaks).toEqual(updateAssertionStreaks(item, plain));
+    expect(streaks).toEqual({ "2": 2, "3": 2 });
+    expect(assertionsToEscalate(streaks, old, ASSERTION_ESCALATE_AFTER)).toEqual([2, 3]);
+    expect(renderPatchFeedback(old)).toBe(renderPatchFeedback(plain));
+    expect(renderPatchFeedback(old)).not.toMatch(/environment-blocked|Jev/);
+  });
+
+  const verdictJson = (v: unknown) => "```json\n" + JSON.stringify(v) + "\n```";
+  const graded = (v: Verdict) => ({ verdict: v.verdict, weightedTotal: v.weightedTotal, scores: v.scores, assertions: v.assertions, unrunAssertionIds: v.unrunAssertionIds, blocking: v.blocking });
+
+  it("an evaluator verdict JSON carrying `envBlock` parses on both verdict paths to the same grade", async () => {
+    const dir = tmp();
+    try {
+      const paths = new Paths(dir);
+      await paths.ensureScaffold();
+      const ctx = { root: dir, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") } as Ctx;
+      // Interactive path (`sparra role evaluator`).
+      expect(graded(parseVerdict(ctx, verdictJson(old)))).toEqual(graded(parseVerdict(ctx, verdictJson(plain))));
+      // Autonomous path (`evaluateItem`, fake session — no model call).
+      const evaluate = async (v: unknown, round: number) =>
+        evaluateItem({
+          ctx,
+          item: { id: "item-001", title: "t", summary: "", dependsOn: [], rationale: "" },
+          contractText: "contract",
+          workspaceDir: dir,
+          round,
+          traceDir: path.join(dir, "trace"),
+          traceSeq: round,
+          runSessionFn: async (): Promise<RunResult> => ({
+            ok: true, subtype: "success", resultText: verdictJson(v), sessionId: "e", costUsd: 0, tokens: 5, numTurns: 1,
+            hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+          }),
+          integrityDeps: { listArtifactFiles: () => [], readFile: () => null, writeFile: () => {}, removeFile: () => {} },
+        });
+      const a = await evaluate(old, 1);
+      const b = await evaluate(plain, 2);
+      expect(graded(a.verdict)).toEqual(graded(b.verdict));
+      expect(countFailedAssertions(a.verdict)).toBe(2);
+      expect(fs.readFileSync(paths.verdictFile("item-001", 1), "utf8")).not.toContain("Likely environment-blocked");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("`sparra trace` and `sparra status --attempts` exit 0 on a ledger + verdict file written while the judge ran", async () => {
+    const { dir, paths } = await projectWith("");
+    try {
+      const runId = "build-jev";
+      const state = JSON.parse(fs.readFileSync(paths.state, "utf8"));
+      state.phase = "build";
+      state.build.runId = runId;
+      state.build.items = { u1: { status: "failed", round: 1, pivots: 0, criterionFailStreak: {}, costUsd: 0.1 } };
+      fs.writeFileSync(paths.state, JSON.stringify(state));
+      fs.mkdirSync(path.join(paths.dir, "workitems"), { recursive: true });
+      fs.writeFileSync(path.join(paths.dir, "workitems", "items.json"), JSON.stringify([{ id: "u1", title: "Old", summary: "s", dependsOn: [], rationale: "" }]));
+      // The verdict file as the judge-era build loop wrote it: the Jev section + the raw JSON with `envBlock`.
+      const verdictPath = paths.verdictFile("u1", 1, runId);
+      fs.mkdirSync(path.dirname(verdictPath), { recursive: true });
+      fs.writeFileSync(
+        verdictPath,
+        "# Verdict — u1 round 1\n\n- verdict: **fail**\n- weighted total: **40** (threshold 75)\n\n## Failed assertions (2/3 runnable)\n- #2: EPERM\n- #3: wrong sum\n\n" +
+          "## Likely environment-blocked (Jev, informational)\n- #2 (auto, noul 0.95)\n- #3 (auto, noul 0.95)\n\n## Blocking\n- fix the sum\n\n## Notes\nn\n\n---\n\n" +
+          `<details><summary>raw evaluator output</summary>\n\n${verdictJson(old)}\n\n</details>\n`,
+      );
+      const ledger = buildAttemptLedgerPath(paths, runId, "u1");
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.writeFileSync(
+        ledger,
+        JSON.stringify({
+          attemptId: "a1", parentAttemptId: null, lineage: 0, round: 1, kind: "initial", decision: "continue-patch", score: 40, verdict: "fail",
+          verdictPath, reason: "patch", cost: 0.1, at: "2026-11-01T00:00:00.000Z", envBlock: ENV_BLOCK, envBlockedAssertionIds: [2, 3],
+        }) + "\n",
+      );
+
+      const ctx = await loadCtx(dir, { allowUntrusted: true });
+      expect(readAttemptLedger(ledger)).toHaveLength(1);
+      expect(await readPriorRetirements(ctx, "u1", 2, runId)).toEqual([]);
+      out = [];
+      cmdStatus(ctx, { attempts: true });
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(out.join("")).toContain("continue-patch");
+
+      let stdout = "";
+      const lineage = { git: { revParse: () => null, commitMessage: () => null, logGrep: () => [] }, fs: realLineageFs };
+      let stderr = "";
+      const code = await cmdTrace(ctx, parseTraceArgs(["trace", "u1"], { json: true }), { lineage, stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) });
+      expect(code, stderr).toBe(0);
+      const report = JSON.parse(stdout) as { kind: string; rounds: { verdictPath: string }[] };
+      expect(report.kind).toBe("build-item");
+      expect(report.rounds.map((r) => r.verdictPath)).toEqual([verdictPath]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

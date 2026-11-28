@@ -108,15 +108,13 @@ any role. → [backends](docs/backends.md)
 | [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen |
 | [Mods](docs/mods.md) | optional Claude Code mods for `/sparra-loop` hosts |
 | [HTTP bridge](docs/http-bridge.md) | remote phases and role-runs |
-| [Jev judgments](docs/jev.md) | opt-in TypeSafe Jev seams and their evidence |
 
 ## Requirements
 
 - **Node 20+.**
 - At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
   or `@openai/codex-sdk` plus a logged-in **Codex CLI**.
-- Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` for iOS/macOS exercising; a
-  `TYPESAFE_API_KEY` for the [Jev](docs/jev.md) judgments.
+- Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` for iOS/macOS exercising.
 
 There's no build step: the bins run the TypeScript directly through `tsx`, so a `git pull` takes
 effect immediately.

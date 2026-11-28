@@ -11,7 +11,6 @@ vi.mock("../src/util/log.ts", async (importOriginal) => ({
 }));
 
 import { warn } from "../src/util/log.ts";
-import { normalizeEnvBlockJudgeConfig } from "../src/build/envBlockJudge.ts";
 import { deepMerge, defaultConfig, loadConfig, normalizeMemoryConfig, writeDefaultConfig, type SparraConfig } from "../src/config.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 import { Paths } from "../src/paths.ts";
@@ -217,68 +216,5 @@ describe("run-level budget knobs (maxBudgetUsdPerRun / maxWallClockMinutesPer{It
     expect(merged.build.maxBudgetUsdPerRun).toBe(40);
     expect(merged.build.maxWallClockMinutesPerRun).toBe(240);
     expect(merged.build.maxWallClockMinutesPerItem).toBe(0);
-  });
-});
-
-
-describe("evaluator.envBlockJudge (Jev env-blocked annotation)", () => {
-  it("defaults equal the documented block, and are opt-in", () => {
-    expect(defaultConfig().evaluator.envBlockJudge).toEqual({
-      enabled: false,
-      model: "jev-1.13.0",
-      apiKeyEnv: "TYPESAFE_API_KEY",
-    });
-  });
-
-  it("a config without it deep-merges to the defaults; a partial block merges over them (secondOpinion sibling kept)", () => {
-    const merged = deepMerge<SparraConfig>(defaultConfig(), { evaluator: { secondOpinion: { enabled: true } } });
-    expect(merged.evaluator.envBlockJudge).toEqual(defaultConfig().evaluator.envBlockJudge);
-    const partial = deepMerge<SparraConfig>(defaultConfig(), { evaluator: { envBlockJudge: { enabled: true, model: "jev-2" } } });
-    expect(partial.evaluator.envBlockJudge).toEqual({ ...defaultConfig().evaluator.envBlockJudge, enabled: true, model: "jev-2" });
-    expect(partial.evaluator.secondOpinion.enabled).toBe(false);
-  });
-
-  it("normalize: valid values pass through with no warn", () => {
-    vi.mocked(warn).mockClear();
-    const good = { enabled: true, model: "jev-x", apiKeyEnv: "K" };
-    expect(normalizeEnvBlockJudgeConfig(good)).toEqual(good);
-    expect(normalizeEnvBlockJudgeConfig(undefined)).toEqual(defaultConfig().evaluator.envBlockJudge);
-    expect(vi.mocked(warn)).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["model: ''", { model: "" }],
-    ["apiKeyEnv: 7", { apiKeyEnv: 7 }],
-  ])("normalize: invalid %s → default for it, exactly one warn", (_n, bad) => {
-    vi.mocked(warn).mockClear();
-    const def = defaultConfig().evaluator.envBlockJudge;
-    const out = normalizeEnvBlockJudgeConfig({ enabled: true, ...bad } as never);
-    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
-    expect(out.enabled).toBe(true);
-    for (const k of Object.keys(bad) as (keyof typeof def)[]) expect(out[k]).toBe(def[k]);
-  });
-
-  it.each([["yes"], [1], [null], [{}]])("normalize: non-boolean enabled %j → default false, one warn naming `enabled`", (enabled) => {
-    vi.mocked(warn).mockClear();
-    const out = normalizeEnvBlockJudgeConfig({ enabled } as never);
-    expect(out.enabled).toBe(false);
-    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
-    expect(String(vi.mocked(warn).mock.calls[0]![0])).toContain("enabled");
-  });
-
-  it("normalize: enabled true/false/absent are valid → no warn", () => {
-    vi.mocked(warn).mockClear();
-    expect(normalizeEnvBlockJudgeConfig({ enabled: true }).enabled).toBe(true);
-    expect(normalizeEnvBlockJudgeConfig({ enabled: false }).enabled).toBe(false);
-    expect(normalizeEnvBlockJudgeConfig({}).enabled).toBe(false);
-    expect(vi.mocked(warn)).not.toHaveBeenCalled();
-  });
-
-  it("normalize: several invalid values still produce ONE warn naming them", () => {
-    vi.mocked(warn).mockClear();
-    const out = normalizeEnvBlockJudgeConfig({ model: "", apiKeyEnv: 7 } as never);
-    expect(out).toEqual(defaultConfig().evaluator.envBlockJudge);
-    expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
-    expect(String(vi.mocked(warn).mock.calls[0]![0])).toMatch(/model.*apiKeyEnv/);
   });
 });

@@ -89,8 +89,7 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   feedback UNCAPS that assertion's evidence and prepends a **diagnose-first** instruction naming the
   id — a register between a plain patch and a full GAN pivot. Pairs with **error-biased evidence
   truncation** (over-cap evidence keeps the error-bearing tail, not a blind head-slice). Blocked/
-  all-un-run rounds (and Jev `auto`-band ids, see `evaluator.envBlockJudge`) don't advance the
-  streak; a pivot resets it. See `docs/build-loop.md`.
+  all-un-run rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`.
 - **`build.verifyCommands`** — verification commands the **generator** may self-run (auto-approved)
   to stop "writing blind" — typecheck/test/build (e.g. `npm test`, `tsc`). A Claude
@@ -194,15 +193,6 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   `evaluatorSecond` is unset or resolves to the same effective backend+model as the
   actually-selected primary evaluator (after fallback). A limit/empty/blocked/all-un-run second
   grade never demotes (accept proceeds). Stops a lenient primary evaluator laundering slop.
-- **`evaluator.envBlockJudge: { enabled, model, apiKeyEnv }`** (bands, concurrency and timeout are
-  fixed in code) — opt-in (off) TypeSafe **Jev annotation** of FAILED assertions that
-  likely *could not execute* in the evaluator's sandbox (EPERM, read-only FS, no simulator) and were
-  misfiled as failures. Sends ONLY each failed assertion's holdout-redacted `#<id>: <evidence>`
-  (≤1500 chars) to TypeSafe, and only when `$TYPESAFE_API_KEY` (or `apiKeyEnv`) is set. It NEVER
-  changes the verdict/scores/un-run ids; its one effect is that `auto`-band ids (noul ≥ 0.8,
-  `environment_blocked`, confidence ≥ 0.8) stop advancing the pivot/escalation streaks (all-`auto`
-  ⇒ the round is inconclusive like a blocked exercise) and reach a conductor as
-  `envBlockedAssertionIds`. `suspect` ids (noul ≥ 0.5) are informational. Fail-open.
 - **`git.autoCommit`** — when true, each accepted item is one **conventional commit** onto
   the Sparra worktree/branch (never your main branch; never in-place). Default false. Harness
   commits run no repo git hook (`-c core.hooksPath=/dev/null` + `--no-verify`) and never include
@@ -222,11 +212,6 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`build.extraReadDirs`** — extra dirs the build (generator + evaluator) may READ (added to
   `additionalDirectories`). For big assets you don't want in git (e.g. a model): pre-stage once,
   list the dir, no commit/network. Absolute, `~`, or repo-relative.
-- **`reflect.dedupe`** — opt-in (`enabled: false`) semantic recurrence matching for the upstream
-  inbox via TypeSafe Jev. **Enabling sends holdout-redacted finding text to TypeSafe.** `model` is a
-  pinned ID (`jev-1.13.0`), `apiKeyEnv` NAMES the env var holding the key (default `TYPESAFE_API_KEY`;
-  never put the key in config). `same ≥ 0.9` + `same_defect` auto-merges; `≥ 0.5` adds up
-  to 3 `POSSIBLE-RECURRENCE-OF:` lines; 8 concurrent requests (all fixed in code). Unset key / judge failure / bad value → exact-only routing.
 - **Removed keys (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
   `build.refute`, `build.preflightVerify`, `roles.refuter`. A config still carrying them loads; the keys
   are dropped with ONE `removed config keys ignored: …` warning naming them (never part of the trust
@@ -234,6 +219,10 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **Removed (2026-11-28)** — the `conduct` section, `roles.conductor` and the conduct hook events
   (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked`) load with the one
   removed-config warning; `sparra conduct` exits 1, pointing to `/sparra-loop` or `sparra build`.
+- **Removed (2026-11-28)** — the TypeSafe Jev blocks `evaluator.envBlockJudge` and `reflect.dedupe`.
+  At the template values (`enabled: false`, `model: jev-1.13.0`, `apiKeyEnv: TYPESAFE_API_KEY`, the
+  old fixed band knobs) they drop silently; `enabled: true` or any other value is named in the one
+  warning. Suggest deleting them; `TYPESAFE_API_KEY` is no longer read.
 - **Retired knobs (2026-11-28)** — 28 never-tuned knobs are now fixed constants (list + values in
   `docs/configuration.md` → Retired settings). An old config carrying one at its fixed value loads
   silently; a different value is dropped and named in the same one warning. `sparra init` now writes

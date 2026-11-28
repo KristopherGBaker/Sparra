@@ -28,7 +28,6 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",
-    "@typesafe-ai/sdk": "^0.6.0",
     "yaml": "^2.9.0",
     "zod": "^4.4.3"
   },

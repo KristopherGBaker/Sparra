@@ -147,8 +147,6 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   workspace reset, scoring weights/pass threshold.
 - **`measure` / `review` / `evaluator.secondOpinion`** — opt-in post-accept QA diff, code-review
   gate, and cross-model re-grade gate (all off by default; see subskill for semantics).
-- **`evaluator.envBlockJudge`** — opt-in Jev annotation of failed assertions that likely couldn't
-  run in the grader's sandbox; freezes their pivot streaks, never changes the verdict (off by default).
 - **Removed knobs (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
   `build.refute`, `build.preflightVerify`, `roles.refuter`: a config still carrying them loads with ONE
   `removed config keys ignored: …` warning (safe to delete them); the reflect flags `--check-shipped`,
@@ -156,10 +154,9 @@ knob list is also in `docs/configuration.md`. The few that matter most:
 - **Removed (2026-11-28)** — the `conduct` section, `roles.conductor` and the conduct hook events
   (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked`) load with the one
   removed-config warning; `sparra conduct` exits 1, pointing to `/sparra-loop` or `sparra build`.
-- **TypeSafe Jev knobs** (`envBlockJudge`, `reflect.dedupe`)
-  all need `$TYPESAFE_API_KEY` (never in config), are fail-open, and only annotate/suggest — never grade.
-  Before proposing a NEW Jev use, read **[docs/jev.md](../../docs/jev.md)**: its design rules, and the
-  candidates already tested and rejected (contract overreach, rubber-stamp passes).
+  The TypeSafe Jev blocks `evaluator.envBlockJudge` and `reflect.dedupe` were removed the same day
+  and load the same way (template `enabled: false` silent, `enabled: true` warned); `TYPESAFE_API_KEY`
+  is no longer read.
 - **`git.autoCommit` / `pullBeforeWork`**, **`build.skills` / `extraReadDirs`**, **`scriptHooks`** —
   per-item conventional commits, pre-build/prototype ff-only sync, agent skills per role, extra read-only
   dirs, and external lifecycle hooks. Harness commits run no repo git hook and never include a
@@ -281,9 +278,7 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   concurrent-load pass itself — opt in via `build.flakinessLoadRerun` (off by default).
 - **UN-RUN ≠ FAIL.** A verdict can list `unrunAssertionIds` when the evaluator environment
   could not execute a gate; `exerciseStatus: mixed` means some gates ran and some were env-blocked,
-  while `blocked` means nothing ran. Treat UN-RUN as no signal, not a product failure. With the
-  opt-in `evaluator.envBlockJudge`, a FAILED assertion Jev judges env-blocked (`envBlock`, `auto`
-  band) likewise doesn't advance pivot streaks — but it stays a failure in the verdict.
+  while `blocked` means nothing ran. Treat UN-RUN as no signal, not a product failure.
 - **Never commits to your main branch.** Existing repos build on a worktree/branch; opt into
   per-item conventional commits *on that branch* with `git.autoCommit` (never main/in-place).
 - **Skills are declared, not ambient.** List them in `build.skills` / `roles.*.skills`;
@@ -301,9 +296,7 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   inbox `~/.sparra/reflections/` (`SPARRA_HOME` overrides), each finding written as its own `###` section.
   Only material findings (those that caused a bounce, a wasted round, a wrong grade, burned turns, or a forced
   override) are routed; recurring ones increment a `×N` counter on the existing inbox entry (no duplicates) —
-  by an exact `RECURRENCE-OF: <title>` tag, or (opt-in `reflect.dedupe.enabled`, key in the env var named by
-  `apiKeyEnv`, sends redacted finding text to TypeSafe) by a semantic Jev match: top-band same-defect scores
-  auto-merge, middle-band ones add `POSSIBLE-RECURRENCE-OF:` lines for you to triage; unavailable/failed → exact-only.
+  by an exact `RECURRENCE-OF: <title>` tag.
   From the Sparra repo, `sparra reflect --upstream` lists every finding ranked by recurrence `×N` DESC with a
   global 1-based index; `--done <ids>` / `--wontdo <ids>` (comma-separated, optional `--reason "<text>"`) triage
   individual findings into `archive/` and leave the un-triaged ones to resurface next run, while `--clear`

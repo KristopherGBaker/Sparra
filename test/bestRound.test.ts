@@ -85,7 +85,7 @@ describe("selectBestRound — the documented ranking (assertion 3)", () => {
   });
 });
 
-describe("countFailedAssertions — un-run + env-blocked exclusion (assertion 3)", () => {
+describe("countFailedAssertions — un-run exclusion (assertion 3)", () => {
   it("un-run assertions don't count — counting them would FLIP the winner", () => {
     // rA: 1 real failure. rB: 0 real failures + 2 un-run (also !pass).
     const vA = verdict({ assertions: [{ id: 1, pass: false, evidence: "" }, { id: 2, pass: true, evidence: "" }] });
@@ -104,34 +104,6 @@ describe("countFailedAssertions — un-run + env-blocked exclusion (assertion 3)
     expect(bothOrders(a, naive)).toEqual([2, 2]);
   });
 
-  it("env-blocked (auto band) assertions don't count — counting ONLY those would flip the winner", () => {
-    const vA = verdict({ assertions: [{ id: 1, pass: false, evidence: "" }] }); // 1 real failure
-    const vB = verdict({
-      assertions: [{ id: 1, pass: true, evidence: "" }, { id: 4, pass: false, evidence: "" }, { id: 5, pass: false, evidence: "" }],
-      envBlock: {
-        model: "jev",
-        assertions: [
-          { id: 4, noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" },
-          { id: 5, noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" },
-        ],
-      },
-    });
-    expect(countFailedAssertions(vB)).toBe(0);
-    const a = roundOutcomeFromVerdict(2, vA);
-    const b = roundOutcomeFromVerdict(1, vB);
-    expect(bothOrders(a, b)).toEqual([1, 1]);
-    const naive = { ...b, failedAssertions: 2 }; // the env-blocked ones counted
-    expect(bothOrders(a, naive)).toEqual([2, 2]);
-  });
-
-  it("a SUSPECT-band env flag still counts as a failure (only the auto band is excluded)", () => {
-    const v = verdict({
-      assertions: [{ id: 4, pass: false, evidence: "" }],
-      envBlock: { model: "jev", assertions: [{ id: 4, noul: 0.6, choice: "environment_blocked", confidence: 0.5, band: "suspect" }] },
-    });
-    expect(countFailedAssertions(v)).toBe(1);
-  });
-
   it("string/int id forms are matched via assertionKey (\"6b\", \"7\" vs 7)", () => {
     const v = verdict({
       assertions: [
@@ -139,8 +111,7 @@ describe("countFailedAssertions — un-run + env-blocked exclusion (assertion 3)
         { id: 7, pass: false, evidence: "" },
         { id: "H4", pass: false, evidence: "" },
       ],
-      unrunAssertionIds: ["6b"],
-      envBlock: { model: "jev", assertions: [{ id: "7", noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" }] },
+      unrunAssertionIds: ["6b", "7"],
     });
     expect(countFailedAssertions(v)).toBe(1); // only H4
     const other = verdict({ assertions: [{ id: "6b", pass: false, evidence: "" }, { id: 7, pass: false, evidence: "" }] });

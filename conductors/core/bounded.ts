@@ -1,7 +1,7 @@
 /**
- * `conductors/core/bounded.ts` — the generic bounded-concurrency pump shared by `pool.ts`
- * (role-runs), `src/build/envBlockJudge.ts` and `src/phases/reflectDedupe.ts`. Pulled out so every
- * caller runs the exact same queueing/ordering/peak-tracking logic instead of copies drifting apart.
+ * `conductors/core/bounded.ts` — the generic bounded-concurrency pump behind `pool.ts` (role-runs),
+ * exported from `conductors/core` so any caller runs the same queueing/ordering/peak-tracking logic
+ * instead of a copy drifting apart.
  *
  * Host-agnostic and I/O-free: `mapBounded` never spawns a process or parses anything — it just
  * fans a `worker` out over `items` at most `concurrency` at a time.

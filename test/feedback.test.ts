@@ -402,43 +402,6 @@ describe("cmdBuild — feedback paths carry per-assertion evidence", () => {
   });
 });
 
-describe("renderPatchFeedback — Jev env-block annotation (auto band only)", () => {
-  const SUFFIX = " — likely environment-blocked (Jev): confirm the gate runs before changing code";
-  const flag = (id: number, band: "auto" | "suspect") => ({ id, noul: 0.9, choice: "environment_blocked", confidence: 0.9, band });
-
-  it("an auto id's failure line carries the suffix; suspect and unflagged lines are unchanged", () => {
-    const annotated = mixedVerdict({ envBlock: { model: "m", assertions: [flag(2, "auto"), flag(4, "suspect")] } });
-    const fb = renderPatchFeedback(annotated);
-    expect(fb).toContain(`#2: ran add 2 3, saw 6${SUFFIX}\n`);
-    expect(fb).toMatch(/#4: crash: TypeError$/m); // suspect: no suffix
-    expect(fb.match(/likely environment-blocked/g)).toHaveLength(1);
-    // Nothing but the auto line's suffix changed.
-    expect(fb.replace(SUFFIX, "")).toBe(renderPatchFeedback(mixedVerdict()));
-  });
-
-  it("applies to the pivot/blocked renderers' failed lines, never to un-run or passed lines", () => {
-    const v = mixedVerdict({
-      assertions: [
-        { id: 1, pass: true, evidence: "fine" },
-        { id: 2, pass: false, evidence: "EPERM" },
-        { id: 3, pass: false, evidence: "no simulator" },
-      ],
-      unrunAssertionIds: [3],
-      envBlock: { model: "m", assertions: [flag(2, "auto")] },
-    });
-    expect(renderPivotFeedback(v, { criterion: "design", threshold: 50, rounds: 3 })).toContain(`#2: EPERM${SUFFIX}`);
-    const blocked = renderBlockedFeedback(v);
-    expect(blocked).toContain(`#2: EPERM${SUFFIX}`);
-    expect(blocked).toContain("#3: no simulator");
-    expect(blocked.match(/likely environment-blocked/g)).toHaveLength(1);
-  });
-
-  it("a verdict without a flagged id renders byte-identically", () => {
-    expect(renderPatchFeedback(mixedVerdict())).not.toContain("Jev");
-    expect(renderPatchFeedback(mixedVerdict({ envBlock: { model: "m", assertions: [] } }))).toBe(renderPatchFeedback(mixedVerdict()));
-  });
-});
-
 describe("U6 structured evidence in generator feedback", () => {
   const FULL = { expected: "5", actual: "3", repro: "npm test -- x", files: ["src/a.ts:12", "src/b.ts"] };
   function u6Verdict(a1: Partial<Verdict["assertions"][number]> = {}, over: Partial<Verdict> = {}): Verdict {
@@ -503,12 +466,6 @@ describe("U6 structured evidence in generator feedback", () => {
     expect(out).toContain(
       "Un-run assertions (no signal; environment/tooling could not execute):\n#1: boom\n  expected: 5\n  actual: 3\n  repro: npm test -- x\n  files: src/a.ts:12, src/b.ts"
     );
-  });
-
-  it("keeps the Jev env-blocked suffix on the `#id:` line, above the sub-lines", () => {
-    const out = renderPatchFeedback(u6Verdict(FULL, { envBlock: { model: "m", assertions: [{ id: 1, noul: 0.95, choice: "environment_blocked", confidence: 0.9, band: "auto" }] } }));
-    expect(block(out)[0]).toMatch(/^#1: boom — likely environment-blocked \(Jev\)/);
-    expect(block(out)[1]).toBe("  expected: 5");
   });
 
   describe("ONE aggregate retained-content budget per block", () => {

@@ -1,5 +1,4 @@
 import { assertionKey, assertionKeySet } from "./assertionId.ts";
-import { autoEnvBlockedKeys } from "./envBlockJudge.ts";
 import { structuredEvidenceLines } from "./structuredEvidence.ts";
 import type { AssertionId, Verdict } from "./types.ts";
 
@@ -82,9 +81,6 @@ export function truncateEvidence(evidence: string, cap: number): string {
   return head + TRUNCATION_MARKER + tail;
 }
 
-/** Appended to a failed-assertion line Jev judged environment-blocked (`envBlock`, auto band). */
-export const ENV_BLOCKED_SUFFIX = " — likely environment-blocked (Jev): confirm the gate runs before changing code";
-
 /** `#<id>: <evidence>` blocks for FAILED assertions only — the evidence line plus any structured
  *  `expected`/`actual`/`repro`/`files` sub-lines, the WHOLE block within one capped budget and
  *  marked — except ESCALATED ids (`escalateAssertionIds`), whose block is rendered UNCAPPED. */
@@ -92,13 +88,12 @@ function failedAssertionLines(verdict: Verdict, opts: FeedbackOptions = {}): str
   const cap = opts.evidenceCap ?? EVIDENCE_CAP;
   const escalate = assertionKeySet(opts.escalateAssertionIds);
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
-  const envBlocked = autoEnvBlockedKeys(verdict);
   return verdict.assertions
     .filter((a) => !a.pass && !unrun.has(assertionKey(a.id)))
     .map((a) => {
       const budget = escalate.has(assertionKey(a.id)) ? undefined : cap;
       const [rendered, ...sub] = structuredEvidenceLines({ ...a, evidence: (a.evidence ?? "").trim() }, budget);
-      const head = `#${a.id}: ${rendered || "(no evidence recorded)"}${envBlocked.has(assertionKey(a.id)) ? ENV_BLOCKED_SUFFIX : ""}`;
+      const head = `#${a.id}: ${rendered || "(no evidence recorded)"}`;
       return [head, ...sub].join("\n");
     });
 }
