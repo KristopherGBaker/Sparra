@@ -1,3 +1,5 @@
+> **Note:** the Codex and Pi conductor hosts were removed on 2026-11-28; Sparra is conducted from Claude Code only, and this plan is historical.
+
 # Codex-native interactive Sparra loop plan
 
 ## Goal

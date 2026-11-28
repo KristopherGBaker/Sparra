@@ -7,14 +7,10 @@ Start every conductor reply with this exact tracker shape:
 
 Compute all runnable stages before launching anything. Refill capacity as completions arrive.
 
-For background-process hosts, use a conservative bound of **3 simultaneous processes**. Launch
-matrix-safe runnable roles up to that bound, queue the rest, and refill open slots as processes
-complete. When more roles are runnable than the bound, they are queued, never dropped.
-
-Delegated scheduling is capability-gated: use it only when the host exposes delegation and
-queryable capacity. Claude's delegated-host specialization is to **launch every runnable role in
-ONE message**; see [claude-code.md](claude-code.md). Otherwise use the bounded background-process
-model above, or sequential execution when concurrency is unavailable.
+In Claude Code, **launch every runnable role in ONE message** as background `sparra-role` workers;
+see [claude-code.md](claude-code.md). A role that is not yet runnable (its unit is mid-stage, or the
+safety matrix below forbids it) is queued, never dropped, and launched as soon as it becomes
+runnable. Fall back to sequential execution only when concurrency is unavailable.
 
 ## Safety matrix
 
@@ -25,8 +21,8 @@ model above, or sequential execution when concurrency is unavailable.
   `unitWorktree` names. Never run two writers in one workspace.
 - Within a unit, contract → generate → evaluate → decide stays sequential.
 
-Launch matrix-safe runnable roles up to the host's available capacity before conductor-local work.
-For example, with three open slots, a board with evaluation ready in `wt-A`, generation ready in
+Launch every matrix-safe runnable role before conductor-local work.
+For example, a board with evaluation ready in `wt-A`, generation ready in
 unit worktree `ub`, and contract evaluation ready launches all three: evaluator
 (`worktree: true`), generator (`unitWorktree: "ub"`), and `contract-evaluator` (`contractPath`).
 

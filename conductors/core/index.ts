@@ -2,8 +2,8 @@
  * `conductors/core` — the host-agnostic core for building a Sparra **conductor** (the interactive
  * host that drives the collaborative loop: contract → generate → cross-model evaluate → decide).
  *
- * It provides the pieces that are the SAME regardless of which host conducts (Pi, opencode, a plain
- * program):
+ * It provides the pieces that are the SAME regardless of which host conducts (a host agent, or a
+ * plain program such as the HTTP bridge):
  *   - {@link ./summary.ts}  — the holdout wall in code: `toParentSummary` + the type-checked
  *                             allowlist. A conductor exposes only a `ParentSummary` to its context.
  *   - {@link ./roleClient.ts} — `runRole` / `runRoleRaw`: run one role via `sparra … --json` and
@@ -16,7 +16,7 @@
  * The loop itself is not here: a host agent running `/sparra-loop` drives it (the headless
  * `sparra conduct` was removed 2026-11-28; `sparra build` is the autonomous engine). The former `loop.ts`/`contract.ts`/
  * `scheduler.ts` program loop was removed 2026-11-27 along with its HTTP `/unit` and Pi `/sparra-loop`
- * command consumers.
+ * command consumers. The Pi conductor host (`conductors/pi/`) was removed 2026-11-28.
  *
  * The canonical envelope itself lives in `src/roleEnvelope.ts` (the runner↔conductor contract);
  * these types re-export it so a host imports one place.

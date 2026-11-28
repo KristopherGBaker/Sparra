@@ -1,16 +1,14 @@
 # conductors/
 
-Building blocks for **interactive conductor hosts** — the agent/host that drives Sparra's
-collaborative loop (contract → generate → cross-model evaluate → decide) from the outside. This is
-distinct from a **backend** (`src/sdk/backends/*`), which is a model that *plays a role*; a conductor
-is the host that *orchestrates the roles*.
+Building blocks for **conductor hosts**, the agent or service that drives Sparra's collaborative
+loop (contract → generate → cross-model evaluate → decide) from the outside. This is distinct from a
+**backend** (`src/sdk/backends/*`), which is a model that *plays a role*; a conductor is the host
+that *orchestrates the roles*.
 
-The loop is conducted by a host **agent** — Claude Code (first-class) or Codex (experimental) via the
-`sparra-loop` skill, or a Pi session via its bundled `sparra-loop` skill + `sparra_role` tool
-(the headless `sparra conduct` was removed 2026-11-28; `sparra build` is the autonomous engine). `conductors/` holds
-the host-agnostic pieces those hosts share, plus the **Pi** adapter and the **HTTP bridge** (see
-[`../docs/explorations/alternative-conductor-hosts.md`](../docs/explorations/alternative-conductor-hosts.md)
-for why Pi). opencode remains a possible future host that would reuse the same core.
+The loop is conducted from **Claude Code** via the `sparra-loop` skill (the headless `sparra conduct`
+was removed 2026-11-28; `sparra build` is the autonomous engine). Codex stays a fully supported role
+*backend*: any role can run on it, whoever conducts. `conductors/` holds the host-agnostic core and
+the **HTTP bridge**, a remote transport over that core.
 
 > **Removed 2026-11-27:** the programmatic loop that used to live here — `conductors/core/loop.ts`
 > (`runBuildCycle`), `contract.ts` (`negotiateContract`/`runUnit`) and `scheduler.ts`
@@ -18,6 +16,11 @@ for why Pi). opencode remains a possible future host that would reuse the same c
 > endpoint and the Pi `/sparra-loop` command. A strong host agent running `/sparra-loop` covers what
 > they did. **Removed 2026-11-28:** `sparra conduct`, their last user, together with the cycle
 > primitives it ran on and the bridge's `POST /conduct` + `POST /jobs/:id/decision`.
+>
+> **Removed 2026-11-28:** the Pi conductor host (`conductors/pi/`: the `sparra_role` Pi extension,
+> its bundled `sparra-loop` skill and `runIsolatedRoleViaPiSdk`) and the Codex conductor host
+> (`.codex-plugin/` and the Codex adapter of the `sparra-loop` skill). Sparra is conducted from
+> Claude Code only. Codex as a role backend is unchanged.
 
 ## `conductors/core` — host-agnostic core
 
@@ -37,10 +40,10 @@ projection stays in lockstep with what the runner actually emits.
 
 ### Two isolation modes
 
-- **Program conductor** (e.g. Pi driven via its SDK as a program): call `runRole` / `runRolesConcurrently`
-  in-process. The raw payload is parsed and dropped before return, never reaching a model or a log.
-- **Model-driven conductor** (a Pi agent session, an opencode subagent): the host's child shells out
-  to `roleWorker.ts`, so the raw envelope never enters the parent process at all.
+- **Program conductor** (e.g. the HTTP bridge): call `runRole` / `runRolesConcurrently` in-process.
+  The raw payload is parsed and dropped before return, never reaching a model or a log.
+- **Model-driven conductor** (a host agent's subagent): the child shells out to `roleWorker.ts`, so
+  the raw envelope never enters the parent process at all.
 
 Both rely on the SAME deterministic redaction (`toParentSummary`) — never on a model's compliance.
 
@@ -55,48 +58,7 @@ re-introduce raw role output, full verdicts, or evaluator traces into its contex
 `conductors/core/*.test.ts` (vitest, in the `unit` project) — allowlist correctness incl. the
 holdout guard, the process boundary via a stub `sparra`, the bounded pump and pool (peak==bound, no
 cross-talk). No live model/network. `npm run typecheck && npm test` must stay green (`npm test`
-includes every `conductors/**/*.test.ts`). The moved cycle primitives are tested in
-`test/conductCycle.test.ts` + `test/conductNegotiate.test.ts`.
-
-## `conductors/pi` — the Pi adapter
-
-Exposes the core to a **Pi** host. Pi + `typebox` are optional peer deps (installed here as devDeps);
-the tested logic stays free of them so `npm test` never loads Pi.
-
-| Module | Purpose |
-| --- | --- |
-| `roleRunner.ts` | **Pi-free** tool logic: `runSparraRoleForTool(input, deps?)` builds a `RunRoleSpec`, calls the core `runRole`, and returns `{ summary, text }` — a `ParentSummary` plus a compact holdout-safe rendering. `holdoutPath` is forwarded as `--holdout <path>` (never read). |
-| `extension.ts` | The real Pi extension: `pi.registerTool(defineTool({ name: "sparra_role", … }))` (TypeBox params); `execute` → `runSparraRoleForTool`. The only file importing Pi/typebox at the top level; never imported by a test. |
-| `piConductor.ts` | `runIsolatedRoleViaPiSdk(...)` — lazy-imports Pi, spawns an isolated Codex-backed child session (`openai-codex`/`gpt-5.6-sol` by default) that runs the core `roleWorker` and returns only the summary. Live-only. |
-| `index.ts` | The Pi-free barrel (never loads Pi/typebox on import). |
-| `package.json` | The **Pi package manifest** (`keywords:["pi-package"]`, `pi.extensions:["./extension.ts"]`, `pi.skills:["./skills"]`, Pi/`typebox` as `"*"` peerDependencies, `type:module`). Makes `conductors/pi` a `pi install`-able package. |
-| `skills/sparra-loop/SKILL.md` | The **conductor skill** (Agent Skills standard). Loads into Pi's system prompt so you can say *"conduct a Sparra loop on X"* instead of hand-wiring flags — it drafts the contract, sets the cross-model split, drives contract → generate → evaluate → decide one `sparra_role` call at a time, and enforces the one holdout rule. Analogue of Claude Code's `skills/sparra-loop`. |
-
-The manifest's `pi.skills` also references the repo's canonical **`sparra`** skill (`../../skills/sparra`
-— the broader "drive & debug the whole harness" skill: `sparra build`, `.sparra/config.yaml`, per-role
-backends, diagnosing runs from artifacts, the iOS exerciser). So a local-path install exposes **both**
-skills in Pi with zero copy/drift — `sparra-loop` (Pi-native) and `sparra` (shared, host-agnostic).
-
-### Install into Pi
-
-```bash
-pi install ./conductors/pi     # from the Sparra repo root (writes to ~/.pi settings; -l for project)
-pi -e ./conductors/pi          # temp, current run only (no settings write)
-```
-
-A **local-path install loads in place** — the extension's `../core` / `../../src` relative imports
-resolve against the Sparra repo, so the repo must be present (this is the dev/self-host path). It
-registers the `sparra_role` tool. Publishing to npm/git would require bundling `conductors/core` +
-the `src/roleEnvelope.ts` contract into the tarball (relative imports can't escape a published
-package) — future work.
-
-Then, two ways to use it inside Pi:
-- **Conversational (skill):** just ask — *"conduct a Sparra loop to build X against this contract"* —
-  and the `sparra-loop` skill drives the whole thing (drafts/negotiates the contract, picks the
-  cross-model split, generates, evaluates, decides), so you don't supply every flag. Force-load it
-  with `/skill:sparra-loop`.
-- **One role:** call the `sparra_role` tool directly for a single role-run / a cross-model second
-  opinion.
+includes every `conductors/**/*.test.ts`).
 
 ## `conductors/http` — the HTTP bridge (remote conductor host)
 
@@ -108,9 +70,5 @@ See [`conductors/http/README.md`](http/README.md) (setup/curl examples) and
 
 ## Status
 
-`conductors/core` and `conductors/pi` are built and tested (`npm run typecheck` + `npx vitest run
-conductors/`, and the full `npm test` suite). `runIsolatedRoleViaPiSdk` is **live-verified**
-end-to-end against a real Codex (`gpt-5.6-sol`) session — an isolated session → core `roleWorker` →
-summary-only, holdout intact — and the package is **live-loaded by Pi** (`pi -e ./conductors/pi`
-starts clean and its `extension.ts` registers `sparra_role`). Next candidates: npm/git publish
-(bundling the core).
+`conductors/core` and `conductors/http` are built and tested (`npm run typecheck` + `npx vitest run
+conductors/`, and the full `npm test` suite).

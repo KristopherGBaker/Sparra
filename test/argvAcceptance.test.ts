@@ -6,13 +6,11 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
-import type { RunRoleSpec } from "../conductors/core/index.ts";
-import { runSparraRoleForTool } from "../conductors/pi/roleRunner.ts";
 import { buildRoleSpec } from "../conductors/http/handlers/role.ts";
 
 /**
  * `test/argvAcceptance.test.ts` — proves every role-run spec builder's argv (the bridge `/role`
- * handler, the Pi role-run builder) is ACCEPTED by the real
+ * handler) is ACCEPTED by the real
  * CLI parser + pre-model role-run validation layer, in-process and spend-free, via the seam in
  * `test/helpers/argvAcceptance.ts`. Includes the mutation-check for the historical missing-`--brief`
  * bug. Zero subprocess/model calls; the only FS writes are the revision-brief a builder legitimately
@@ -146,23 +144,6 @@ describe("seam — U2 F2 `--report` (evaluator-only) (assertion 8)", () => {
     );
     expect(res.accepted).toBe(false);
     expect(res.reason).toMatch(/reportPath is the generator-report channel for an evaluator run only/i);
-  });
-});
-
-describe("Pi roleRunner buildSpec — generic passthrough exercised (assertion 5)", () => {
-  it("emits parser-acceptable argv for a representative `role run` input", async () => {
-    let captured: RunRoleSpec | undefined;
-    await runSparraRoleForTool(
-      { args: ["role", "run", "--kind", "evaluator", "--contract", contractPath, "--json"] },
-      {
-        runRole: async (spec) => {
-          captured = spec;
-          return { roleKind: "evaluator", backend: "stub", model: "m", ok: true, errors: [], tokens: 0, costUsd: 0 };
-        },
-      },
-    );
-    expect(captured).toBeDefined();
-    expectAccepted(captured!.args, "Pi buildSpec passthrough");
   });
 });
 

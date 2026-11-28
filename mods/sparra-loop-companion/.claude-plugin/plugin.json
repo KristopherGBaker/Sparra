@@ -1,6 +1,6 @@
 {
   "name": "sparra-loop-companion",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Sparra loop companion: /loop-board pane, /loop-resume, loop context in the system prompt, stale-MCP warning, push on long role runs, post-merge checklist.",
   "author": {
     "name": "Kristopher Baker"

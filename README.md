@@ -39,8 +39,7 @@ npm i @openai/codex-sdk       # optional: only for Codex roles (also needs the `
 make setup-claude             # registers the run_role MCP tool and the plugin with Claude Code
 ```
 
-`make help` lists the other targets: `setup-codex` and `setup-pi` for other hosts, and
-`install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with code.
+`make help` lists the other targets, including `install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with code.
 
 ## Use it
 
@@ -89,11 +88,11 @@ sparra resume                    # continue any phase from disk
 - **Learns.** `sparra reflect` reads traces and proposes prompt edits for you to approve.
   → [phases](docs/phases.md#self-improvement-outer-loop)
 
-## Other hosts
+## Remote use
 
-- **Codex** can drive `/sparra-loop` too (experimental). Codex as a *backend*, building or judging
-  roles, is fully supported. → [setup](docs/role-runner.md#codex-install-and-run)
-- **Pi** has a conductor in [`conductors/pi`](conductors/README.md) (experimental, not yet published).
+Sparra is conducted from Claude Code. Codex is a fully supported *backend* for building or judging
+any role. → [backends](docs/backends.md)
+
 - **HTTP bridge:** trigger phases and role-runs on another Mac over Tailscale, with the same holdout
   wall. → [docs/http-bridge.md](docs/http-bridge.md)
 

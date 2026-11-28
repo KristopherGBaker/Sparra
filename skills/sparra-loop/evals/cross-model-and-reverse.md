@@ -2,7 +2,7 @@
 
 ## Scenario
 
-Codex conducts one Claude-generator/Codex-evaluator fail/fix/re-grade cycle, then demonstrates the
+The Claude Code conductor runs one Claude-generator/Codex-evaluator fail/fix/re-grade cycle, then demonstrates the
 reverse Codex-generator/Claude-evaluator split.
 
 ## Prompt

@@ -123,8 +123,6 @@ export function postMergeChecklist(changes: readonly Change[]): string[] {
     items.push('skills/ changed but `.claude-plugin/marketplace.json` was not bumped')
   if (any(/^skills\/|^\.claude-plugin\//))
     items.push('`make update-plugin`, then a fresh Claude Code session to pick up the skill')
-  if (any(/^\.codex-plugin\//))
-    items.push('Codex plugin content changed: refresh `.codex-plugin/plugin.json` version, `make update-codex-plugin`, fresh Codex thread')
   if (any(/^src\/prompts\.ts$/)) items.push('`src/prompts.ts` changed: `sparra prompts status` (and `sync`) in projects with prompt overrides')
   const added = changes.filter(c => c.status === 'A' && /^(src|conductors)\/.*\.ts$/.test(c.path) && !/\.test\.ts$/.test(c.path))
   if (added.length && !(any(/^CLAUDE\.md$/) && any(/^docs\/phases\.md$/)))

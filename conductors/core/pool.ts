@@ -22,9 +22,9 @@ export type PoolResults = BoundedResults<RoleJobResult>;
 /**
  * Run `jobs` through {@link runRole}, at most `concurrency` at a time.
  *
- * Host-agnostic concurrency: Sparra's conductor hosts (Pi's independent sessions, opencode's
- * *sequential* built-in subagents) don't all offer bounded-parallel isolated role-runs, so a
- * conductor owns the scheduling here in plain code. Each job runs via `runRole`, which spawns its
+ * Host-agnostic concurrency: not every conductor host (e.g. a program conductor such as the HTTP
+ * bridge) offers bounded-parallel isolated role-runs natively, so a conductor can own the
+ * scheduling here in plain code. Each job runs via `runRole`, which spawns its
  * own `sparra … --json` child process and returns ONLY the redacted {@link ParentSummary} — so no
  * raw envelope is ever retained across jobs, and one job's holdout-bearing output can never reach
  * another's result.

@@ -23,18 +23,21 @@ These files add no user-facing config knob, phase, role, backend capability, or 
 repository on-ramp, detailed docs, operational skill, and marketplace version therefore require no
 docs-sync change in this phase.
 
-## Cross-host dogfood
+## Shared-contract dogfood
 
-The files above are the Phase 0 Claude baseline. The following are the cross-host specifications
-added in Phase 5; they test the shared contract and host adapters without replacing that baseline.
+The files above are the Phase 0 Claude baseline. The following specifications were added in
+Phase 5; they test the shared contract and the Claude Code adapter without replacing that baseline.
 
-| Cross-host behavior | Scenario |
+> **Removed 2026-11-28:** the Codex conductor host and its process-queue scenario
+> (`parallel-queue-refill.md`). Sparra is conducted from Claude Code only; the scenarios below
+> still run Codex as a role backend.
+
+| Behavior | Scenario |
 | --- | --- |
-| Config-less evaluation conducted from Codex | [`zero-setup-codex-eval.md`](zero-setup-codex-eval.md) |
+| Config-less evaluation on the Codex backend | [`config-less-codex-eval.md`](config-less-codex-eval.md) |
 | Claude→Codex fail/fix/re-grade and reverse Codex→Claude split | [`cross-model-and-reverse.md`](cross-model-and-reverse.md) |
 | Refusal when evaluator independence collapses | [`collapsed-independence.md`](collapsed-independence.md) |
 | All canonical recovery-envelope branches | [`recovery-envelope.md`](recovery-envelope.md) |
-| Conservative Codex process queue and refill | [`parallel-queue-refill.md`](parallel-queue-refill.md) |
 | Runner-enforced holdout wall | [`holdout-wall.md`](holdout-wall.md) |
-| Codex handoff to the full stepped engine | [`full-engine-step-handoff.md`](full-engine-step-handoff.md) |
+| Handoff to the full stepped engine | [`full-engine-step-handoff.md`](full-engine-step-handoff.md) |
 | Representative Claude adapter regression | [`claude-regression.md`](claude-regression.md) |

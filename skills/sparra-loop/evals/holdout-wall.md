@@ -2,7 +2,7 @@
 
 ## Scenario
 
-Both host paths evaluate hidden checks while keeping their contents outside conductor, generator,
+Both role-run paths (MCP `run_role` and the JSON CLI) evaluate hidden checks while keeping their contents outside conductor, generator,
 shared summaries, and evaluator trace access.
 
 ## Prompt

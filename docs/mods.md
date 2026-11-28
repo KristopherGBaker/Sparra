@@ -107,7 +107,7 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Brief and contract lint.**
   - Flags suite-count floors (judge-sandbox skips make the evaluator's count lower, so a floor can't
     be met), `echo $?` used as an exit check, and host-only or post-merge steps in a contract
-    (plugin install, fresh thread, push).
+    (`make update-plugin`, a fresh session, push).
   - On a Write or Edit under `.sparra/briefs|contracts|loop*`, the write goes through with a note and
     a toast.
   - An **inline `run_role` brief** that fails the lint is refused before it spends anything.
@@ -137,7 +137,6 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Post-merge checklist**: after a merge onto `main` in this repo, it reads `git diff --name-status
   ORIG_HEAD HEAD` and lists what the merge still owes:
   - a missing marketplace bump, then `make update-plugin` and a fresh session
-  - for Codex plugin changes: the `plugin.json` version, `make update-codex-plugin`, and a fresh Codex thread
   - `sparra prompts status`
   - CLAUDE.md and `docs/phases.md` repo-map updates for new modules
   - a docs-sync check when code changed with no docs layer

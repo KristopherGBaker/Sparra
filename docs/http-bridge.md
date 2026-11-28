@@ -2,7 +2,7 @@
 
 `conductors/http` is a small `node:http` service — a **remote conductor host** — that lets a
 Tailscale-connected agent trigger `sparra` phases and role-runs on a Mac it doesn't have a shell on.
-It's built on `conductors/core` (the same host-agnostic `runRole` the Pi conductor uses) plus spawned
+It's built on `conductors/core` (its host-agnostic `runRole` and holdout-safe summary) plus spawned
 `sparra` phase children; this doc covers the HTTP-specific surface. The full-unit `POST /unit`
 endpoint was removed 2026-11-27, and `POST /conduct` + `POST /jobs/:id/decision` went with
 `sparra conduct` on 2026-11-28 — a request to any of them gets the normal unknown-route `404`; drive the

@@ -65,7 +65,7 @@ export function parseContractAgreement(text: string): ContractAgreement {
  *   - the MCP `run_role` tool (`src/mcp/runRoleServer.ts`), and
  *   - the `sparra role run … --json` / `sparra eval … --json` CLI (`src/phases/role.ts`).
  *
- * Any interactive **conductor host** (Claude Code, Codex, Pi, opencode, …) consumes this envelope
+ * Any **conductor host** (Claude Code, the HTTP bridge, a script) consumes this envelope
  * and nothing else — the raw role transcript, full verdict dump, and evaluator trace never cross
  * this boundary. Conductor cores (`conductors/**`) import these types so their parent-summary
  * projection stays in lockstep with what the runner actually emits.

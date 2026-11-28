@@ -1,13 +1,13 @@
-# Cross-host full-engine step handoff
+# Full-engine step handoff
 
 ## Scenario
 
-Codex hands a multi-item project to Sparra's checkpointed engine instead of reimplementing its
-decomposition, dependency, budget, pivot, review, reconciliation, and commit machinery.
+The conductor hands a multi-item project to Sparra's checkpointed engine instead of reimplementing
+its decomposition, dependency, budget, pivot, review, reconciliation, and commit machinery.
 
 ## Prompt
 
-> Conduct the full engine from Codex with pauses at contract, round, commit, and item boundaries.
+> Conduct the full engine with pauses at contract, round, commit, and item boundaries.
 > Use runner-owned pause artifacts for each operator decision.
 
 ## Objective assertions

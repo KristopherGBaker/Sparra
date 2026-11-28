@@ -1,3 +1,5 @@
+> **Note:** the Codex and Pi conductor hosts were removed on 2026-11-28; Sparra is conducted from Claude Code only, and these notes are historical.
+
 # Alternative conductor hosts: opencode and Pi
 
 Exploratory notes — **nothing here is built**. Snapshot as of 2026-07-11; upstream capabilities

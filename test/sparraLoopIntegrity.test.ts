@@ -3,11 +3,27 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 
-describe("sparra-loop skill and dual-manifest integrity", () => {
+/** Every markdown file under `dir`, recursively. */
+function markdownFiles(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return markdownFiles(full);
+    return entry.name.endsWith(".md") ? [full] : [];
+  });
+}
+
+/** Relative link targets in a markdown body: `[text](target)`, minus URLs, anchors and mail links. */
+function relativeLinks(markdown: string): string[] {
+  return [...markdown.matchAll(/\]\(([^)\s]+)\)/g)]
+    .map((m) => m[1]!.split("#")[0]!)
+    .filter((target) => target.length > 0 && !/^[a-z][a-z0-9+.-]*:/i.test(target));
+}
+
+describe("sparra-loop skill and plugin manifest integrity", () => {
   const root = process.cwd();
   const skillDir = path.join(root, "skills", "sparra-loop");
 
-  it("validates frontmatter, linked references, cross-host evals, manifests, and host isolation", () => {
+  it("validates frontmatter, linked references, evals, the manifest, and host isolation", () => {
     const skill = fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8");
     const frontmatter = skill.match(/^---\n([\s\S]*?)\n---\n/);
     expect(frontmatter).not.toBeNull();
@@ -20,16 +36,15 @@ describe("sparra-loop skill and dual-manifest integrity", () => {
     const phaseOneReferences = [
       "interactive-build.md", "loop-core.md", "role-result.md", "recovery.md", "scheduling.md", "claude-code.md",
     ];
-    for (const file of [...new Set([...linkedReferences, ...phaseOneReferences, "codex.md"])]) {
+    for (const file of [...new Set([...linkedReferences, ...phaseOneReferences])]) {
       expect(fs.existsSync(path.join(skillDir, "references", file)), file).toBe(true);
     }
 
-    const crossHostEvals = [
-      "zero-setup-codex-eval.md", "cross-model-and-reverse.md", "collapsed-independence.md",
-      "recovery-envelope.md", "parallel-queue-refill.md", "holdout-wall.md",
-      "full-engine-step-handoff.md", "claude-regression.md",
+    const evals = [
+      "config-less-codex-eval.md", "cross-model-and-reverse.md", "collapsed-independence.md",
+      "recovery-envelope.md", "holdout-wall.md", "full-engine-step-handoff.md", "claude-regression.md",
     ];
-    for (const file of crossHostEvals) expect(fs.existsSync(path.join(skillDir, "evals", file)), file).toBe(true);
+    for (const file of evals) expect(fs.existsSync(path.join(skillDir, "evals", file)), file).toBe(true);
 
     const claude = JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "marketplace.json"), "utf8")) as {
       plugins: Array<{ source: string; skills?: string[]; agents?: string[] }>;
@@ -47,18 +62,31 @@ describe("sparra-loop skill and dual-manifest integrity", () => {
       const hooks = JSON.parse(fs.readFileSync(path.join(dir, "hooks", "hooks.json"), "utf8")) as { modules: string[] };
       for (const m of hooks.modules) expect(fs.existsSync(path.resolve(dir, "hooks", m)), `${mod.source} ${m}`).toBe(true);
     }
-    const codex = JSON.parse(fs.readFileSync(path.join(root, ".codex-plugin", "plugin.json"), "utf8")) as {
-      skills: string; mcpServers: string; interface: { logo: string };
-    };
-    for (const target of [codex.skills, codex.mcpServers, codex.interface.logo]) {
-      expect(fs.existsSync(path.resolve(root, target)), target).toBe(true);
-    }
 
+    // Claude Code is the only conductor host: the references are exactly the shared ones plus the
+    // Claude Code adapter (no other host adapter), and Claude-specific tool names stay in that adapter.
     const referencesDir = path.join(skillDir, "references");
     const references = fs.readdirSync(referencesDir).filter((file) => file.endsWith(".md"));
+    expect([...references].sort()).toEqual([...phaseOneReferences].sort());
     for (const file of references.filter((file) => file !== "claude-code.md")) {
       expect(fs.readFileSync(path.join(referencesDir, file), "utf8"), file).not.toMatch(/run_in_background|\bTask\b/);
     }
-    expect(fs.readFileSync(path.join(referencesDir, "codex.md"), "utf8")).not.toMatch(/run_in_background|\bTask\b/);
+  });
+
+  it("every relative link in skills/sparra-loop and skills/sparra resolves to an existing file", () => {
+    const files = [skillDir, path.join(root, "skills", "sparra")].flatMap(markdownFiles);
+    expect(files.length).toBeGreaterThan(0);
+    const broken: string[] = [];
+    let checked = 0;
+    for (const file of files) {
+      for (const target of relativeLinks(fs.readFileSync(file, "utf8"))) {
+        checked++;
+        if (!fs.existsSync(path.resolve(path.dirname(file), target))) {
+          broken.push(`${path.relative(root, file)} → ${target}`);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+    expect(broken, `broken relative links:\n${broken.join("\n")}`).toEqual([]);
   });
 });

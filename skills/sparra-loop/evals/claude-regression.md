@@ -2,12 +2,12 @@
 
 ## Scenario
 
-After the shared-core and Codex split, Claude Code repeats representative one-off evaluation,
-parallel scheduling, recovery, and teardown behavior through its dedicated adapter.
+Claude Code repeats representative one-off evaluation, parallel scheduling, recovery, and teardown
+behavior through its adapter.
 
 ## Prompt
 
-> From Claude Code, run representative skill paths after the host split: one evaluator, three
+> From Claude Code, run representative skill paths: one evaluator, three
 > independent runnable roles, one turn-cap recovery, and one accepted unit teardown.
 
 ## Objective assertions

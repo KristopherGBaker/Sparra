@@ -5,7 +5,7 @@ import { runRole } from "./roleClient.ts";
 /**
  * The process-boundary isolation primitive.
  *
- * A MODEL-driven conductor host (a Pi agent session, an opencode subagent) shells out to this entry
+ * A MODEL-driven conductor host (a host agent's subagent) shells out to this entry
  * so the raw role envelope never enters the PARENT process at all — only this process ever parses
  * it, and only the redacted summary crosses its stdout. (A PROGRAM conductor that calls
  * {@link ./roleClient.ts}'s `runRole` in-process is also safe, since the raw payload is dropped

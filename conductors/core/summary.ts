@@ -3,8 +3,8 @@ import type { RunRolePayload } from "../../src/roleEnvelope.ts";
 /**
  * The holdout wall for conductor hosts, in code.
  *
- * A conductor delegates each role-run to an isolated child (a Pi agent session, an opencode
- * subagent, or a spawned {@link ./roleWorker.ts} process). The child runs the role via the Sparra
+ * A conductor delegates each role-run to an isolated child (a host agent's subagent, or a spawned
+ * {@link ./roleWorker.ts} process). The child runs the role via the Sparra
  * CLI/JSON surface and returns to the parent ONLY a {@link ParentSummary} — the decision-relevant
  * control fields. `toParentSummary` is what produces that projection.
  *

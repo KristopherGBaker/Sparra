@@ -2,13 +2,14 @@
 
 ## Scenario
 
-Codex chooses deterministic next actions for provider limit, turn cap, budget cap, no progress, and
-empty completion with landed files, using background JSON CLI recovery.
+The conductor chooses deterministic next actions for provider limit, turn cap, budget cap, no
+progress, and empty completion with landed files, resuming through the `sparra-role` worker or its
+JSON CLI fallback.
 
 ## Prompt
 
 > Exercise every abnormal-completion field in the canonical envelope. For resumable writer cases,
-> continue the same session through the background CLI and do not relabel infrastructure as FAIL.
+> continue the same session and do not relabel infrastructure as FAIL.
 
 ## Objective assertions
 
@@ -18,4 +19,4 @@ empty completion with landed files, using background JSON CLI recovery.
 - `hitBudget: true` checks `filesChanged`, raises `--max-budget-usd`, and resumes the same session and backend.
 - `noProgress: true` checks brief actionability and workspace readability before re-running; it is not behavioral FAIL feedback.
 - `emptyCompletion: true` with `filesChanged > 0` resumes the same session for its report or verifies and accepts landed files; it never starts a fresh generator that could clobber them.
-- Each background call uses `--json`, writes one envelope per process, and is parsed only after that process exits.
+- A CLI fallback call uses `--json`, writes one envelope per process, and is parsed only after that process exits.

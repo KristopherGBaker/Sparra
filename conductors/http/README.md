@@ -1,10 +1,10 @@
 # conductors/http — the Sparra HTTP bridge
 
 A **remote conductor host**: a small `node:http` service you run on a Mac that already has Sparra
-projects on it, so a Tailscale-connected agent (a laptop, a phone shell, another machine's Claude/
-Codex session) can trigger `sparra` phases and role-runs on THIS machine over the network — without
-opening it to the public internet. Built entirely on `conductors/core` (the same host-agnostic
-`runRole` used by the Pi conductor) plus spawned `sparra` phase children; this package is just
+projects on it, so a Tailscale-connected agent (a laptop, a phone shell, another machine's Claude
+Code session) can trigger `sparra` phases and role-runs on THIS machine over the network — without
+opening it to the public internet. Built entirely on `conductors/core` (its host-agnostic
+`runRole` and holdout-safe summary) plus spawned `sparra` phase children; this package is just
 the HTTP transport + safety spine around them. (The full-unit `POST /unit` endpoint was removed
 2026-11-27 and `POST /conduct` + `POST /jobs/:id/decision` 2026-11-28 — a request to any of them gets
 the normal unknown-route `404`; drive the loop one `POST /role` at a time.)

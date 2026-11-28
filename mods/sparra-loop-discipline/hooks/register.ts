@@ -284,8 +284,8 @@ export function lintBrief(text: string, kind: 'brief' | 'contract'): string[] {
     out.push('quotes a test-suite count — judge-sandbox skips make the evaluator count lower, so a count floor is unwinnable; assert "no NEW failures" against a measured baseline')
   if (/\becho\s+\$\?/.test(text))
     out.push('checks an exit code with `echo $?` — use `cmd; rc=$?; test "$rc" -eq 0` so a failure fails the check')
-  if (kind === 'contract' && /make update-(?:codex-)?plugin|fresh (?:codex|claude code|cc) (?:thread|session)|\bgit push\b|after (?:the )?merge to main|post-merge/i.test(text))
-    out.push('a contract assertion names a host-only / post-merge step (plugin install, fresh thread, push, post-merge) that the generator cannot do in its worktree — carve it out as a conductor step')
+  if (kind === 'contract' && /make update-plugin|fresh (?:claude code|cc) session|\bgit push\b|after (?:the )?merge to main|post-merge/i.test(text))
+    out.push('a contract assertion names a host-only / post-merge step (plugin update, fresh session, push, post-merge) that the generator cannot do in its worktree — carve it out as a conductor step')
   return out
 }
 

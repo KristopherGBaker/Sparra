@@ -1,7 +1,7 @@
 ---
 name: sparra-loop
 description: >-
-  Run Sparra's adversarial build loop from an interactive agent host: set up per-role
+  Run Sparra's adversarial build loop from Claude Code: set up per-role
   backends/models, decide who builds versus judges, and drive contract → generate →
   cross-model evaluate → decide with the holdout wall enforced by `run_role` or
   `sparra role run`. Use for one-off evaluation, a cross-model second opinion, or
@@ -10,8 +10,8 @@ description: >-
 
 # sparra-loop — interactive conductor
 
-You are the conductor; rigor and isolation live in Sparra's runner. Roles use the configured
-Claude, Codex, or other backend regardless of which host conducts the loop.
+You are the conductor, running in Claude Code; rigor and isolation live in Sparra's runner. Each
+role runs on its configured Claude, Codex, or other backend, independent of the conductor.
 
 ## One safety rule
 
@@ -34,15 +34,11 @@ returned `verdictPath`, not raw role output.
   calls. Read [interactive-build.md](references/interactive-build.md).
 - For multiple independent units, also read [scheduling.md](references/scheduling.md).
 
-## Select the host adapter
+## Claude Code
 
-Detect the current host's available delegation/background capabilities and load only its matching
-adapter after the shared references above:
-
-- Claude Code: read [claude-code.md](references/claude-code.md).
-- Codex: read [codex.md](references/codex.md).
-- A host with no adapter in this installation: use the runner directly or its JSON CLI surface,
-  preserving the same safety rule and canonical envelope. Do not invent host-specific behavior.
+Claude Code is the conductor host. After the shared references above, read
+[claude-code.md](references/claude-code.md) for how to delegate role calls to the `sparra-role`
+worker and launch them in the background.
 
 ## First-run setup
 
