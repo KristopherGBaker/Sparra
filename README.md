@@ -35,11 +35,12 @@ From a clone of this repo:
 
 ```bash
 npm install && npm link       # puts `sparra` and `sparra-run-mcp` on your PATH
-npm i @openai/codex-sdk       # optional: only for Codex roles (also needs the `codex` CLI, logged in)
 make setup-claude             # registers the run_role MCP tool and the plugin with Claude Code
 ```
 
-`make help` lists the other targets, including `install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with code.
+Codex roles also need the `codex` CLI, logged in. `make help` lists the other targets, including
+`install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with
+code.
 
 ## Use it
 
@@ -74,7 +75,8 @@ sparra resume                    # continue any phase from disk
 
 - **The evaluator runs your code.** It builds, launches and exercises the artifact (CLI, web, or the
   iOS Simulator with screenshots) and grades on evidence. → [build loop](docs/build-loop.md)
-- **Cross-model judging.** Pick the backend and model per role. → [backends](docs/backends.md)
+- **Cross-model judging.** Pick the backend (Claude or Codex) and model per role, so one model
+  family builds while another judges. → [backends](docs/backends.md)
 - **Holdout wall.** Evaluator-only checks are passed by path and redacted from everything the
   builder sees. → [role-runner](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)
 - **Keeps the best round.** Each graded round is snapshotted, so a failed item ends with its best
@@ -88,13 +90,10 @@ sparra resume                    # continue any phase from disk
 - **Learns.** `sparra reflect` reads traces and proposes prompt edits for you to approve.
   → [phases](docs/phases.md#self-improvement-outer-loop)
 
-## Remote use
+## Remote builds
 
-Sparra is conducted from Claude Code. Codex is a fully supported *backend* for building or judging
-any role. → [backends](docs/backends.md)
-
-- **HTTP bridge:** trigger phases and role-runs on another Mac over Tailscale, with the same holdout
-  wall. → [docs/http-bridge.md](docs/http-bridge.md)
+The HTTP bridge triggers phases and role-runs on another Mac over Tailscale, with the same holdout
+wall. → [docs/http-bridge.md](docs/http-bridge.md)
 
 ## Docs
 
@@ -113,7 +112,7 @@ any role. → [backends](docs/backends.md)
 
 - **Node 20+.**
 - At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
-  or `@openai/codex-sdk` plus a logged-in **Codex CLI**.
+  or a logged-in **Codex CLI** (its SDK installs with `npm install`).
 - Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` for iOS/macOS exercising.
 
 There's no build step: the bins run the TypeScript directly through `tsx`, so a `git pull` takes

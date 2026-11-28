@@ -182,7 +182,7 @@ roles:
 Two rules of thumb: **keep `decomposer` on Claude** even when Codex builds (Codex tends to
 over-split), and on a **subscription or with Codex, cap with `maxTokensPerItem`** — Codex
 reports tokens and often `costUsd: 0`, so a dollar cap alone can't bind.
-Needs `npm i @openai/codex-sdk` + the `codex` CLI (auth from `~/.codex`).
+Needs the `codex` CLI (auth from `~/.codex`); the `@openai/codex-sdk` optional dependency installs with `npm install`.
 
 ### iOS / macOS
 `mechanism: ios` drives `xcodebuildmcp`; the multimodal evaluator screenshots the running

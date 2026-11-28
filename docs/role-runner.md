@@ -21,7 +21,6 @@ One-time, from the Sparra repo:
 ```bash
 npm install
 npm link                       # puts `sparra` + `sparra-run-mcp` on PATH
-npm i @openai/codex-sdk        # only if you want a Codex backend (also: `codex` CLI authed at ~/.codex)
 ```
 Register the MCP tool (user scope → available in every project; the server uses its
 working directory as the project root, so launch `claude` from the project):
