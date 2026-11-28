@@ -10,7 +10,7 @@ Sparra is a long-running **autonomous build harness**: collaborative `plan` → 
 
 ```bash
 npm run typecheck     # tsc --noEmit — run after every change
-npm test              # vitest run (15 test files); keep green
+npm test              # vitest run; keep green
 npm run sparra -- …   # run the CLI locally via tsx (or `node bin/sparra.mjs …`)
 npm link              # put `sparra` on PATH (once)
 make mods-check       # validate + test the Claude Code mods in mods/ (claude CLI; not part of npm test)

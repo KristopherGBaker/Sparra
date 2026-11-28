@@ -28,7 +28,7 @@ import { cmdWorktreePrune } from "./phases/worktree.ts";
 import { cmdTrust } from "./phases/trust.ts";
 import { withPhaseHooks, type PhaseHooksDeps } from "./phaseHooks.ts";
 
-const HELP = `${color.bold("sparra")} — autonomous build harness on the Claude Agent SDK
+const HELP = `${color.bold("sparra")} — adversarial build harness (Claude and Codex backends)
 
 ${color.bold("Flow:")}  0 ORIENT → A PLAN ⇄ B PROTOTYPE → freeze → C BUILD → reflect
 
@@ -72,10 +72,11 @@ ${color.bold("Commands")}
   resume                                        continue whatever phase you're in, from disk
   help                                          this
 
-${color.bold("Config:")} .sparra/config.yaml (rubric weights, pivot N/threshold, per-role models,
-        permission mode, exercise mechanism, deviation strictness, git strategy, …)
+${color.bold("Config:")} .sparra/config.yaml (per-role backends/models, verify commands, budgets,
+        exercise mechanism, deviation strictness, git strategy, …) — see docs/configuration.md
 
-${color.bold("Auth:")}  needs an Anthropic credential — set ANTHROPIC_API_KEY or log in via Claude Code.`;
+${color.bold("Auth:")}  a Claude role needs ANTHROPIC_API_KEY or a Claude Code login; a Codex role needs
+        @openai/codex-sdk and a logged-in codex CLI.`;
 
 /** The error for the removed `sparra conduct` command (any form, any flags). */
 export const REMOVED_CONDUCT_ERROR =

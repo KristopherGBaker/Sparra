@@ -99,11 +99,11 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Git guard.**
   - **Always refused:** `git checkout --ours/--theirs`, which drops the auto-merged regions of a
     conflicted file, and switching a worktree to main.
-  - **What counts as live:** a `sparra-role` worker is in flight, a conduct `run.json` (left by the
-    removed `sparra conduct`) is non-terminal and was updated in the last 15 minutes, or `.sparra/state.json` was written in the last 2 minutes.
+  - **What counts as live:** a `sparra-role` worker is in flight, or `.sparra/state.json` was
+    written in the last 2 minutes.
   - **Refused while live:** `reset --hard`, checking out or restoring files, `clean -f`, and `stash`.
-  - **Allowed with a note while live:** commit, merge and push. The note says to check `run.json`
-    rather than `ps`.
+  - **Allowed with a note while live:** commit, merge and push. The note says to check
+    `.sparra/state.json` and the worker status rather than `ps`.
 - **Brief and contract lint.**
   - Flags suite-count floors (judge-sandbox skips make the evaluator's count lower, so a floor can't
     be met), `echo $?` used as an exit check, and host-only or post-merge steps in a contract

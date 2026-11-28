@@ -8,7 +8,7 @@ import type { EngineInterface, Register } from 'claude-code'
 //    PASS, a worktree teardown (git, `sparra role rm-worktree`, `sparra worktree prune --merged
 //    --yes`, the MCP tool), a branch delete, or a successful `git merge` of `sparra/<unit>`.
 //    `/sparra-units max <N>` declares a parallelism cap: at N workers in flight it stays silent.
-// 4. Live-run git guard: while a role worker or a `sparra build|conduct` run is live, refuse
+// 4. Live-run git guard: while a role worker or a `sparra build` run is live, refuse
 //    git that silently discards work (reset --hard, checkout/restore of files, clean -f,
 //    stash); always refuse `checkout --ours/--theirs` (it drops auto-merged regions) and a
 //    branch switch to main inside a worktree. A commit/merge on main while live gets a note.
@@ -18,7 +18,6 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const PLUGIN = 'sparra-loop-discipline'
 const RUN_ROLE = 'mcp__sparra-run__run_role'
-const LIVE_WINDOW_MS = 15 * 60 * 1000
 const LINT_OK = 'sparra-lint: ok'
 
 // ------------------------------------------------------------------ units
@@ -240,7 +239,7 @@ export function judgeGit(cmd: string, live: boolean, inWorktree: boolean): GitVe
     if (discard)
       return { kind: 'deny', why: `\`git ${a.slice(0, 3).join(' ')}\` can discard uncommitted work while a Sparra run is live — commit the generator's work first, or wait for the run to settle` }
     if (sub === 'commit' || sub === 'merge' || sub === 'push')
-      return { kind: 'warn', why: `a Sparra run is still live — \`git ${sub}\` now can race its finalization; check run.json updatedAt/status (not ps) before landing` }
+      return { kind: 'warn', why: `a Sparra run is still live — \`git ${sub}\` now can race its finalization; check .sparra/state.json and the worker status (not ps) before landing` }
   }
   return { kind: 'ok' }
 }
@@ -255,18 +254,6 @@ async function liveReason($: EngineInterface): Promise<string | undefined> {
   try {
     const root = await $.session.root()
     const now = await $.clock.now()
-    const conduct = `${root}/.sparra/conduct`
-    if (await $.fs.exists(conduct)) {
-      const dirs = (await $.fs.list(conduct)).filter(d => d.kind === 'dir').map(d => d.name).sort().slice(-3)
-      for (const d of dirs) {
-        const p = `${conduct}/${d}/run.json`
-        if (!(await $.fs.exists(p))) continue
-        const run = JSON.parse(String(await $.fs.read(p))) as { status?: string; updatedAt?: string }
-        const age = now - Date.parse(run.updatedAt ?? '')
-        if (age < LIVE_WINDOW_MS && !/^(completed|failed|aborted|cancelled|stopped)$/.test(run.status ?? ''))
-          return `conduct run ${d} is ${run.status ?? 'active'}`
-      }
-    }
     const state = `${root}/.sparra/state.json`
     if (await $.fs.exists(state)) {
       const st = await $.fs.stat(state, { resolve: false })

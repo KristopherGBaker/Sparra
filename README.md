@@ -2,154 +2,125 @@
 
 [![CI](https://github.com/KristopherGBaker/Sparra/actions/workflows/ci.yml/badge.svg)](https://github.com/KristopherGBaker/Sparra/actions/workflows/ci.yml)
 
-An **adversarial build harness**. Sparra builds software one work item at a time: each item is negotiated into a checkable "done" contract, implemented by a generator, then graded by an adversarial evaluator that **actually runs the artifact** — with **cross-model judging** (Claude builds while Codex judges, or vice versa) and an optional **holdout wall** of evaluator-only checks the builder can't overfit to.
+Sparra is an **adversarial build harness**. It builds software one work item at a time:
+
+1. Agree on a checkable "done" **contract**.
+2. A **generator** implements it.
+3. An adversarial **evaluator** actually runs the result and grades it against the contract.
+
+The builder and the judge can be different model families (Claude builds, Codex judges, or the
+other way round). An optional **holdout** file holds checks only the evaluator sees, so the builder
+can't teach to the test.
 
 ```mermaid
 flowchart LR
-    contract["Negotiate a<br>'done' contract"] --> generate[Generator<br>implements]
-    generate --> exercise["Evaluator <b>exercises</b><br>the artifact for real"]
+    contract["Agree a<br>'done' contract"] --> generate[Generator<br>implements]
+    generate --> exercise["Evaluator <b>runs</b><br>the artifact"]
     exercise --> grade{Grade}
     grade -->|pass| accept[Accept &<br>commit]
     grade -->|fail: feedback| generate
-    grade -->|stuck| pivot[Pivot: discard,<br>restart fresh]
+    grade -->|stuck| pivot[Pivot: start<br>fresh]
     pivot --> generate
 ```
 
-Works on new and existing codebases, over pluggable agent backends (**Claude and Codex** today — the Codex backend also fronts any OpenAI-compatible endpoint). Everything reads and writes the filesystem, so every run is inspectable, diffable, and resumable.
+It works on new and existing codebases. Everything lives on disk under `.sparra/`, so every run can
+be inspected, diffed and resumed.
 
-> **Status:** young and still finding its form, but already earning its keep on real projects (and on Sparra itself). Inspired by the Anthropic workshop [Build Agents That Run for Hours](https://youtu.be/mR-WAvEPRwE).
+> **Status:** young, but already earning its keep on real projects and on Sparra itself. Inspired by the
+> Anthropic workshop [Build Agents That Run for Hours](https://youtu.be/mR-WAvEPRwE).
 
-## Quick start: drive it from Claude Code
+## Install
 
-The **`sparra-loop`** skill runs the loop above inside Claude Code, with you on the wheel — steer
-every step, or let it run in auto mode and step in only when needed. The generator and evaluator
-backends remain independently configurable (so **Codex still judges what Claude builds**, and vice
-versa — that cross-model seam is separate from who conducts the loop).
-
-First install Sparra from a clone of this repo. `npm link` puts the `sparra` and `sparra-run-mcp`
-package bins on `PATH`:
+From a clone of this repo:
 
 ```bash
-npm install && npm link           # puts `sparra` + `sparra-run-mcp` on your PATH
-npm i @openai/codex-sdk           # optional: only for a Codex backend (also needs the `codex` CLI authed)
+npm install && npm link       # puts `sparra` and `sparra-run-mcp` on your PATH
+npm i @openai/codex-sdk       # optional: only for Codex roles (also needs the `codex` CLI, logged in)
+make setup-claude             # registers the run_role MCP tool and the plugin with Claude Code
 ```
 
-Then register the role-runner MCP tool and the plugin with Claude Code:
+`make help` lists the other targets: `setup-codex` and `setup-pi` for other hosts, and
+`install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with code.
+
+## Use it
+
+There are three ways in, from most hands-on to fully unattended.
+
+**1. Drive the loop from Claude Code (recommended).** Open Claude Code in your project and type
+`/sparra-loop`. Your agent conducts: it writes the brief and contract and launches each role through
+Sparra's runner. The runner enforces the holdout wall and returns only the redacted verdict. You
+accept, iterate or pivot. → [docs/role-runner.md](docs/role-runner.md)
+
+**2. Get a second opinion.** Grade any work-in-progress tree against a contract, with no setup:
 
 ```bash
-claude mcp add sparra-run --scope user -- sparra-run-mcp   # the role-runner MCP tool
-claude plugin marketplace add "$PWD"
-claude plugin install sparra@sparra-skills                 # gives you /sparra-loop and /sparra
+sparra eval . --contract contract.md --backend codex --worktree
 ```
 
-(Or let the Makefile drive both steps: `make link setup-claude` — plus `make setup-codex` /
-`make setup-pi` for the other conductor hosts. `make help` lists everything.)
-
-Optional: `make install-mods` adds three Claude Code **mods** that back the loop's rules with code
-(host-side holdout wall, same-model-grade alarm, under-scheduling tripwire, live-run git guard,
-brief lint) and add a role-run band, a `/loop-board` pane and `/loop-resume`. See [docs/mods.md](docs/mods.md).
-
-Open Claude Code **in your project** and type `/sparra-loop`. The conductor sets the project up
-(`sparra init`, per-role backend/model split, optional holdout) and drives the loop:
-
-```mermaid
-sequenceDiagram
-    participant You
-    participant CC as Claude Code<br>(sparra-loop)
-    participant R as Sparra role-runner
-    You->>CC: sparra-loop "add feature X"
-    CC->>R: launch contract-generator
-    CC->>R: launch generator (e.g. Claude)
-    CC->>R: launch evaluator (e.g. Codex) — sees the holdout, exercises the work
-    R-->>CC: verdict only (holdout stays redacted)
-    CC->>You: round summary — accept, iterate, or pivot?
-```
-
-The holdout is passed **by path** and only the evaluator ever sees it; the runner returns the parsed verdict, never raw output. Details, guarantees, and the CLI equivalents (`sparra role run`, `sparra eval`): **[docs/role-runner.md](docs/role-runner.md)**.
-
-> **Codex as conductor is experimental (WIP).** Codex can also drive `/sparra-loop`, but that host path lags Claude Code's and is gated on better Codex capabilities (or an alternative host harness able to run Codex/OpenAI models). Codex as a *backend* — building or judging individual roles — is fully supported. Setup and current limits: [docs/role-runner.md#codex-install-and-run](docs/role-runner.md#codex-install-and-run).
-
-> **`sparra conduct` was removed (2026-11-28).** The headless one-prompt conductor saw one test run;
-> a host agent running `/sparra-loop` conducts interactively, and `sparra build` is the one
-> autonomous engine. `sparra conduct …` now exits 1 naming both; old configs, `.sparra/conduct/`
-> dirs and `Sparra-Unit` commit trailers stay harmless (`sparra trace` still reads the trailer).
-
-> **Remote conductor (HTTP bridge).** Trigger `sparra` phases and role-runs on another Mac over
-> Tailscale — Bearer-token auth, a path allowlist, and the same holdout wall over HTTP (the
-> `POST /conduct` and full-unit `POST /unit` endpoints were removed). Setup +
-> endpoints: [docs/http-bridge.md](docs/http-bridge.md).
-
-> **Pi as conductor is experimental (WIP).** A conductor for the [Pi](https://pi.dev) host — a `sparra_role` tool and `sparra`/`sparra-loop` skills, so a Pi (e.g. OpenAI/Codex) session drives the same holdout-safe loop itself — lives in [`conductors/`](conductors/README.md). It's built and green with the same cross-model/holdout guarantees, but not yet published (a local-path `pi install ./conductors/pi` loads it in place).
-
-**Just want a second opinion?** `sparra eval <dir> --contract contract.md --backend codex` grades any work-in-progress tree against a contract — no `.sparra/` setup required. Add `--worktree` to evaluate a snapshot without touching your tree.
-
-## Fully autonomous: the CLI phases
-
-Prefer to hand off? The same engine runs unattended as a sequence of phases — collaborative planning, a human freeze gate, then the autonomous build loop:
-
-```mermaid
-flowchart TB
-    init["sparra init<br>(+ orient for existing repos)"] --> plan
-    plan["sparra plan — collaborative<br>interview, co-edits PLAN.md"] <-.-> proto["sparra prototype<br>(throwaway, for learning)"]
-    plan --> freeze["sparra freeze — <b>your call</b>,<br>locks the plan as build input"]
-    freeze --> build["sparra build — the autonomous<br>loop, item by item"]
-    build --> reflect["sparra reflect — proposes prompt<br>edits from build or role-run traces"]
-    reflect --> new["sparra new / finish —<br>next feature, fresh cycle"]
-```
+**3. Run it unattended.** Plan with Sparra, freeze the plan, then let the build loop work through
+it item by item:
 
 ```bash
-cd your-project/     # new or existing; Sparra detects which
-sparra trust         # cloned a repo with a .sparra/config.yaml? review its commands, then `sparra trust --yes`
-sparra plan && sparra freeze && sparra build && sparra reflect
-sparra status        # where am I? what's next?
-sparra resume        # continue any phase from disk
+sparra init                      # detects a new vs existing project
+sparra plan && sparra freeze     # collaborative plan, then your go/no-go
+sparra build                     # the autonomous loop (--step pauses at each checkpoint)
+sparra status                    # where am I, what's next
+sparra resume                    # continue any phase from disk
 ```
 
-`sparra build --step` pauses at each checkpoint for human steering; `sparra help` lists everything else (`batch`, `finish`, `clean`, `prompts audit`, `measure`, `sparra trace <commit|id>` — one commit/item/unit's full lineage, zero-spend, …). → [docs/phases.md](docs/phases.md)
+`sparra help` lists everything else, including `reflect`, `trace`, `measure`, `finish`, `gc` and
+`trust`. → [docs/phases.md](docs/phases.md)
 
 ## Key ideas
 
-- **The evaluator runs your code.** Grading is evidence-based: it builds, launches, and exercises the artifact (CLI, web, or iOS Simulator with screenshot **and animation contact-sheet** reading), and won't pass flaky or gamed results; checks the evaluator's sandbox couldn't execute never count toward a pivot (an opt-in TypeSafe Jev annotation catches ones misfiled as failures, without changing the verdict). → [docs/build-loop.md](docs/build-loop.md)
-- **Best-round ratchet.** Every evaluated round is snapshotted to a hidden git ref; an item that fails or runs out of budget ends holding its **best** round's code, not its last. → [docs/build-loop.md](docs/build-loop.md#best-round-ratchet-buildroundsnapshots)
-- **Cross-model on tap.** Pick the backend per role — one model family builds while another judges, for a genuinely independent second opinion. → [docs/backends.md](docs/backends.md)
-- **Holdout wall.** Evaluator-only acceptance checks the builder never sees, so it can't teach to the test. → [docs/role-runner.md](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)
-- **Bounded & safe by default.** Per-item budgets, sandboxed permissions, and a git-worktree boundary — Sparra never commits to your main branch. A repo's `.sparra/config.yaml` that carries commands (`scriptHooks`, `build.verifyCommands`, `build.env`, …) runs nothing until you approve its hash with `sparra trust --yes`; harness commits skip repo git hooks and never include `.sparra/` control files. → [docs/configuration.md](docs/configuration.md#repo-content-trust-sparra-trust)
-- **Cleans up after itself.** Each role session's scratch `TMPDIR` (where Swift module caches and isolated verify copies land, often 10–40 GB) is deleted when the session ends; launches are refused below a free-disk floor; `sparra gc` and `sparra worktree prune --merged` reclaim what a crash or a merged unit left. → [docs/configuration.md](docs/configuration.md#role-scratch--disk-space-scratch-disk)
-- **Filesystem is the source of truth.** Contracts, verdicts, traces, and memory all live in `.sparra/` on disk — resumable from any point, and it survives provider rate limits unattended. → [docs/configuration.md](docs/configuration.md)
-- **Self-improving.** `sparra reflect` reads build traces, or safe ad-hoc role-run trace bundles, and proposes prompt edits you approve. → [docs/phases.md](docs/phases.md#self-improvement-outer-loop)
-- **Script hooks.** Run your own scripts at phase/run/unit start-and-end lifecycle points (`scriptHooks` config, run only once you approve the config with `sparra trust --yes`) — a `required` before-hook can gate the step. → [docs/configuration.md](docs/configuration.md#script-hooks-scripthooks)
+- **The evaluator runs your code.** It builds, launches and exercises the artifact (CLI, web, or the
+  iOS Simulator with screenshots) and grades on evidence. → [build loop](docs/build-loop.md)
+- **Cross-model judging.** Pick the backend and model per role. → [backends](docs/backends.md)
+- **Holdout wall.** Evaluator-only checks are passed by path and redacted from everything the
+  builder sees. → [role-runner](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)
+- **Keeps the best round.** Each graded round is snapshotted, so a failed item ends with its best
+  code, not its last. → [build loop](docs/build-loop.md#best-round-ratchet-buildroundsnapshots)
+- **Safe by default.** Sparra uses per-item budgets and sandboxed permissions, and builds on a git
+  worktree, never your main branch. A cloned repo's config runs no commands until you approve it
+  with `sparra trust --yes`. → [configuration](docs/configuration.md#repo-content-trust-sparra-trust)
+- **Fits your stack.** You can bring your own verify commands, exerciser (`exercise.mechanism:
+  custom`), role skills, prompt overrides, and phase hooks. [iOS/macOS](docs/ios.md) is one worked
+  example.
+- **Learns.** `sparra reflect` reads traces and proposes prompt edits for you to approve.
+  → [phases](docs/phases.md#self-improvement-outer-loop)
 
-## Adapt it to your stack
+## Other hosts
 
-Sparra is a harness, not a fixed pipeline. The [iOS/macOS support](docs/ios.md) is really *one worked example* of fitting it to a stack — a custom exerciser plus injected house conventions — and the same hooks let you fit it to yours, in any language:
-
-- **Exercise your way** — `exercise.mechanism: custom` runs your own shell recipe to build/run/probe the artifact (`cli` and `web` cover the common cases). → [docs/build-loop.md](docs/build-loop.md#exercisers)
-- **Your own verify + QA commands** — `build.verifyCommands` drives generator self-checks and lets an isolated Claude contract-evaluator prove proposed gates are runnable; `measure.command` is your project's benchmark/QA harness. → [docs/configuration.md](docs/configuration.md)
-- **Teach it your tooling** — hand any role a skill (`roles.<role>.skills`, a `SKILL.md` describing your build/test/deploy) and edit the role prompts in `.sparra/prompts` to inject your conventions. → [docs/backends.md](docs/backends.md#skills)
+- **Codex** can drive `/sparra-loop` too (experimental). Codex as a *backend*, building or judging
+  roles, is fully supported. → [setup](docs/role-runner.md#codex-install-and-run)
+- **Pi** has a conductor in [`conductors/pi`](conductors/README.md) (experimental, not yet published).
+- **HTTP bridge:** trigger phases and role-runs on another Mac over Tailscale, with the same holdout
+  wall. → [docs/http-bridge.md](docs/http-bridge.md)
 
 ## Docs
 
 | | |
 |---|---|
-| [Phases](docs/phases.md) | orient → plan ⇄ prototype → freeze → build → reflect; greenfield vs brownfield |
-| [The build loop](docs/build-loop.md) | contract negotiation, exercising, pivots, budgets, code review, measure, memory |
-| [Role-runner](docs/role-runner.md) | the interactive seam: `/sparra-loop`, MCP `run_role`, `sparra eval`, the holdout wall |
-| [Claude Code mods](docs/mods.md) | optional `mods/` for `/sparra-loop`: host holdout wall, independence alarm, scheduling tripwire, git guard, brief lint, loop board/resume |
-| [Agent backends](docs/backends.md) | Claude + Codex, per-role backends, OpenAI-compatible endpoints, skills |
-| [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen, multimodal UI grading |
-| [Configuration](docs/configuration.md) | every knob, the `.sparra/` on-disk layout, resuming |
-| [Jev judgments](docs/jev.md) | the opt-in TypeSafe Jev seams (reflect dedupe, env-blocked annotation), their design rules and evidence, removed experiments, and untried candidates |
+| [Phases](docs/phases.md) | orient, plan, prototype, freeze, build, reflect, and the other commands |
+| [Build loop](docs/build-loop.md) | contracts, exercising, pivots, budgets, review, memory |
+| [Role-runner](docs/role-runner.md) | `/sparra-loop`, MCP `run_role`, `sparra role run` / `eval`, the holdout wall |
+| [Backends](docs/backends.md) | Claude and Codex, per-role models, OpenAI-compatible endpoints, skills |
+| [Configuration](docs/configuration.md) | every setting and the `.sparra/` layout |
+| [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen |
+| [Mods](docs/mods.md) | optional Claude Code mods for `/sparra-loop` hosts |
+| [HTTP bridge](docs/http-bridge.md) | remote phases and role-runs |
+| [Jev judgments](docs/jev.md) | opt-in TypeSafe Jev seams and their evidence |
 
 ## Requirements
 
-- **Node 20+** and `npm install`. Interactive-host setup also requires `npm link` so both `sparra`
-  and `sparra-run-mcp` are on `PATH`.
-- At least one agent backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code
-  login), or `npm i @openai/codex-sdk` plus an authenticated **Codex CLI**. → [docs/backends.md](docs/backends.md)
-- Optional **TypeSafe Jev** judgments (all off by default): a `TYPESAFE_API_KEY` in your environment. → [docs/jev.md](docs/jev.md)
-- Optional **iOS/macOS** exercising: macOS + Xcode + a Simulator + `xcodebuildmcp` + `xcodegen`. → [docs/ios.md](docs/ios.md)
+- **Node 20+.**
+- At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
+  or `@openai/codex-sdk` plus a logged-in **Codex CLI**.
+- Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` for iOS/macOS exercising; a
+  `TYPESAFE_API_KEY` for the [Jev](docs/jev.md) judgments.
 
-No build step — the bins run the TypeScript directly via `tsx`, so a `git pull` takes effect immediately.
+There's no build step: the bins run the TypeScript directly through `tsx`, so a `git pull` takes
+effect immediately.
 
 ## License
 
