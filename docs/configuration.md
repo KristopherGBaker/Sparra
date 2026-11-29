@@ -504,6 +504,13 @@ your-project/
    │                   #   decision, score/verdict, redacted reason, cost, lineage, snapshotRef +
    │                   #   the terminal record's best-round `restore`) — reconstructable
    │                   #   attempt history; inspect with `sparra status --attempts`
+   ├─ loop/            # /sparra-loop conductor loops — ONE dir per loop (a feature or batch of
+   │  └─ <loop-id>/    #   units); a project accumulates many, a resumed loop reuses its own:
+   │     ├─ PLAN.md    #   written by the conductor: title, units table, standing rules, Handoff
+   │     └─ ledger.jsonl #  written by the runner: one line per role-run given `loop`/`--loop`
+   │                   #   (role, backend/model, session, ok, cost, verdict/critique/out path,
+   │                   #   contract path + hash, pass/score) — paths/metadata only; read by
+   │                   #   `sparra loop trailer`, `sparra trace` and the companion mod
    └─ cycles/<n-slug>/ # archived past plan→build cycles (PLAN, HOLDOUT, contracts, verdicts, …) — see `sparra new` / `sparra finish`
 ```
 
@@ -524,7 +531,7 @@ written **only when absent** — a `.sparra/.gitignore` you have edited is never
 
 | | Rides git (durable, shareable) | Stays local / never committed (volatile) |
 |---|---|---|
-| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
+| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `loop/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
 | **Why** | role/model config + prompt overrides + taste samples are the same everywhere | absolute paths, per-machine toolchain, and every **holdout-derived** artifact must not travel |
 
 **Working across machines.** Commit the human-facing docs (`CODEBASE_MAP.md`, `PLAN.md`,

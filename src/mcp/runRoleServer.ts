@@ -10,6 +10,7 @@ import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
+import { validateLoopRef } from "../loopLedger.ts";
 import { startupScratchSweep } from "../util/scratch.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 
@@ -60,6 +61,9 @@ export interface RunRoleToolArgs {
    *  `evalBaseRef` SHA in a throwaway worktree and inject a runner-owned `[VERIFIED BASELINE]`
    *  block the evaluator trusts over any brief prose. Requires `evalBaseRef`. */
   baselineCommand?: string;
+  /** The `/sparra-loop` loop + unit this role-run belongs to: the runner appends one line per
+   *  role-run to `.sparra/loop/<id>/ledger.jsonl` (paths + metadata only). Both ids must be safe. */
+  loop?: { id: string; unit: string };
 }
 
 /**
@@ -103,6 +107,7 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     resumeBackend: args.resumeBackend,
     crossModelBaseline: args.crossModelBaseline,
     baselineCommand: args.baselineCommand,
+    ...(args.loop !== undefined ? { loop: args.loop } : {}),
   };
 }
 
@@ -341,6 +346,7 @@ export async function handleRunRole(
     validateEvalProvenance(req);
     validateBaselineCommand(req);
     validateReportPath(req);
+    validateLoopRef(req.loop);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
     // the only thing standing between "resume" and "re-run from scratch". Withheld for the
@@ -492,6 +498,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           "Evaluator-only opt-in (requires evalBaseRef): a command from build.verifyCommands to run at the base ref SHA in a throwaway detached worktree. The runner (not the generator) produces a [VERIFIED BASELINE] block the evaluator trusts over any brief prose — a generator that broke tests cannot launder them by claiming pre-existence. Chained/piped/subshell forms and non-allowlisted commands are rejected pre-launch without spawning. An infra failure after the base resolves yields a [VERIFIED BASELINE: UNAVAILABLE] note; the eval proceeds. Off by default."
+        ),
+      loop: z
+        .object({ id: z.string(), unit: z.string() })
+        .optional()
+        .describe(
+          "The /sparra-loop loop and unit this role-run belongs to (e.g. { id: \"auth-batch\", unit: \"auth-i1\" }). The runner appends ONE line per role-run to <project root>/.sparra/loop/<id>/ledger.jsonl (role, backend/model, sessionId, ok, cost, verdict/critique/out path, contract path + sha256, pass/score, sameModelGrade) — paths and metadata only, never verdict/contract/brief/holdout text. Both ids must be safe ids (letters, digits, '.', '_', '-'; at most 64 chars), else the call fails before any backend call. `sparra loop trailer <id> <unit>` then prints the commit trailer and `sparra trace` follows it."
         ),
     },
     async (args, extra) => runRoleHandler(args as RunRoleToolArgs, extra)

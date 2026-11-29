@@ -1,6 +1,7 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
 import { runRole, validateEvalProvenance, validateBaselineCommand, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
+import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 import { banner, detail, err, info, ok, warn } from "../util/log.ts";
@@ -175,7 +176,20 @@ export function validateRoleRunFlags(
   validateEvalProvenance(req);
   validateBaselineCommand(req);
   validateReportPath(req);
+  validateLoopRef(req.loop);
   return req;
+}
+
+/** `--loop <id> --loop-unit <id>` → `loop: { id, unit }`, or undefined when neither is given. THROWS
+ *  when only one is given or either is not a string (a bare flag); id safety is `validateLoopRef`'s. */
+export function loopFromFlags(flags: Record<string, string | boolean | string[]>): RoleRunRequest["loop"] {
+  const id = flags.loop;
+  const unit = flags["loop-unit"];
+  if (id === undefined && unit === undefined) return undefined;
+  if (typeof id !== "string" || typeof unit !== "string") {
+    throw new Error("--loop <loop-id> and --loop-unit <unit-id> go together, each with one value");
+  }
+  return { id, unit };
 }
 
 /**
@@ -205,6 +219,7 @@ export function roleRequestFromFlags(
   flags: Record<string, string | boolean | string[]>,
   brief: { briefText?: string; briefPath?: string }
 ): RoleRunRequest {
+  const loop = loopFromFlags(flags);
   return {
     ctx,
     roleKind: kind,
@@ -257,6 +272,8 @@ export function roleRequestFromFlags(
     // collapses onto it. Absent → no baseline (unchanged behavior). A headless conductor (`sparra
     // conduct`) threads these onto its evaluator specs to keep the cross-model gate effective.
     crossModelBaseline: crossModelBaselineFromFlags(flags),
+    // `--loop <id> --loop-unit <id>`: append this role-run to `.sparra/loop/<id>/ledger.jsonl`.
+    ...(loop ? { loop } : {}),
   };
 }
 

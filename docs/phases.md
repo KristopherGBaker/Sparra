@@ -22,12 +22,24 @@ records the hash, `--revoke` removes it; any edit to a command-bearing value nee
 untrusted config. See [configuration → Repo-content trust](configuration.md#repo-content-trust-sparra-trust).
 
 **Tracing any output back — `sparra trace <target> [--json]`.** A zero-spend, read-only lineage join
-for ONE build item (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git; its
-`Sparra-Item` trailer names the item) or a build item id — qualify as `<id>@<runId>` when the id is
-reused across runs (an ambiguous id exits 1 listing every `<id>@<runId> (build item)` candidate). An
+for ONE build item or loop unit (`src/lineage.ts`). `<target>` is a commit-ish (resolved via git; its
+`Sparra-Item` trailer names the build item, a `Sparra-Unit: <unit> · loop <loopId>` trailer the loop
+unit), a build item id, or a loop unit id. Qualify it as `<id>@<runId>` / `<unit>@<loopId>` when the id
+is reused across build runs or loops: an ambiguous id exits 1 listing every candidate
+(`<id>@<runId> (build item)`, `<unit>@<loopId> (loop unit)`). An
 old commit carrying a `Sparra-Unit: … · conduct <run>` trailer (from the removed `sparra conduct`) still
 traces: the commit plus the trailer's id/run/score, with every conduct-run piece listed as `missing`
-(`.sparra/conduct/` is never read). It reports kind, run, title, plan/brief reference,
+(`.sparra/conduct/` is never read).
+
+A **loop unit** (a `/sparra-loop` conductor's unit) joins from its loop's runner-written
+`.sparra/loop/<loopId>/ledger.jsonl` (see [role-runner → loop ledger](role-runner.md#loop-ledger)):
+each role-run (role, backend/model, session, ok, cost, verdict/critique/out path, pass/score), the
+total cost, the newest recorded contract path + its on-disk hash vs the trailer's, the
+`.sparra/loop/<loopId>/PLAN.md` path, the ledger's session ids, and the commits carrying the trailer.
+Title, brief, outcome and stop report are listed under `missing` (they live in the plan, which trace
+does not read).
+
+For a build item it reports kind, run, title, plan/brief reference,
 the contract path + its on-disk hash vs the `contract sha256:<12-hex>` recorded in the commit trailer
 (`match`/`mismatch`/`unknown`), the per-round attempt-ledger lineage (round, kind, decision, score,
 verdict, verdict path, cost), outcome, total cost, stop report path, provably-attributed session ids
@@ -36,6 +48,14 @@ requested run (e.g. an older build run's cycle-global title/contract/state, or c
 that run at the repo root) are `null` and listed under `missing` — never borrowed or invented. Paths and
 metadata only: never verdict/contract/brief/trace/holdout bodies. `--json` emits one object; works
 without `sparra init`.
+
+**Loop commit trailers — `sparra loop trailer <loop-id> <unit-id> [--contract <path>]`**
+(`src/phases/loop.ts`). A `sparra build` commit gets its `Sparra-Item` trailer from the harness; a
+`/sparra-loop` conductor commits by hand, so this zero-spend command prints the one line it appends
+to a unit's commit message: `Sparra-Unit: <unit-id> · loop <loop-id>[ · contract sha256:<12-hex>]`.
+The hash is of `--contract`'s bytes, else of the newest contract path the loop ledger recorded for
+the unit; with neither, the segment is omitted. Both ids must be safe ids (an unsafe one exits 1 with
+nothing on stdout). It never runs git, never commits and never launches a model.
 
 ---
 

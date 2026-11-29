@@ -49,7 +49,9 @@ There are three ways in, from most hands-on to fully unattended.
 **1. Drive the loop from Claude Code (recommended).** Open Claude Code in your project and type
 `/sparra-loop`. Your agent conducts: it writes the brief and contract and launches each role through
 Sparra's runner. The runner enforces the holdout wall and returns only the redacted verdict. You
-accept, iterate or pivot. → [docs/role-runner.md](docs/role-runner.md)
+accept, iterate or pivot. Each loop keeps its plan and a runner-written ledger of its role-runs in
+`.sparra/loop/<loop-id>/`, and each unit's commit carries a trailer that `sparra trace` follows back
+to them. → [docs/role-runner.md](docs/role-runner.md)
 
 **2. Get a second opinion.** Grade any work-in-progress tree against a contract, with no setup:
 

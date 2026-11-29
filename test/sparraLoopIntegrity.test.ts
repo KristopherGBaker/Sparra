@@ -34,7 +34,7 @@ describe("sparra-loop skill and plugin manifest integrity", () => {
 
     const linkedReferences = [...skill.matchAll(/\]\(references\/(.+?\.md)\)/g)].map((m) => m[1]!);
     const phaseOneReferences = [
-      "interactive-build.md", "loop-core.md", "role-result.md", "recovery.md", "scheduling.md", "claude-code.md",
+      "interactive-build.md", "loop-core.md", "role-result.md", "recovery.md", "scheduling.md", "claude-code.md", "loop-plan.md",
     ];
     for (const file of [...new Set([...linkedReferences, ...phaseOneReferences])]) {
       expect(fs.existsSync(path.join(skillDir, "references", file)), file).toBe(true);

@@ -115,15 +115,25 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 
 ## `sparra-loop-companion`: views and conveniences
 
-- **`/loop-board`**: a live pane over the newest `.sparra/loop/<id>/PLAN.md`.
-  - Units come from the plan's table rows; done status and scores come from `U3 ✅ 90.4` marks and
-    `Done:` lines.
-  - Units under a wave heading containing "later" show as deferred.
-  - Each row also shows rounds from `u<n>-report-r<k>.md` files, and whether a worker is on the unit.
+A project accumulates many loops, one `.sparra/loop/<loop-id>/` dir each (the plan format is the
+`sparra-loop` skill's `references/loop-plan.md`). Both commands default to the loop whose PLAN.md
+changed last and take an optional loop id.
+
+- **`/loop-board [loop-id]`**: a live pane over that loop's `PLAN.md`.
+  - Units come from the plan's units-table rows: a row whose first cell is a safe unit id (`simp-i1`,
+    `loop-l1`, `U3`) in a table whose first column is headed `Unit` or `Id`; an old-style `U<n>` id
+    counts in any table. Header and `|---|` separator rows never do.
+  - Done status and scores come from a `Status` column (`✅ 93.0`), `<id> ✅ 90.4` marks and
+    `Done:` lines. A `later` status, or a wave heading containing "later", shows as deferred.
+  - Each row shows rounds (the unit's generator runs) and cost (all its role-runs) from the loop's
+    runner-written `ledger.jsonl`; without a ledger record it falls back to `<unit>-report-r<k>.md`
+    files. It also shows whether a worker is on the unit.
+  - With two or more loops, the reply and the pane name the other loop ids, newest first.
   - It refreshes every 10 seconds.
 - **`/loop-resume [loop-id]`**: fills the prompt with a `/sparra:sparra-loop` line that resumes that
   loop. The line names the plan's open units and tells the model to read the Handoff section and the
-  standing rules, and to verify branch, HEAD and unpushed commits first.
+  standing rules, and to verify branch, HEAD and unpushed commits first. With two or more loops, the
+  reply names the other loop ids, newest first.
 - **Loop context**: while the newest PLAN.md is less than 3 days old, a short session-scope
   system-prompt section lists done, open and deferred units plus the plan's *Standing loop rules*.
   Turn it off with the `loopContext` option.
@@ -132,8 +142,9 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
   hot-reloads, so the note points to the fresh-process CLI or a restart. The check runs inside this
   repo automatically, and elsewhere through the `sparraRepo` option.
 - **Push**: a role run that took at least `notifyAfterMinutes` (default 5), or a flagged one
-  (same-model grade, budget, usage limit, empty completion), sends a notification. It uses Claude
-  Code's PushNotification tool and falls back to a macOS notification.
+  (same-model grade, budget, usage limit, empty completion), sends a notification naming the unit
+  (`loop.unit` when given, else the unit worktree / contract / brief name). It uses Claude Code's
+  PushNotification tool and falls back to a macOS notification.
 - **Post-merge checklist**: after a merge onto `main` in this repo, it reads `git diff --name-status
   ORIG_HEAD HEAD` and lists what the merge still owes:
   - a missing marketplace bump, then `make update-plugin` and a fresh session

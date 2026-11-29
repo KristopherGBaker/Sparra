@@ -230,11 +230,15 @@ the symptom to a cause. The full per-artifact guide and the failure-signature ta
 **[subskills/diagnose.md](subskills/diagnose.md)** — read it whenever a run stalls, fails,
 goes over budget, or produces a surprising verdict.
 
-First step when you hold ONE commit or item: **`sparra trace <commit|id|id@runId> [--json]`**
+First step when you hold ONE commit, item or loop unit: **`sparra trace <commit|id|id@runId> [--json]`**
 (zero-spend, read-only) joins its whole lineage — contract path + `contract sha256:` match vs the
 commit trailer, every ledger round with verdict paths + cost, outcome, total cost, stop report,
 provable session ids (+backend), and the commits carrying its trailer; unprovable pieces are listed
-as `missing`. Then open the artifacts it names.
+as `missing`. Then open the artifacts it names. A `/sparra-loop` conductor commit carries
+`Sparra-Unit: <unit> · loop <loopId>` (printed by `sparra loop trailer <loopId> <unit>`); trace
+follows it, or `<unit>@<loopId>`, to that loop's `.sparra/loop/<loopId>/ledger.jsonl` (one line
+per role-run: role, backend/model, session, ok, cost, verdict/critique path, pass/score) and its
+`PLAN.md`.
 
 Quick triage (from the project's `.sparra/`):
 ```bash
@@ -253,7 +257,8 @@ location, unresolved blocking + failed assertions, and a next action; decomposit
 `verdicts/<run>/<id>.r<n>.verdict.md` (run-scoped subdir; interactive evaluator runs persist
 `verdicts/role-run-evaluator-<stamp>.verdict.md`) — blocking with failed assertion evidence +
 UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/`; recurring learnings
-→ `memory.md` / `memory.jsonl`.
+→ `memory.md` / `memory.jsonl`; a `/sparra-loop` loop's role-runs, sessions and costs →
+`loop/<loop-id>/ledger.jsonl` (its plan and handoff: `loop/<loop-id>/PLAN.md`).
 
 ## Hard-won gotchas (cheat sheet)
 

@@ -1,0 +1,197 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import { readBytesSync } from "./util/io.ts";
+import { warn } from "./util/log.ts";
+import { containedJoin, isSafeId, SAFE_ID_MAX } from "./util/safeId.ts";
+
+/**
+ * `src/loopLedger.ts` — the per-loop ledger for the host-conductor path (`/sparra-loop`).
+ *
+ * A project accumulates many loops (one per feature or batch of units), each in its own
+ * `.sparra/loop/<loopId>/` dir: the conductor-written `PLAN.md` and this runner-written
+ * `ledger.jsonl`. When a role-run is given `loop: { id, unit }` (`run_role`) or
+ * `--loop <id> --loop-unit <id>` (`sparra role run` / `sparra eval`), the runner appends ONE JSON line
+ * per role-run under the PROJECT root — also when the role ran in a worktree.
+ *
+ * PATHS AND METADATA ONLY: a record never carries verdict, contract, brief, report or holdout text,
+ * and never a holdout path (the contract's bytes are only HASHED). Writing is best-effort: a failure
+ * is logged and never changes the role-run's result.
+ *
+ * Every path under `.sparra/loop/` is built with `containedJoin`, and both ids pass `isSafeId`
+ * before anything runs (`validateLoopRef`).
+ */
+
+export const LOOP_LEDGER_BASENAME = "ledger.jsonl";
+export const LOOP_PLAN_BASENAME = "PLAN.md";
+
+/** The loop a role-run belongs to: the loop dir id and the unit within it. */
+export interface LoopRef {
+  id: string;
+  unit: string;
+}
+
+/** One role-run in a loop's ledger. Optional fields are omitted when absent, never `null`. */
+export interface LoopLedgerRecord {
+  v: 1;
+  at: string;
+  loop: string;
+  unit: string;
+  role: string;
+  backend: string;
+  model: string;
+  sessionId: string;
+  ok: boolean;
+  costUsd: number;
+  verdictPath?: string;
+  critiquePath?: string;
+  outPath?: string;
+  contractPath?: string;
+  /** `contractHashOf` of the contract's bytes after the run (`contract sha256:<hash>` grammar). */
+  contractHash?: string;
+  /** The evaluator's verdict, when the role produced one. */
+  pass?: boolean;
+  score?: number;
+  sameModelGrade?: boolean;
+}
+
+/** `<root>/.sparra/loop` — the parent of every loop dir. */
+export function loopsDir(root: string): string {
+  return path.join(root, ".sparra", "loop");
+}
+
+/** `<root>/.sparra/loop/<loopId>` (throws unless `loopId` is one safe segment). */
+export function loopDirPath(root: string, loopId: string): string {
+  return containedJoin(loopsDir(root), loopId);
+}
+
+/** `<root>/.sparra/loop/<loopId>/ledger.jsonl`. */
+export function loopLedgerPath(root: string, loopId: string): string {
+  return containedJoin(loopsDir(root), loopId, LOOP_LEDGER_BASENAME);
+}
+
+/** `<root>/.sparra/loop/<loopId>/PLAN.md` (written by the conductor, never by Sparra). */
+export function loopPlanPath(root: string, loopId: string): string {
+  return containedJoin(loopsDir(root), loopId, LOOP_PLAN_BASENAME);
+}
+
+function idProblem(what: string, v: unknown): string | null {
+  if (isSafeId(v)) return null;
+  return `${what} ${JSON.stringify(v ?? null)} is not a safe id (letters, digits, '.', '_', '-'; starts alphanumeric; no '..'; at most ${SAFE_ID_MAX} chars)`;
+}
+
+/**
+ * Validate an optional loop reference. Absent → `undefined`; otherwise BOTH ids must pass the one
+ * `isSafeId` validator, else this THROWS (callers run it pre-launch, before any backend call).
+ */
+export function validateLoopRef(loop: unknown): LoopRef | undefined {
+  if (loop === undefined) return undefined;
+  if (!loop || typeof loop !== "object") throw new Error("loop: expected { id, unit }");
+  const { id, unit } = loop as { id?: unknown; unit?: unknown };
+  const problem = idProblem("loop id", id) ?? idProblem("loop unit", unit);
+  if (problem) throw new Error(`loop: ${problem}`);
+  return { id: id as string, unit: unit as string };
+}
+
+/** What a ledger record is built from — a structural subset of `RoleRunRequest` / `RoleRunResult`, so
+ *  nothing else (brief, holdout path, result text) is even in reach. */
+export interface LoopRunInputs {
+  contractPath?: string;
+}
+export interface LoopRunOutcome {
+  ok: boolean;
+  roleKind: string;
+  backend: string;
+  model: string;
+  sessionId: string;
+  costUsd: number;
+  verdictPath?: string;
+  critiquePath?: string;
+  outPath?: string;
+  verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
+  sameModelGrade?: boolean;
+}
+
+export interface LoopLedgerDeps {
+  now?: () => Date;
+  readBytes?: (file: string) => Uint8Array | null;
+  /** Hash for the contract segment (injected so this module needs no import of `lineage.ts`). */
+  hash: (bytes: Uint8Array) => string;
+  append?: (file: string, line: string) => void;
+}
+
+const finite = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? n : 0);
+
+/** Project one role-run onto the allowlisted ledger record. Pure apart from the contract read. */
+export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRunOutcome, deps: LoopLedgerDeps): LoopLedgerRecord {
+  const rec: LoopLedgerRecord = {
+    v: 1,
+    at: (deps.now ?? (() => new Date()))().toISOString(),
+    loop: loop.id,
+    unit: loop.unit,
+    role: res.roleKind,
+    backend: res.backend,
+    model: res.model,
+    sessionId: res.sessionId,
+    ok: res.ok,
+    costUsd: finite(res.costUsd),
+  };
+  if (res.verdictPath) rec.verdictPath = path.resolve(res.verdictPath);
+  if (res.critiquePath) rec.critiquePath = path.resolve(res.critiquePath);
+  if (res.outPath) rec.outPath = path.resolve(res.outPath);
+  if (req.contractPath) {
+    rec.contractPath = path.resolve(req.contractPath);
+    const bytes = (deps.readBytes ?? readBytesSync)(rec.contractPath);
+    if (bytes !== null) rec.contractHash = deps.hash(bytes);
+  }
+  if (res.verdict) {
+    rec.pass = res.verdict.verdict === "pass";
+    if (Number.isFinite(res.verdict.weightedTotal)) rec.score = res.verdict.weightedTotal;
+  }
+  if (typeof res.sameModelGrade === "boolean") rec.sameModelGrade = res.sameModelGrade;
+  return rec;
+}
+
+function defaultAppend(file: string, line: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, line);
+}
+
+/** Append one role-run to `<root>/.sparra/loop/<loopId>/ledger.jsonl`. Best-effort: returns false
+ *  (and warns) on any failure, never throws. */
+export function appendLoopLedger(root: string, rec: LoopLedgerRecord, deps: Pick<LoopLedgerDeps, "append"> = {}): boolean {
+  try {
+    const file = loopLedgerPath(root, rec.loop);
+    (deps.append ?? defaultAppend)(file, `${JSON.stringify(rec)}\n`);
+    return true;
+  } catch (e) {
+    warn(`loop ledger: could not record the ${rec.role} run for ${rec.unit}@${rec.loop}: ${(e as Error).message} (the role-run is unaffected)`);
+    return false;
+  }
+}
+
+/** Tolerant ledger parse: blank and torn lines are skipped, non-object lines dropped. */
+export function parseLoopLedger(text: string | null): LoopLedgerRecord[] | null {
+  if (text === null) return null;
+  const out: LoopLedgerRecord[] = [];
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const rec = JSON.parse(t) as LoopLedgerRecord;
+      if (rec && typeof rec === "object" && !Array.isArray(rec)) out.push(rec);
+    } catch {
+      // torn trailing line (crash mid-append) — skipped, never fatal
+    }
+  }
+  return out;
+}
+
+/** The newest contract path the ledger recorded for `unit`, or null. */
+export function newestContractPath(records: readonly LoopLedgerRecord[], unit: string): string | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i]!;
+    if (r.unit === unit && typeof r.contractPath === "string" && r.contractPath) return r.contractPath;
+  }
+  return null;
+}

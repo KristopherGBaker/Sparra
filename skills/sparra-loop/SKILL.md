@@ -33,6 +33,10 @@ returned `verdictPath`, not raw role output.
   `sparra build --step=contract,round,commit,item`. Do not recreate that engine with ad-hoc role
   calls. Read [interactive-build.md](references/interactive-build.md).
 - For multiple independent units, also read [scheduling.md](references/scheduling.md).
+- For any loop of more than one role-run (a feature or a batch of units), read
+  [loop-plan.md](references/loop-plan.md): keep its `.sparra/loop/<loop-id>/PLAN.md`, pass
+  `loop: { id, unit }` on every `run_role`, and append the `sparra loop trailer` line to each
+  unit's commit so `sparra trace` can follow it.
 
 ## Claude Code
 

@@ -1,7 +1,21 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { isSameCommit, parseNameStatus, parsePlan, postMergeChecklist, resumePrompt, roundsByUnit } from '../hooks/plan'
+import {
+  boardText,
+  buildSnapshot,
+  isSameCommit,
+  ledgerStats,
+  otherLoopsNote,
+  parseNameStatus,
+  parsePlan,
+  pickLoop,
+  postMergeChecklist,
+  resumePrompt,
+  roundsByUnit,
+  unitsInFlight,
+  withUnitStats,
+} from '../hooks/plan'
 import { pushText } from '../hooks/register'
 
 const RUN_ROLE = 'mcp__sparra-run__run_role'
@@ -66,6 +80,161 @@ describe('plan parsing', () => {
   })
 })
 
+// The PLAN.md template from skills/sparra-loop/references/loop-plan.md, VERBATIM (a repo vitest,
+// test/loopPlanTemplate.test.ts, fails if the two drift apart).
+const TEMPLATE = `# Auth hardening — loop plan
+
+Loop id: \`auth-batch\` · branch \`sparra/auth-batch\` · started 2026-11-30
+
+## Units
+
+| Unit | What | Status |
+|---|---|---|
+| auth-i1 | session token rotation | ✅ 93.0 |
+| auth-i2 | rate-limit the login route | open |
+| U3 | audit log export | later |
+
+## Standing loop rules
+
+- Evaluator runs with \`worktree: true\` on a different model family than the generator.
+- Pass \`loop: { id: "auth-batch", unit: "<unit>" }\` on every run_role.
+- Append the \`sparra loop trailer auth-batch <unit>\` line to each unit's commit message.
+
+## Decisions
+
+- 2026-11-30: auth-i2 keeps the existing limiter library (no new dependency).
+
+## Handoff (2026-11-30 14:10)
+
+- Branch \`sparra/auth-batch\`, HEAD \`abc1234\` (auth-i1 merged).
+- Next: auth-i2 contract round 1.
+- Open decisions: none.
+`
+
+describe('loop-plan template + safe unit ids', () => {
+  test('the skill template parses: title, units (incl. non-U<n> ids), status column, rules, handoff', () => {
+    const p = parsePlan(TEMPLATE)
+    expect(p.title).toBe('Auth hardening — loop plan')
+    expect(p.units.map(u => [u.id, u.name, u.status, u.score])).toEqual([
+      ['auth-i1', 'session token rotation', 'done', 93],
+      ['auth-i2', 'rate-limit the login route', 'open', undefined],
+      ['U3', 'audit log export', 'later', undefined],
+    ])
+    expect(p.rules).toEqual([
+      'Evaluator runs with `worktree: true` on a different model family than the generator.',
+      'Pass `loop: { id: "auth-batch", unit: "<unit>" }` on every run_role.',
+      "Append the `sparra loop trailer auth-batch <unit>` line to each unit's commit message.",
+    ])
+    expect(p.handoff).toMatch(/^## Handoff \(2026-11-30 14:10\)[\s\S]*Next: auth-i2 contract round 1\./)
+    expect(resumePrompt('.sparra/loop/auth-batch', p)).toMatch(/continue with the open units: auth-i2\./)
+  })
+
+  test('a safe id in a units table is a unit; header, separator and other tables are not', () => {
+    const p = parsePlan(
+      [
+        '# L',
+        '| Unit | What |',
+        '| :--- | ---: |',
+        '| simp-i1 | simplify config |',
+        '| `loop-l1` | ledger |',
+        '| U3 | trace |',
+        '| ../x | not safe |',
+        '| a..b | not safe |',
+        '',
+        '| Branch | Value |',
+        '|---|---|',
+        '| HEAD | abc1234 |',
+        '| main-x | other table |',
+        '',
+        '| Id | Title |',
+        '|---|---|',
+        '| U4 | in an Id table |',
+      ].join('\n'),
+    )
+    expect(p.units.map(u => [u.id, u.name])).toEqual([
+      ['simp-i1', 'simplify config'],
+      ['loop-l1', 'ledger'],
+      ['U3', 'trace'],
+      ['U4', 'in an Id table'],
+    ])
+  })
+
+  test('✅ marks and Done: lines work for any safe id (whole-token: auth-i1 never matches auth-i10)', () => {
+    const p = parsePlan('# L\n| Unit | What |\n|---|---|\n| auth-i1 | a |\n| auth-i10 | b |\n| simp-i2 | c |\n- auth-i10 ✅ 88.5\nDone: simp-i2 91\n')
+    expect(p.units.map(u => [u.id, u.status, u.score])).toEqual([
+      ['auth-i1', 'open', undefined],
+      ['auth-i10', 'done', 88.5],
+      ['simp-i2', 'done', 91],
+    ])
+  })
+})
+
+describe('ledger-derived rounds and cost', () => {
+  const LEDGER = [
+    { unit: 'simp-i1', role: 'contract-evaluator', costUsd: 0.1 },
+    { unit: 'simp-i1', role: 'generator', costUsd: 1.5 },
+    { unit: 'simp-i1', role: 'evaluator', costUsd: 0.4 },
+    { unit: 'simp-i1', role: 'generator', costUsd: 0.75 },
+    { unit: 'U3', role: 'generator', costUsd: 2 },
+  ]
+    .map(r => JSON.stringify(r))
+    .join('\n') + '\n{"torn'
+
+  test('rounds = generator runs, cost = every role-run; torn lines skipped', () => {
+    const s = ledgerStats(LEDGER)
+    expect(s.get('simp-i1')).toEqual({ rounds: 2, costUsd: 2.75, runs: 4 })
+    expect(s.get('u3')).toEqual({ rounds: 1, costUsd: 2, runs: 1 })
+  })
+
+  test('the ledger wins when it has the unit; the uN-report-rM.md fallback still works without it', () => {
+    const units = parsePlan('# L\n| Unit | What |\n|---|---|\n| simp-i1 | a |\n| U3 | b |\n| U4 | c |\n').units
+    const out = withUnitStats(units, ledgerStats(LEDGER), roundsByUnit(['simp-i1-report-r5.md', 'u4-report-r2.md', 'u3-report-r9.md']))
+    expect(out.map(u => [u.id, u.rounds, u.costUsd])).toEqual([
+      ['simp-i1', 2, 2.75],
+      ['U3', 1, 2],
+      ['U4', 2, undefined],
+    ])
+    expect(withUnitStats(units, ledgerStats(undefined), roundsByUnit(['simp-i1-report-r5.md'])).map(u => u.rounds)).toEqual([5, 0, 0])
+  })
+
+  test('workers in flight match plan ids as whole tokens', () => {
+    expect([...unitsInFlight(['sparra-role auth-i10 generator', 'evaluate simp-i1.'], ['auth-i1', 'auth-i10', 'simp-i1'])]).toEqual(['auth-i10', 'simp-i1'])
+    expect([...unitsInFlight(['U2 generator'])]).toEqual(['U2'])
+  })
+})
+
+describe('loop selection', () => {
+  const loops = [
+    { name: 'old-loop', dir: '/r/.sparra/loop/old-loop', mtimeMs: 1 },
+    { name: 'new-loop', dir: '/r/.sparra/loop/new-loop', mtimeMs: 3 },
+    { name: 'mid-loop', dir: '/r/.sparra/loop/mid-loop', mtimeMs: 2 },
+  ]
+
+  test('default = newest; a named loop is selected; others are listed newest first', () => {
+    expect(pickLoop(loops)).toEqual({ loop: loops[1], others: ['mid-loop', 'old-loop'] })
+    expect(pickLoop(loops, 'old-loop')).toEqual({ loop: loops[0], others: ['new-loop', 'mid-loop'] })
+    expect(pickLoop(loops, 'nope').loop).toBeUndefined()
+    expect(pickLoop([loops[0]!])).toEqual({ loop: loops[0], others: [] })
+  })
+
+  test('the board snapshot + reply name the selected loop and the other loops, newest first', () => {
+    const { loop, others } = pickLoop(loops, 'mid-loop')
+    const s = buildSnapshot({ loop: loop!, md: TEMPLATE, ledger: '{"unit":"auth-i2","role":"generator","costUsd":1.2}\n', files: [], workers: ['auth-i2 generator'], others })
+    expect(s.loopId).toBe('mid-loop')
+    expect(s.otherLoops).toEqual(['new-loop', 'old-loop'])
+    expect(s.units.map(u => [u.id, u.status, u.rounds, u.costUsd])).toEqual([
+      ['auth-i1', 'done', 0, undefined],
+      ['auth-i2', 'running', 1, 1.2],
+      ['U3', 'later', 0, undefined],
+    ])
+    expect(boardText(s, 'mid-loop', [])).toBe(
+      'Loop board: Auth hardening — loop plan (mid-loop). Other loops (newest first): new-loop, old-loop — /loop-board <loop-id> to pick one.',
+    )
+    expect(boardText(null, 'nope', ['new-loop', 'mid-loop'])).toBe('No .sparra/loop/nope/PLAN.md. Loops (newest first): new-loop, mid-loop.')
+    expect(otherLoopsNote([], 'loop-resume')).toBe('')
+  })
+})
+
 describe('post-merge checklist', () => {
   test('skills without a marketplace bump, new module without repo map, prompts', () => {
     const items = postMergeChecklist(
@@ -103,7 +272,7 @@ describe('misc pure', () => {
 
 // ------------------------------------------------------------------ hooks
 
-function sparraRepo(on: On, files: Record<string, string> = {}) {
+function sparraRepo(on: On, files: Record<string, string> = {}, mtimes: Record<string, number> = {}) {
   const all: Record<string, string> = { '/sparra/package.json': '{"name":"sparra"}', ...files }
   on('session.root', () => ({ value: '/sparra' }))
   on('session.cwd', () => ({ value: '/sparra' }))
@@ -126,7 +295,9 @@ function sparraRepo(on: On, files: Record<string, string> = {}) {
       })),
     }
   })
-  on('fs.stat', () => ({ value: { kind: 'file' as const, size: 1, mtimeMs: Date.parse('2026-10-09T00:00:00Z'), isLink: false } }))
+  on('fs.stat', (_$, e) => ({
+    value: { kind: 'file' as const, size: 1, mtimeMs: mtimes[e.path] ?? Date.parse('2026-10-09T00:00:00Z'), isLink: false },
+  }))
   on('clock.now', () => ({ value: Date.parse('2026-10-09T12:00:00Z') }))
   on('agent.list', () => ({ value: [] }))
   on('ui.toast', () => ({ value: undefined }))
@@ -173,6 +344,28 @@ describe('hooks', () => {
     })
     await $.command.run({ command: 'loop-resume', args: '' } as never)
     expect(filled[0]).toMatch(/^\/sparra:sparra-loop Resume the Sparra loop "Demo loop — plan" from \.sparra\/loop\/demo\/PLAN\.md.*U2/)
+  })
+
+  test('/loop-resume with several loops: newest by default, a named one on request, the others named newest first', async ($, on) => {
+    sparraRepo(
+      on,
+      { '/sparra/.sparra/loop/old-loop/PLAN.md': PLAN, '/sparra/.sparra/loop/auth-batch/PLAN.md': TEMPLATE },
+      { '/sparra/.sparra/loop/old-loop/PLAN.md': Date.parse('2026-10-01T00:00:00Z') },
+    )
+    const filled: string[] = []
+    on('prompt.fill', (_$, e) => {
+      filled.push(e.text)
+      return { isFilled: true } as never
+    })
+    const r1 = (await $.command.run({ command: 'loop-resume', args: '' } as never)) as { text?: string }
+    expect(filled[0]).toMatch(/Resume the Sparra loop "Auth hardening — loop plan" from \.sparra\/loop\/auth-batch\/PLAN\.md.*auth-i2/)
+    expect(r1.text).toMatch(/for auth-batch .*Other loops \(newest first\): old-loop — \/loop-resume <loop-id> to pick one\./)
+    const r2 = (await $.command.run({ command: 'loop-resume', args: 'old-loop' } as never)) as { text?: string }
+    expect(filled[1]).toMatch(/"Demo loop — plan" from \.sparra\/loop\/old-loop\/PLAN\.md/)
+    expect(r2.text).toMatch(/Other loops \(newest first\): auth-batch —/)
+    const r3 = (await $.command.run({ command: 'loop-resume', args: 'nope' } as never)) as { text?: string }
+    expect(r3.text).toBe('No .sparra/loop/nope/PLAN.md. Loops (newest first): auth-batch, old-loop.')
+    expect(filled).toHaveLength(2)
   })
 
   test('a merge onto main in the Sparra repo lists what it still owes', async ($, on) => {

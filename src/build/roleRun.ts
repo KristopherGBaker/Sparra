@@ -47,6 +47,8 @@ import { mergedBuildEnv } from "./env.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
+import { appendLoopLedger, loopLedgerRecord, validateLoopRef } from "../loopLedger.ts";
+import { contractHashOf } from "../lineage.ts";
 
 /**
  * The policy role-runner — the seam that makes Sparra's roles callable from an
@@ -535,6 +537,12 @@ export interface RoleRunRequest {
   buildExerciserFn?: (config: Ctx["config"], workspace: string, opts?: { inProcessMcp?: boolean }) => Exerciser;
   traceDir?: string;
   traceSeq?: number;
+  /** The `/sparra-loop` loop and unit this role-run belongs to. When set, both ids must pass
+   *  `isSafeId` (checked pre-launch) and the runner appends ONE line per role-run to
+   *  `<ctx.root>/.sparra/loop/<id>/ledger.jsonl` (paths + metadata only; best-effort). */
+  loop?: { id: string; unit: string };
+  /** Injectable for tests: the ledger line writer (default: mkdir + append under ctx.root). */
+  loopLedgerAppendFn?: (file: string, line: string) => void;
 }
 
 /** One input a role asked for and the guard refused. Paths/tool names only. */
@@ -1417,13 +1425,24 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   // baseline guard, so a non-evaluator `reportPath` is rejected before ANY backend call on every
   // entry/wrapper path. The missing-file check is fail-closed later at task assembly. No-op when absent.
   validateReportPath(req);
+  // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
+  const loop = validateLoopRef(req.loop);
 
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
   // exclusive with the judge-only `useWorktree` snapshot.
-  if (req.unitWorktree !== undefined) return runRoleInUnitWorktree(req);
-  if (req.useWorktree) return runRoleInTempWorktree(req);
-  return runRoleInPlace(req);
+  const res =
+    req.unitWorktree !== undefined
+      ? await runRoleInUnitWorktree(req)
+      : req.useWorktree
+        ? await runRoleInTempWorktree(req)
+        : await runRoleInPlace(req);
+  // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
+  // returns here exactly once. Best-effort: a write failure is logged, the result is unchanged.
+  if (loop) {
+    appendLoopLedger(req.ctx.root, loopLedgerRecord(loop, req, res, { hash: contractHashOf }), { append: req.loopLedgerAppendFn });
+  }
+  return res;
 }
 
 /**

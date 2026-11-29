@@ -3,18 +3,23 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { LoopSnapshot } from '../types'
 import {
+  boardText,
+  buildSnapshot,
   isSameCommit,
   loopContext,
+  newestFirst,
+  otherLoopsNote,
   parseNameStatus,
   parsePlan,
+  pickLoop,
   postMergeChecklist,
   resumePrompt,
-  roundsByUnit,
-  unitsInFlight,
+  type LoopDir,
 } from './plan'
 
 // sparra-loop-companion — the conveniences around /sparra:sparra-loop:
-//   /loop-board   live pane over the active `.sparra/loop/<id>/PLAN.md` (+ workers in flight)
+//   /loop-board   live pane over the newest (or the named) `.sparra/loop/<id>/PLAN.md` + its
+//                 ledger.jsonl (rounds, cost) + workers in flight; names the other loops
 //   /loop-resume  fills the prompt with a resume line for that loop's handoff
 //   loop context  a short system-prompt section: done/open units + the standing loop rules
 //   stale MCP     run_role's runnerVersion vs the Sparra checkout's HEAD
@@ -45,24 +50,30 @@ async function text($: EngineInterface, p: string): Promise<string | undefined> 
   }
 }
 
-/** The loop dir whose PLAN.md was written last, under `<root>/.sparra/loop/`. */
-async function activeLoopDir($: EngineInterface, want?: string): Promise<{ dir: string; mtimeMs: number } | undefined> {
+/** Every loop dir with a PLAN.md under `<root>/.sparra/loop/` (a project accumulates many). */
+async function listLoops($: EngineInterface): Promise<LoopDir[]> {
   try {
     const root = await $.session.root()
     const base = `${root}/.sparra/loop`
-    if (!(await $.fs.exists(base))) return undefined
-    let best: { dir: string; mtimeMs: number } | undefined
+    if (!(await $.fs.exists(base))) return []
+    const out: LoopDir[] = []
     for (const d of await $.fs.list(base)) {
-      if (d.kind !== 'dir' || (want && d.name !== want)) continue
+      if (d.kind !== 'dir') continue
       const plan = `${base}/${d.name}/PLAN.md`
       if (!(await $.fs.exists(plan))) continue
       const st = await $.fs.stat(plan, { resolve: false })
-      if (!best || st.mtimeMs > best.mtimeMs) best = { dir: `${base}/${d.name}`, mtimeMs: st.mtimeMs }
+      out.push({ name: d.name, dir: `${base}/${d.name}`, mtimeMs: st.mtimeMs })
     }
-    return best
+    return out
   } catch {
-    return undefined
+    return []
   }
+}
+
+/** The loop a command means (`want`, else the newest PLAN.md) and the other loops, newest first. */
+async function activeLoop($: EngineInterface, want?: string): Promise<{ loop: LoopDir | undefined; others: string[]; all: string[] }> {
+  const loops = await listLoops($)
+  return { ...pickLoop(loops, want), all: newestFirst(loops).map(l => l.name) }
 }
 
 async function workerDescriptions($: EngineInterface): Promise<string[]> {
@@ -74,39 +85,28 @@ async function workerDescriptions($: EngineInterface): Promise<string[]> {
 }
 
 async function snapshot($: EngineInterface, want?: string): Promise<LoopSnapshot | null> {
-  const loop = await activeLoopDir($, want)
+  const { loop, others } = await activeLoop($, want)
   if (!loop) return null
   const md = await text($, `${loop.dir}/PLAN.md`)
   if (md === undefined) return null
-  const plan = parsePlan(md)
   let files: string[] = []
   try {
     files = (await $.fs.list(loop.dir)).map(f => f.name)
   } catch {
     // no reports
   }
-  const rounds = roundsByUnit(files)
-  const workers = await workerDescriptions($)
-  const live = unitsInFlight(workers)
-  const units = plan.units.map(u => ({
-    ...u,
-    rounds: rounds.get(u.id) ?? 0,
-    status: u.status !== 'done' && live.has(u.id) ? ('running' as const) : u.status,
-  }))
-  return {
-    dir: loop.dir,
-    title: plan.title,
-    updatedAt: loop.mtimeMs,
-    units,
-    ...(plan.handoff ? { handoff: plan.handoff } : {}),
-    rules: plan.rules,
-    workers: workers.length,
-  }
+  // Rounds + cost come from the runner-written ledger; the old `uN-report-rM.md` files are the fallback.
+  const ledger = await text($, `${loop.dir}/ledger.jsonl`)
+  return buildSnapshot({ loop, md, ledger, files, workers: await workerDescriptions($), others })
 }
 
+/** The loop `/loop-board <id>` selected (kept for the periodic refresh); undefined = the newest. */
+let boardLoop: string | undefined
+
 async function refreshBoard($: EngineInterface) {
-  const s = await snapshot($)
+  const s = await snapshot($, boardLoop)
   await update($, snapAtom, () => s)
+  return s
 }
 
 // ------------------------------------------------------------ notifications
@@ -218,22 +218,25 @@ export const register: Register = (on, options) => {
   const opts = (options ?? {}) as Options
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'loop-board', description: 'Open the Sparra loop board (active .sparra/loop PLAN.md)' })
+    await $.command.register({ name: 'loop-board', description: 'Open the Sparra loop board (newest .sparra/loop PLAN.md, or [loop-id])' })
     await $.command.register({ name: 'loop-resume', description: 'Fill the prompt with a resume line for the active Sparra loop [loop-id]' })
     return next(e)
   })
 
   // ---- board
 
-  on('command.run', { command: 'loop-board' }, async $ => {
-    await refreshBoard($)
+  on('command.run', { command: 'loop-board' }, async ($, e) => {
+    const want = e.args.trim() || undefined
+    const { loop, all } = await activeLoop($, want)
+    if (want && !loop) return { text: boardText(null, want, all) }
+    boardLoop = want
+    const s = await refreshBoard($)
     await $.ui.open({ id: PANE, title: 'Sparra loop' })
     if (!boardTimer)
       boardTimer = $.clock.every(10000, () => {
         void refreshBoard($)
       })
-    const s = await read($, snapAtom)
-    return { text: s ? `Loop board: ${s.title}` : 'No .sparra/loop/*/PLAN.md under this project.' }
+    return { text: boardText(s, want, all) }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -245,7 +248,8 @@ export const register: Register = (on, options) => {
     const age = hours < 1 ? `${Math.round(hours * 60)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`
     const mark = { done: '✓', running: '▸', open: '·', later: '…' } as const
     const color = { done: 'success', running: 'claude', open: undefined, later: 'inactive' } as const
-    const room = Math.max(3, (e.viewport?.rows ?? 30) - 5)
+    const room = Math.max(3, (e.viewport?.rows ?? 30) - (s.otherLoops.length ? 6 : 5))
+    const idWidth = Math.max(4, ...s.units.map(u => u.id.length))
     return (
       <Box flexDirection="column">
         <Text bold wrap="truncate-end">{s.title}</Text>
@@ -254,11 +258,17 @@ export const register: Register = (on, options) => {
         </Text>
         {s.units.slice(0, room).map(u => (
           <Text key={u.id} color={color[u.status]} dimColor={u.status === 'later'} wrap="truncate-end">
-            {mark[u.status]} {u.id.padEnd(4)} {u.status.padEnd(7)}
+            {mark[u.status]} {u.id.padEnd(idWidth)} {u.status.padEnd(7)}
             {u.score !== undefined ? ` ${u.score.toFixed(1)}` : '     '}
-            {u.rounds ? ` r${u.rounds}` : '   '} {u.name}
+            {u.rounds ? ` r${u.rounds}` : '   '}
+            {u.costUsd ? ` $${u.costUsd.toFixed(2)}` : ''} {u.name}
           </Text>
         ))}
+        {s.otherLoops.length ? (
+          <Text dimColor wrap="truncate-end">
+            other loops (newest first): {s.otherLoops.join(', ')} — /loop-board {'<loop-id>'}
+          </Text>
+        ) : null}
       </Box>
     )
   })
@@ -267,12 +277,12 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'loop-resume' }, async ($, e) => {
     const want = e.args.trim() || undefined
-    const loop = await activeLoopDir($, want)
+    const { loop, others, all } = await activeLoop($, want)
     const md = loop && (await text($, `${loop.dir}/PLAN.md`))
-    if (!loop || !md) return { text: want ? `No .sparra/loop/${want}/PLAN.md.` : 'No .sparra/loop/*/PLAN.md under this project.' }
+    if (!loop || !md) return { text: boardText(null, want, all) }
     const root = await $.session.root()
     await $.prompt.fill({ text: resumePrompt(loop.dir.replace(`${root}/`, ''), parsePlan(md)), mode: 'replace' })
-    return { text: 'Filled the prompt with a resume line — edit it, then send.' }
+    return { text: `Filled the prompt with a resume line for ${loop.name} — edit it, then send.${otherLoopsNote(others, 'loop-resume')}` }
   })
 
   // ---- loop context in the system prompt
@@ -282,7 +292,7 @@ export const register: Register = (on, options) => {
       contextText = undefined
       return next(e)
     }
-    const loop = await activeLoopDir($)
+    const { loop } = await activeLoop($)
     const fresh = loop && (await $.clock.now()) - loop.mtimeMs < 3 * 86400000
     if (!loop || !fresh) {
       contextText = undefined
@@ -312,7 +322,8 @@ export const register: Register = (on, options) => {
     const env = parseEnvelope(r.text)
     if (!env || r.deny !== undefined) return r
     const args = e as Record<string, unknown>
-    const unit = [args.unitWorktree, args.contractPath, args.briefPath]
+    const loopUnit = (args.loop as { unit?: unknown } | undefined)?.unit
+    const unit = [loopUnit, args.unitWorktree, args.contractPath, args.briefPath]
       .find((v): v is string => typeof v === 'string')
       ?.split('/')
       .pop()

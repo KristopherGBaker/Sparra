@@ -13,10 +13,14 @@ it, then to the fix.
 
 From the project root (the dir you ran `sparra` in):
 
-1. **`sparra trace <target> [--json]`** — start here when you have ONE commit or item in
-   hand. Zero-spend and read-only: resolves a commit-ish (via its `Sparra-Item`/`Sparra-Unit`
-   trailer) or a build item id (`<id>@<runId>` when the id is reused across runs
-   — an ambiguous id exits 1 listing every candidate) and joins its lineage in one view: kind, run,
+1. **`sparra trace <target> [--json]`** — start here when you have ONE commit, item or loop unit
+   in hand. Zero-spend and read-only: resolves a commit-ish (via its `Sparra-Item` trailer, or a
+   `Sparra-Unit: <unit> · loop <loopId>` trailer from a `/sparra-loop` conductor commit), a build
+   item id or a loop unit id (`<id>@<runId>` / `<unit>@<loopId>` when the id is reused across build
+   runs or loops — an ambiguous id exits 1 listing every candidate). A loop unit joins its loop's
+   `.sparra/loop/<loopId>/ledger.jsonl`: each role-run (role, backend/model, session, ok, cost,
+   verdict/critique path, pass/score), total cost, the newest contract + hash match, the loop's
+   `PLAN.md` path and the trailer commits. A build item joins its lineage in one view: kind, run,
    title, plan/brief, contract path + whether the on-disk contract still matches the `contract
    sha256:` hash recorded in the commit trailer (`match`/`mismatch`/`unknown`), every ledger round
    (decision, score, verdict path, cost), outcome, total cost, stop report path, provably-attributed
@@ -29,6 +33,7 @@ From the project root (the dir you ran `sparra` in):
    ```bash
    sparra trace HEAD            # why does this commit exist, what did it cost?
    sparra trace item-002@build-2026-10-04T12-00-00 --json   # an id reused across runs
+   sparra trace auth-i1@auth-batch                          # a loop unit reused across loops
    ```
 
 2. **`.sparra/state.json`** — the phase machine + per-item state. Start here for a whole run.
@@ -82,6 +87,14 @@ From the project root (the dir you ran `sparra` in):
    decided round (round, kind initial/patch/pivot, loop `decision`, score/verdict-or-null, redacted
    reason, cost, and `a<seq>` lineage). Read it to answer *what was tried across rounds and why each
    was kept or abandoned* without re-reading traces; `sparra status --attempts` renders it compactly.
+
+   **`.sparra/loop/<loop-id>/ledger.jsonl`** — the **loop ledger** of a `/sparra-loop` conductor
+   loop (one dir per loop; many per project): the runner appends one line per role-run that was
+   given `loop: { id, unit }` / `--loop --loop-unit` (role, unit, backend/model, sessionId, ok,
+   costUsd, verdict/critique/out path, contract path + hash, pass/score, sameModelGrade — paths and
+   metadata only). Read it for a unit's resume session ids, spend and verdict paths; the
+   conductor-written **`PLAN.md`** beside it holds the units table and the Handoff. No ledger line
+   for a run means the conductor did not pass `loop`.
 
    **`.sparra/reports/<run>/<id>.stop.md`** — the **stop report**: written on every TERMINAL NON-PASS outcome
    (stop-report outcomes: `budget_exceeded`, `failed`/inconclusive, human `abandoned`; a dependency-`blocked`

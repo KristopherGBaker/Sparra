@@ -10,13 +10,15 @@ import {
 } from "../lineage.ts";
 
 /**
- * `sparra trace <target> [--json]` — ZERO-SPEND, READ-ONLY lineage for one build item or conduct
- * unit (the join lives in `src/lineage.ts`). `<target>` is a commit-ish (its `Sparra-Item`/`Sparra-Unit`
- * trailer names the item/unit), a build item / conduct unit id, or `<id>@<runId>` when an id is
- * ambiguous across runs. Paths/metadata only — never verdict/contract/brief/trace/holdout bodies.
+ * `sparra trace <target> [--json]` — ZERO-SPEND, READ-ONLY lineage for one build item or loop unit
+ * (the join lives in `src/lineage.ts`). `<target>` is a commit-ish (its `Sparra-Item` trailer names
+ * the build item, a `Sparra-Unit: … · loop <loopId>` trailer the loop unit; an old `· conduct` one
+ * reports the commit + trailer only), a build item / loop unit id, or `<id>@<runId>` /
+ * `<unit>@<loopId>` when an id is ambiguous across build runs and loops. Paths/metadata only — never
+ * verdict/contract/brief/trace/holdout bodies.
  */
 
-export const TRACE_USAGE = "usage: sparra trace <commit-ish | id | id@runId> [--json]";
+export const TRACE_USAGE = "usage: sparra trace <commit-ish | id | id@runId | unit@loopId> [--json]";
 
 export type TraceInvocation = { kind: "ok"; target: string; json: boolean } | { kind: "usage-error"; error: string };
 
@@ -69,7 +71,7 @@ export async function cmdTrace(ctx: Ctx, parsed: TraceInvocation, deps: TraceCmd
   if (res.kind === "error") return fail(res.error);
   if (res.kind === "ambiguous") {
     return fail(
-      `trace: "${parsed.target}" is ambiguous — qualify it as <id>@<runId>:\n` +
+      `trace: "${parsed.target}" is ambiguous — qualify it as <id>@<runId> (or <unit>@<loopId>):\n` +
         res.candidates.map((c) => `  ${describeCandidate(c)}`).join("\n"),
     );
   }

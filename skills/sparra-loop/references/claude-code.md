@@ -18,7 +18,8 @@ Example: one message launches U-A's evaluator (`worktree: true`), U-B's generato
 (`unitWorktree: "ub"`), and U-C's contract evaluator (`contractPath`); local synthesis follows.
 
 Give the worker the exact runner arguments, including backend/model/effort, workspace, contract,
-holdout path, worktree controls, provenance, budget, resume values, and cross-model baseline. It
+holdout path, worktree controls, provenance, budget, resume values, cross-model baseline, and the
+`loop: { id, unit }` the run belongs to ([loop-plan.md](loop-plan.md)). It
 returns every canonical decision field plus an optional concise `resultDigest`, never raw role
 output. Do not tail evaluator traces. For non-evaluator progress, a small filtered pulse from the
 returned holdout-free `traceDir` is allowed; never dump the transcript.

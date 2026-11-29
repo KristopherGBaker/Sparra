@@ -69,7 +69,8 @@ output). Wire it into Claude Code pointed at your project:
 
 Then the model calls `run_role({ roleKind, brief|briefPath, contractPath, workspace,
 holdoutPath, backend, model, effort, out, maxBudgetUsd, maxTurns, allowVerify, worktree, keepWorktree,
-unitWorktree, expectedHead, evalBaseRef, crossModelBaseline })`.
+unitWorktree, expectedHead, evalBaseRef, crossModelBaseline, loop })`. `loop: { id, unit }` records
+the role-run in that loop's ledger (see [Loop ledger](#loop-ledger)).
 `worktree` (read-only judge roles — `evaluator`, `reviewer`, **and `contract-evaluator`**) runs the
 eval/review/critique in a **temporary, throwaway linked git worktree** snapshotted from `workspace`'s
 WIP — the same machinery as `sparra eval --worktree` (`keepWorktree` retains it), torn down after the
@@ -505,11 +506,13 @@ whipsaw-bounce an already-accepted fix or reverse an accepted out-of-scope carve
 the RUNNER reads the generator's report, applies the verdict-persistence holdout scrub, and inlines it
 into the evaluator task under a generator-report label so a *"X ran, or a deviation note explains why"*
 clause is satisfiable through this durable channel; contents are never returned, files under `.sparra/`
-work, and a non-evaluator role or a missing path is rejected before any backend call).
+work, and a non-evaluator role or a missing path is rejected before any backend call), and
+`--loop <loop-id> --loop-unit <unit-id>` (together — the CLI form of the `loop` MCP arg: records the
+role-run in the [loop ledger](#loop-ledger)).
 
 **Standalone WIP eval** has a shortcut — `sparra eval [dir] --contract contract.md
 [--backend codex] [--holdout .sparra/HOLDOUT.md] [--out v.md] [--budget <usd>] [--max-turns <n>]
-[--json]` (alias for `role run --kind
+[--loop <loop-id> --loop-unit <unit-id>] [--json]` (alias for `role run --kind
 evaluator`, with the brief defaulted) — to grade whatever you've been building, no full
 plan→freeze→build.
 
@@ -560,6 +563,34 @@ blocking reasons) on disk for `sparra reflect`, whose bundle rightly **excludes*
 evaluator *traces* — so before, an interactive/loop cycle that didn't pass `--out` left reflect with
 no evaluator evidence at all. Passing `--out` still writes that caller-chosen file too (byte-for-byte
 as before); you now get **both**.
+
+### Loop ledger
+
+A `/sparra-loop` conductor runs many loops over a project's life (one per feature or batch of
+units), each in its own `.sparra/loop/<loop-id>/` dir: the conductor writes `PLAN.md` there (see the
+skill's `references/loop-plan.md`) and the runner writes `ledger.jsonl`.
+
+- **Input.** MCP `run_role` takes `loop: { id, unit }`; `sparra role run` and `sparra eval` take
+  `--loop <loop-id> --loop-unit <unit-id>` (both or neither). Both ids must pass the one safe-id
+  validator (`src/util/safeId.ts`: alphanumeric first, then `[A-Za-z0-9._-]`, at most 64 chars, no
+  `..`). An unsafe or half-given pair fails before any probe or backend call (`validateLoopRef`, checked
+  in `validateRoleRunFlags`, the MCP handler and `runRole` itself).
+- **One line per role-run** is appended to `<project root>/.sparra/loop/<loop-id>/ledger.jsonl` —
+  under the project root also when the role ran in a `worktree` snapshot or a `unitWorktree`:
+  `v`, `at`, `loop`, `unit`, `role`, `backend`, `model`, `sessionId`, `ok`, `costUsd`, and when
+  present `verdictPath` / `critiquePath` / `outPath`, `contractPath` + `contractHash` (the
+  `contract sha256:` hash of its bytes after the run), the evaluator's `pass` / `score`, and
+  `sameModelGrade`.
+- **Paths and metadata only.** Never verdict, contract, brief, report or holdout text, and never a
+  holdout path. The paths are built with `containedJoin`.
+- **Best-effort.** A write failure is logged as a warning; the role-run's result, envelope and exit
+  code are unchanged. The `RunRolePayload` envelope does not change.
+
+Read it for session ids to resume, costs and verdict paths. `sparra loop trailer <loop-id>
+<unit-id>` prints the `Sparra-Unit: <unit> · loop <loop-id>[ · contract sha256:<hex>]` line for the
+unit's commit (hashing the newest contract the ledger recorded), and `sparra trace` follows that
+commit, the unit id, or `<unit>@<loop-id>` back to these role-runs (see
+[phases → trace](phases.md)). The `sparra-loop-companion` mod reads it for per-unit rounds and cost.
 
 ## What the runner enforces (the holdout wall)
 - **Only the evaluator** ever sees holdout contents — they're injected into its prompt

@@ -21,14 +21,17 @@ decision.
 1. **Preferred: the MCP tool** `mcp__sparra-run__run_role` (the `sparra-run`
    server). You inherit it from the parent session by default; it's also listed in
    this agent's `tools`. Args: `roleKind`, `brief`|`briefPath`, `contractPath`,
-   `workspace`, `holdoutPath`, `backend`, `model`, `out`. The server enforces the
+   `workspace`, `holdoutPath`, `backend`, `model`, `out`, `loop`. The server enforces the
    holdout wall and, for the evaluator, returns only the **redacted verdict**.
 2. **CLI fallback (Bash)** when the MCP tool isn't reachable (headless /
    interactive-auth edge cases): `sparra role run --kind <role> [--backend …]
    [--model …] --brief <file> --contract <file> [--holdout <path>] --workspace <dir>
-   --out <file>`; for a standalone WIP eval, `sparra eval [dir] --contract … [--holdout …] [--out …]`.
+   --out <file> [--loop <id> --loop-unit <unit>]`; for a standalone WIP eval,
+   `sparra eval [dir] --contract … [--holdout …] [--out …] [--loop <id> --loop-unit <unit>]`.
 
-Pass exactly the args the conductor gave you. The **role's backend is configurable**
+Pass exactly the args the conductor gave you. When it gives `loop: { id, unit }`, pass it
+through unchanged (CLI: `--loop <id> --loop-unit <unit>`): the runner records the role-run in
+that loop's `.sparra/loop/<id>/ledger.jsonl`. The **role's backend is configurable**
 (claude or codex) and is whatever the conductor/`.sparra/config.yaml` specifies —
 you are a Claude orchestrator, but the model work runs on the role's backend, so a
 Codex role still runs on Codex. You do not move the work onto Claude.
