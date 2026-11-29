@@ -14,6 +14,8 @@ npm test              # vitest run; keep green
 npm run sparra -- …   # run the CLI locally via tsx (or `node bin/sparra.mjs …`)
 npm link              # put `sparra` on PATH (once)
 make mods-check       # validate + test the Claude Code mods in mods/ (claude CLI; not part of npm test)
+make version          # current + next calendar version (YYYY.WW.N: ISO week-year, ISO week, release in that week)
+make bump-version     # write the next one into package.json + package-lock.json (VERSION=… to override)
 ```
 
 No build step — bins run the TypeScript directly via `tsx` (`type: module`, `.ts` imports use explicit extensions). **Always run `npm run typecheck && npm test` before committing.**
@@ -57,6 +59,8 @@ Every suite that spawns the **real CLI / a `--import tsx` subprocess** (Unix-soc
 ## Git
 
 Do feature work on a `sparra/<topic>` branch, then fast-forward merge to `main` (never commit directly to `main`). Use **conventional commits**; end commit messages with the `Claude-Session:` footer. Commit/push only when the user asks.
+
+**Releases** use calendar versions, `YYYY.WW.N` (the scheme Silverpoint uses): `make bump-version`, commit, fast-forward `main`, push, then `gh release create <version> --target <full sha>` (tag = the bare version, no `v`). The plugin's `.claude-plugin/marketplace.json` version is separate (a cachebuster bumped with skill changes).
 
 ## ⚠️ Keep docs in sync with feature work
 

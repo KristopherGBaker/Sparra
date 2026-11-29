@@ -8,7 +8,7 @@ BRIDGE_PLIST := $(HOME)/Library/LaunchAgents/$(BRIDGE_LABEL).plist
 .PHONY: help link setup-claude \
 	update-plugin install-mods mods-check \
 	bridge-install bridge-update bridge-remove bridge-status bridge-logs bridge-token \
-	typecheck test check
+	typecheck test check version bump-version
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -82,3 +82,13 @@ test: ## vitest run
 	npm test
 
 check: typecheck test ## typecheck + test (run before committing)
+
+# ── Versioning ───────────────────────────────────────────────────────────────────────────
+# Calendar versions, YYYY.WW.N (ISO week-year, ISO week, release in that week). VERSION=… overrides the next
+# number; TODAY=YYYY-MM-DD pretends another date. The GitHub release tag is the same number, no `v`.
+
+version: ## Print the current and next calendar version (YYYY.WW.N); writes nothing
+	@TODAY="$(TODAY)" bash scripts/bump-version.sh --print
+
+bump-version: ## Write the next calendar version into package.json + package-lock.json [VERSION=…]
+	@VERSION="$(VERSION)" TODAY="$(TODAY)" bash scripts/bump-version.sh
