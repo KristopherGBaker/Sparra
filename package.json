@@ -1,6 +1,6 @@
 {
   "name": "sparra",
-  "version": "2026.49.1",
+  "version": "2026.49.2",
   "description": "A long-running autonomous build harness on the Claude Agent SDK: plan collaboratively, optionally prototype, then hand off to an adversarial generator/evaluator build loop. Works on greenfield and existing codebases.",
   "type": "module",
   "license": "MIT",
