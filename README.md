@@ -112,7 +112,7 @@ wall. → [docs/http-bridge.md](docs/http-bridge.md)
 
 ## Requirements
 
-- **Node 20+.**
+- **Node 20+** to run Sparra; **22.12+** to run its tests (vitest 5).
 - At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
   or a logged-in **Codex CLI** (its SDK installs with `npm install`).
 - Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` for iOS/macOS exercising.

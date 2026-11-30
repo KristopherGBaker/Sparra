@@ -39,12 +39,13 @@ export default defineConfig({
     // option (configured at root), applied across both projects below.
     ...(interactive ? {} : { reporters: [...NON_INTERACTIVE_REPORTERS] }),
     // POOL SIZING IS A RUN-GLOBAL (root) CONCERN — vitest sizes ONE shared tinypool for the whole
-    // run from the ROOT `test` config; a `poolOptions.forks.maxForks` nested under a `projects[]`
+    // run from the ROOT `test` config; a `maxWorkers` nested under a `projects[]`
     // entry is NOT honored for pool size (proved live: a per-project cap left wall-time identical to
     // the uncapped run). Set it here at the root so the cap actually takes effect. See the file-level
-    // note for WHY the CI/eval profile caps forks to a small absolute number.
+    // note for WHY the CI/eval profile caps forks to a small absolute number. (Vitest 4 moved the old
+    // `poolOptions.forks.maxForks` to the top-level `maxWorkers`, and dropped `minForks`.)
     pool: "forks",
-    poolOptions: { forks: { maxForks: MAX_FORKS, minForks: 1 } },
+    maxWorkers: MAX_FORKS,
     teardownTimeout: TEARDOWN_TIMEOUT,
     /**
      * `projects` (vitest.dev/guide/projects) is a `test`-scoped option, not a sibling of `test` —
