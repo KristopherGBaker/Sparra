@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
+import { EXERCISE_MECHANISMS, parseExerciseMechanism, type ExerciseMechanism } from "../config.ts";
 import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
@@ -64,6 +65,8 @@ export interface RunRoleToolArgs {
   /** The `/sparra-loop` loop + unit this role-run belongs to: the runner appends one line per
    *  role-run to `.sparra/loop/<id>/ledger.jsonl` (paths + metadata only). Both ids must be safe. */
   loop?: { id: string; unit: string };
+  /** This run's `exercise.mechanism` (overrides the config value for this call only). */
+  exerciseMechanism?: ExerciseMechanism;
 }
 
 /**
@@ -108,6 +111,8 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     crossModelBaseline: args.crossModelBaseline,
     baselineCommand: args.baselineCommand,
     ...(args.loop !== undefined ? { loop: args.loop } : {}),
+    // Validated here too (the zod enum guards the wire): an unknown value throws before any call.
+    ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
   };
 }
 
@@ -140,6 +145,8 @@ export function buildRunRolePayload(
         sessionId: r.sessionId,
         ok: r.ok,
         verdict: r.verdict.verdict,
+        // Fail only: why, computed by the harness over normalized, redacted ids + numbers.
+        ...(r.verdict.failReason ? { failReason: r.verdict.failReason } : {}),
         weightedTotal: r.verdict.weightedTotal,
         passThreshold,
         blocking: r.verdict.blocking,
@@ -504,6 +511,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           "The /sparra-loop loop and unit this role-run belongs to (e.g. { id: \"auth-batch\", unit: \"auth-i1\" }). The runner appends ONE line per role-run to <project root>/.sparra/loop/<id>/ledger.jsonl (role, backend/model, sessionId, ok, cost, verdict/critique/out path, contract path + sha256, pass/score, sameModelGrade) — paths and metadata only, never verdict/contract/brief/holdout text. Both ids must be safe ids (letters, digits, '.', '_', '-'; at most 64 chars), else the call fails before any backend call. `sparra loop trailer <id> <unit>` then prints the commit trailer and `sparra trace` follows it."
+        ),
+      exerciseMechanism: z
+        .enum(EXERCISE_MECHANISMS)
+        .optional()
+        .describe(
+          "This run's exercise.mechanism, overriding the config value for THIS call only (e.g. `ios` for an iOS unit in a repo configured `cli`): the evaluator's exerciser + guidance and the generator/reviewer Swift conventions follow it. What the mechanism needs (exercise.web.startCommand, customRecipe, exercise.ios.*) still comes from the trusted config. Omit to use the config value."
         ),
     },
     async (args, extra) => runRoleHandler(args as RunRoleToolArgs, extra)

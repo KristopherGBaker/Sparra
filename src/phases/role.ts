@@ -1,4 +1,5 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
+import { parseExerciseMechanism } from "../config.ts";
 import { runRole, validateEvalProvenance, validateBaselineCommand, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
@@ -274,6 +275,10 @@ export function roleRequestFromFlags(
     crossModelBaseline: crossModelBaselineFromFlags(flags),
     // `--loop <id> --loop-unit <id>`: append this role-run to `.sparra/loop/<id>/ledger.jsonl`.
     ...(loop ? { loop } : {}),
+    // `--exercise-mechanism <m>`: this run's `exercise.mechanism` (an unknown or bare value throws).
+    ...(flags["exercise-mechanism"] !== undefined
+      ? { exerciseMechanism: parseExerciseMechanism(flags["exercise-mechanism"], "--exercise-mechanism") }
+      : {}),
   };
 }
 

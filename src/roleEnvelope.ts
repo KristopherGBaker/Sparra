@@ -80,6 +80,10 @@ export interface RunRolePayload {
   sessionId?: string;
   ok: boolean;
   verdict?: NonNullable<RoleRunResult["verdict"]>["verdict"] | null;
+  /** Evaluator `fail` only: why, as one harness-computed line over assertion ids (normalized and
+   *  holdout-redacted) and numbers — e.g. `overridden to fail: exercise blocked; un-run #5, #6
+   *  (model said pass, 83.9 ≥ 75)`. Never assertion text, so it is holdout-safe. Absent on a pass. */
+  failReason?: string;
   weightedTotal?: number;
   passThreshold?: number;
   blocking?: NonNullable<RoleRunResult["verdict"]>["blocking"];

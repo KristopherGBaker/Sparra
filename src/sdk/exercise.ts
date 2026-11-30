@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createSdkMcpServer, tool, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { ExerciseMechanism, SparraConfig } from "../config.ts";
+import { detectAppleProject, type AppleProjectKind } from "../detect.ts";
 import { mergedBuildEnv, stringProcessEnv } from "../build/env.ts";
 import type { ExerciseStatus } from "../build/types.ts";
 
@@ -102,6 +103,11 @@ function block(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
+/** The Tuist project step, stated ONCE and put where the XcodeGen step goes (iOS CLI, raw
+ *  xcodebuild and macOS guidance). */
+const TUIST_GENERATE_STEP =
+  "This is a Tuist project: run `tuist install` first if it has Tuist package dependencies (a `Tuist/Package.swift`), then `tuist generate --no-open` before building. Never hand-edit the generated .xcodeproj/.xcworkspace.";
+
 /**
  * Guidance for Apple-platform apps. Drives the `xcodebuildmcp` CLI (preferred over
  * raw xcodebuild/xcrun/simctl) and — crucially — exploits the fact that the
@@ -110,18 +116,18 @@ function block(text: string) {
  * help-first, so we tell the evaluator to discover commands rather than guess
  * (Sparra runs with settingSources:[], so the user's own CLI skill is not loaded).
  */
-export function iosGuidance(config: SparraConfig): string {
+export function iosGuidance(config: SparraConfig, project?: AppleProjectKind): string {
   const { cli, scheme, simulator, platform } = config.exercise.ios;
   const schemeHint = scheme ? `"${scheme}"` : "(discover it with the CLI)";
   const simHint = simulator || "(pick an available simulator)";
   // macOS apps have NO simulator: build & run the .app on the host, and observe/drive the UI
   // via an XCUITest target (the simulator screenshot/ui-automation tooling does not apply).
-  if (platform === "macos") return macosGuidance(cli, schemeHint);
+  if (platform === "macos") return macosGuidance(cli, schemeHint, project);
   // The VISUAL-VERIFICATION recipe (screenshots + animation contact sheets) is stated ONCE here and
   // appended to whichever iOS guidance we return.
   const visualTail = visualRecipe();
   if (!cli.trim()) {
-    return `This is an Apple-platform app. Use run_command/Bash to drive xcodebuild + xcrun simctl (scheme: ${schemeHint}, simulator: "${simHint}"). Build, boot the simulator, install & launch, then exercise. Pipe \`xcodebuild\` through \`xcbeautify -qq\` for concise logs — \`set -o pipefail; xcodebuild … | xcbeautify -qq\` (pipefail so a build failure still surfaces; re-run without \`-qq\`/xcbeautify for full logs when diagnosing; if xcbeautify isn't installed, use plain xcodebuild — don't fail over it). For UI work, screenshot with \`xcrun simctl io booted screenshot <file>\` INTO the artifact dir and OPEN it with the Read tool to judge the UI visually; back every UI assertion with a screenshot you viewed — no evidence → FAIL unless the gate could not execute for an environment reason (mark UN-RUN). Native builds are slow: pass a generous timeout_ms (up to the 600000 max).${visualTail}`;
+    return `This is an Apple-platform app. Use run_command/Bash to drive xcodebuild + xcrun simctl (scheme: ${schemeHint}, simulator: "${simHint}"). ${project === "tuist" ? `${TUIST_GENERATE_STEP} ` : ""}Build, boot the simulator, install & launch, then exercise. Pipe \`xcodebuild\` through \`xcbeautify -qq\` for concise logs — \`set -o pipefail; xcodebuild … | xcbeautify -qq\` (pipefail so a build failure still surfaces; re-run without \`-qq\`/xcbeautify for full logs when diagnosing; if xcbeautify isn't installed, use plain xcodebuild — don't fail over it). For UI work, screenshot with \`xcrun simctl io booted screenshot <file>\` INTO the artifact dir and OPEN it with the Read tool to judge the UI visually; back every UI assertion with a screenshot you viewed — no evidence → FAIL unless the gate could not execute for an environment reason (mark UN-RUN). Native builds are slow: pass a generous timeout_ms (up to the 600000 max).${visualTail}`;
   }
   return `This is an Apple-platform app (iOS/macOS/etc.). EXERCISE the real running app — never grade the diff.
 
@@ -133,7 +139,7 @@ First verify it exists (\`${cli} --help\`); if it is missing, fall back to xcode
 
 Build & run (scheme: ${schemeHint}, simulator: "${simHint}"):
 - RESOLVE THE SIMULATOR FIRST: list what's actually installed (\`xcrun simctl list devices available\`, or the CLI's sim-list). If the configured simulator is blank or not installed on this machine, pick an available iPhone simulator and use it — note which one. Do NOT fail because a specific model name isn't present (device line-ups change yearly).
-- If the project is defined with XcodeGen (a project.yml is present) and the .xcodeproj is missing or stale, run \`xcodegen generate\` first.
+${project === "tuist" ? `- ${TUIST_GENERATE_STEP}` : "- If the project is defined with XcodeGen (a project.yml is present) and the .xcodeproj is missing or stale, run `xcodegen generate` first."}
 - Prefer the combined build-and-run for simulator run intent; do not chain build then build-and-run. For macOS, build and launch the .app.
 - Build into a TEMPORARY derived-data path (e.g. \`-derivedDataPath "$(mktemp -d)"\`) — do not write build output into the project directory.
 - If you fall back to raw \`xcodebuild\`, pipe it through \`xcbeautify -qq\` for concise logs: \`set -o pipefail; xcodebuild … | xcbeautify -qq\` (pipefail so a build failure still fails the command). Re-run without \`-qq\`/xcbeautify for full output when a build error needs diagnosing; if xcbeautify isn't installed, use plain xcodebuild — don't fail over it. (\`xcbeautify\` also tidies \`swift build\`/\`swift test\` output.)
@@ -178,14 +184,14 @@ VISUAL VERIFICATION (you are MULTIMODAL; code review is BLIND to layout/motion, 
  * the .xcresult and READ, plus a live `screencapture`. XCUITest is the deterministic spine;
  * AX/osascript synthetic events are avoided (they need interactive Accessibility permission).
  */
-function macosGuidance(cli: string, schemeHint: string): string {
+function macosGuidance(cli: string, schemeHint: string, project?: AppleProjectKind): string {
   const drive = cli.trim() ? `the \`${cli}\` macos workflow via run_command` : "xcodebuild + the macOS tools";
   return `This is a macOS app (no iOS Simulator — you build and run the real \`.app\` on THIS Mac). EXERCISE the running app — never grade the diff.
 
 Drive ${drive}. xcodebuildmcp's \`screenshot\`/\`ui-automation\` tools are SIMULATOR-ONLY and DO NOT work here; its \`macos\` workflow (build / build-and-run / launch / stop / test / get-app-path) does. It is HELP-FIRST — discover commands/args from the CLI (\`${cli || "xcodebuild"} --help\`, \`${cli} macos --help\`) rather than guessing; if \`${cli}\` is missing, fall back to raw \`xcodebuild\` and say so in notes (don't fail over tooling).
 
 Build & run (scheme: ${schemeHint}):
-- If a project.yml is present (XcodeGen) and the .xcodeproj is missing/stale, run \`xcodegen generate\` first.
+${project === "tuist" ? `- ${TUIST_GENERATE_STEP}` : "- If a project.yml is present (XcodeGen) and the .xcodeproj is missing/stale, run `xcodegen generate` first."}
 - Build into a TEMPORARY derived-data path (\`-derivedDataPath "$(mktemp -d)"\`); don't write build output into the project dir. Pipe raw \`xcodebuild\` through \`xcbeautify -qq\` — \`set -o pipefail; xcodebuild … | xcbeautify -qq\` (pipefail so a failure still fails; re-run verbose to diagnose; plain xcodebuild if xcbeautify is absent).
 - Native builds are slow — pass a generous timeout_ms (up to the 600000 max).
 - Launch with any required env/launch-args (e.g. a sample-data flag the contract names) by running the binary directly: \`ENV=1 "<app>/Contents/MacOS/<exe>" &\` (get <app> via \`${cli} macos get-app-path\` or the build settings), or via the CLI's macos launch.
@@ -255,7 +261,7 @@ export function nativeRunnerGuidance(guidance: string): string {
 export function buildExerciser(
   config: SparraConfig,
   artifactDir: string,
-  opts: { spawnFn?: typeof spawn; inProcessMcp?: boolean } = {}
+  opts: { spawnFn?: typeof spawn; inProcessMcp?: boolean; detectAppleProjectFn?: (dir: string) => AppleProjectKind | undefined } = {}
 ): Exerciser {
   const mech: ExerciseMechanism = config.exercise.mechanism;
   const env = mergedBuildEnv(config) ?? stringProcessEnv();
@@ -311,7 +317,8 @@ export function buildExerciser(
   const guidanceByMech: Record<ExerciseMechanism, string> = {
     cli: `This is a CLI tool. Exercise it with mcp__exercise__run_command: invoke the built binary/entrypoint with real arguments, assert on exit codes and stdout/stderr. Test the happy path AND error paths (bad flags, missing args, edge inputs). If it's a SwiftPM package, pipe \`swift build\`/\`swift test\` through \`xcbeautify -qq\` for concise logs — \`set -o pipefail; swift test … | xcbeautify -qq\` (pipefail so a failure still fails the command); re-run plain/verbose to diagnose, and use the plain command if xcbeautify isn't installed (don't fail over tooling).`,
     web: `This is a web app. If a server must be running, start it (config.exercise.web.startCommand: "${config.exercise.web.startCommand}") with run_command in the background, then probe ${config.exercise.web.baseUrl} via mcp__exercise__http_request. Assert on status codes and response bodies. (For richer UI flows, a Playwright/Chrome MCP can be wired in via config.)`,
-    ios: iosGuidance(config),
+    // The artifact root is probed for Tuist/XcodeGen only when this guidance is the one returned.
+    ios: mech === "ios" ? iosGuidance(config, (opts.detectAppleProjectFn ?? detectAppleProject)(artifactDir)) : "",
     "computer-use": `Exercise the artifact end-to-end as a user would, via run_command and any available automation. Assert on observable behavior, not source.`,
     custom: `Use this project-specific exercise recipe with run_command:\n${config.exercise.customRecipe || "(no customRecipe configured)"}`,
   };

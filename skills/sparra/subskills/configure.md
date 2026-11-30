@@ -90,7 +90,9 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   id — a register between a plain patch and a full GAN pivot. Pairs with **error-biased evidence
   truncation** (over-cap evidence keeps the error-bearing tail, not a blind head-slice). Blocked/
   all-un-run rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
-- **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`.
+- **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. A role-run can
+  override it for that call (`--exercise-mechanism <m>`, MCP `exerciseMechanism`); the mechanism's
+  settings still come from this config, which is left untouched.
 - **`build.verifyCommands`** — verification commands the **generator** may self-run (auto-approved)
   to stop "writing blind" — typecheck/test/build (e.g. `npm test`, `tsc`). A Claude
   contract-evaluator receives the same strict allow-hook on an isolated autonomous or `--worktree`

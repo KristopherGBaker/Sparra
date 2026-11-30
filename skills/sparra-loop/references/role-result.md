@@ -9,6 +9,7 @@ model: string
 sessionId: string?
 ok: boolean
 verdict: pass | fail | null
+failReason: string?  # evaluator fail only: why, e.g. "overridden to fail: exercise blocked; un-run #5, #6 (model said pass, 83.9 ≥ 75)"
 weightedTotal: number?
 passThreshold: number?
 blocking: string[]?
@@ -45,6 +46,13 @@ supplied them — optional structured evidence: `expected` (what the contract re
 (what was observed), `repro` (the exact command/steps that show the failure) and `files`
 (`path:line` strings). All are holdout-redacted by the runner, and the parent summary keeps only
 these keys per element. Use `repro` to re-check a failure before re-briefing the generator.
+
+`failReason` (evaluator `fail` only; absent on a pass) is the harness's own one-line cause list,
+computed from the inputs it decided on: the model's own fail, below threshold, exercise blocked,
+every assertion un-run, an integrity violation. `overridden to fail: …` means the model said pass
+and the harness forced fail — usually an environment cause (re-grade on a `worktree`, fix the
+sandbox/simulator), not a bounce for the generator. It holds only normalized, holdout-redacted
+assertion ids and numbers, and is in the parent summary.
 
 `resultDigest` is the only optional worker synthesis and may index, never replace, control data.
 Recovered generator reports retain both `resultText` and the recovery note in `errors`.

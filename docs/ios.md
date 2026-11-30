@@ -11,7 +11,7 @@ Two platforms, set by **`exercise.ios.platform`**:
 ## Prerequisites (macOS)
 - **Xcode** + an **iOS Simulator** (the evaluator's shell runs locally; in a container/CI without Xcode the mechanism degrades to a warning).
 - **`xcodebuildmcp`** CLI: `brew tap getsentry/xcodebuildmcp && brew install xcodebuildmcp` (or `npm i -g xcodebuildmcp@latest`).
-- **XcodeGen**: `brew install xcodegen` (projects are defined by `project.yml`, not a hand-authored `.pbxproj`).
+- **XcodeGen** (`brew install xcodegen`) **or Tuist** (`brew install tuist`), whichever generates your project — the `.xcodeproj` comes from `project.yml` or the Tuist manifests, not a hand-authored `.pbxproj`. See [XcodeGen or Tuist](#xcodegen-or-tuist).
 - *(optional)* **SwiftFormat** + **SwiftLint** for format-on-write: `brew install swiftformat swiftlint`.
 - *(optional)* **ffmpeg**: `brew install ffmpeg`. Needed only for **animation** verification (the visual-verification recipe, always on) — the evaluator tiles a Simulator screen recording into one contact sheet with `ffmpeg`. Absent → the animation gate is **UN-RUN** (environment-blocked), never failed; static screenshots don't need it.
 - *(optional)* **xcbeautify**: `brew install xcbeautify`. When present, the guidance has the agent pipe raw `xcodebuild` through `xcbeautify -qq` (with `set -o pipefail`) for concise build logs — fewer tokens, easier to read; it re-runs verbose to diagnose a failure. Absent → plain `xcodebuild`.
@@ -42,10 +42,24 @@ format:
 ## Conventions Sparra builds to
 On `mechanism: ios` the generator is given the house Swift conventions automatically (greenfield) or from `CODEBASE_MAP.md` (existing). Notably:
 
-- **XcodeGen is authoritative** — edit `project.yml`, run `xcodegen generate`; never hand-edit the `.pbxproj`. The exerciser regenerates from `project.yml` if the `.xcodeproj` is missing/stale.
+- **The project generator is authoritative** — never hand-edit the `.pbxproj`. For XcodeGen: edit `project.yml`, run `xcodegen generate` (the exerciser regenerates if the `.xcodeproj` is missing/stale). For Tuist: edit `Project.swift` / `Workspace.swift` / the `Tuist/` manifests, run `tuist generate --no-open`. See [XcodeGen or Tuist](#xcodegen-or-tuist).
 - **A launch screen is mandatory** — `INFOPLIST_KEY_UILaunchScreen_Generation: "YES"` (or a `UILaunchScreen: {}` Info.plist entry). Without it the app runs **letterboxed at 320×480 with black bars**, reports wrong screen metrics, and **breaks coordinate-based UI automation** (taps land off-target). The evaluator treats a legacy/letterboxed frame as an app defect, not a tooling glitch.
 - Idiomatic modern SwiftUI (`@Observable`/`@MainActor`, value types), **Swift Testing** (not XCTest), persistence behind a store/repository seam, no code signing for simulator builds.
 - **Deterministic-reach hooks** — the generator exposes `#if DEBUG` **launch-arg hooks** (reading `ProcessInfo.processInfo.arguments`) so the evaluator can jump straight to a UI state via `simctl launch … <args>` (a feature flag, skip-onboarding, seed a fixture, optionally auto-trigger the interaction). This is what makes the screenshots/animation captures below *reliable* — the evaluator reaches the exact state under test instead of hand-navigating.
+
+## XcodeGen or Tuist
+Sparra checks the workspace root (no walk, nothing run) for how the project is generated:
+
+| At the root | Detected | Evaluator guidance | Generator/reviewer conventions |
+|---|---|---|---|
+| `Tuist/`, `Project.swift` or `Workspace.swift` | Tuist | `tuist install` first if it has Tuist package dependencies (`Tuist/Package.swift`), then `tuist generate --no-open` before building; never hand-edit the generated project | the Tuist manifests are authoritative; run `tuist generate --no-open`; never hand-edit the `.pbxproj` |
+| `project.yml` | XcodeGen | `xcodegen generate` if the `.xcodeproj` is missing/stale | XcodeGen is authoritative, plus the `path: .` rule below |
+| neither | — | the XcodeGen step, which applies only when a `project.yml` exists | unchanged (the XcodeGen rule) |
+
+With both a Tuist manifest and a `project.yml`, Tuist wins: its manifest names are Tuist-only, while a
+`project.yml` may belong to another tool. In a monorepo (e.g. Kotlin Multiplatform) where the Apple
+project is not at the root, point the role-run's `workspace` at the Apple project's dir, and use
+`--exercise-mechanism ios` (MCP `exerciseMechanism`) for that unit when the config says `cli`.
 
 ## Visual verification (screenshots + animation contact sheets)
 The iOS (Simulator) exerciser guidance always carries a **visual-verification recipe** so the multimodal evaluator can put *eyes* on Simulator-runnable UI **and animation** — the dimension code review is blind to. The evaluator runs these commands itself (Sparra encodes the recipe, it doesn't run a capture pipeline).
@@ -93,7 +107,7 @@ the gate runs **as shipped** — no `--disable-sandbox` workaround baked into `p
 
 ## Gotchas
 - **Builds are slow** — the exercise command timeout allows up to 10 minutes; building + booting a sim every round costs time/tokens.
-- **Local SwiftPM package in the project's own dir → use `path: .`, never `path: ./`.** When `project.yml` references a local package that lives in the same directory as the `.xcodeproj` (e.g. an engine package at the repo root), a trailing slash (`path: ./`) makes XcodeGen resolve it to the filesystem root `/`, emitting a folder reference. `xcodebuild` then recursively scans the whole disk on project load (stuck in `IDEContainer _locateFileReferencesRecursively`) — it pins a CPU, spawns **no** compiler workers, produces **zero** `.o` files, and "hangs" for many minutes. `path: .` (no slash) resolves correctly and builds in seconds. The generator is told this; see [diagnose](../skills/sparra/subskills/diagnose.md).
+- **(XcodeGen) Local SwiftPM package in the project's own dir → use `path: .`, never `path: ./`.** When `project.yml` references a local package that lives in the same directory as the `.xcodeproj` (e.g. an engine package at the repo root), a trailing slash (`path: ./`) makes XcodeGen resolve it to the filesystem root `/`, emitting a folder reference. `xcodebuild` then recursively scans the whole disk on project load (stuck in `IDEContainer _locateFileReferencesRecursively`) — it pins a CPU, spawns **no** compiler workers, produces **zero** `.o` files, and "hangs" for many minutes. `path: .` (no slash) resolves correctly and builds in seconds. The generator is told this; see [diagnose](../skills/sparra/subskills/diagnose.md).
 - **Don't nest a Sparra work dir inside another Sparra project.** Run a standalone iOS project in its own directory; a parent project's stray `PLAN.md`/`.sparra/` can confuse a read-only role. (The evaluator prompts are anchored to ignore unrelated plans on disk, but a clean directory is best.)
 - **`settingSources: []`** means Sparra doesn't *ambiently* inherit your global Claude Code MCP/skill config — the `xcodebuildmcp` workflow is baked into the evaluator's guidance, so nothing to wire beyond the config above. To give the evaluator your actual build/run skill on top of that, declare it explicitly: `roles.evaluator.skills: ["xcodebuildmcp-cli"]` (see [backends — skills](backends.md#skills)). Skills are declared, not inherited, so the run stays reproducible.
 

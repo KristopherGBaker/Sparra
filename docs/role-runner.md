@@ -69,7 +69,7 @@ output). Wire it into Claude Code pointed at your project:
 
 Then the model calls `run_role({ roleKind, brief|briefPath, contractPath, workspace,
 holdoutPath, backend, model, effort, out, maxBudgetUsd, maxTurns, allowVerify, worktree, keepWorktree,
-unitWorktree, expectedHead, evalBaseRef, crossModelBaseline, loop })`. `loop: { id, unit }` records
+unitWorktree, expectedHead, evalBaseRef, crossModelBaseline, loop, exerciseMechanism })`. `loop: { id, unit }` records
 the role-run in that loop's ledger (see [Loop ledger](#loop-ledger)).
 `worktree` (read-only judge roles — `evaluator`, `reviewer`, **and `contract-evaluator`**) runs the
 eval/review/critique in a **temporary, throwaway linked git worktree** snapshotted from `workspace`'s
@@ -202,6 +202,15 @@ adversarial pass (e.g. `xhigh`) without editing config. `maxBudgetUsd` overrides
 instead of falling back to the config cap. **Unlike `maxBudgetUsd`, a `0` here is NOT an unlimited
 sentinel:** only a positive integer is honored; `0`/negative/fractional (an unbounded turn cap is a
 footgun) falls back to the config default, as does omitting it.
+`exerciseMechanism` (`cli|web|ios|computer-use|custom`; CLI `--exercise-mechanism <m>` on `role run`
+and `eval`) sets `exercise.mechanism` for that one role-run — a loop whose units touch both a CLI and
+an iOS app can say "exercise this unit via `ios`" without editing `.sparra/config.yaml`. Everything in
+the run that reads the mechanism follows it: the evaluator's exerciser + guidance and the
+generator/reviewer Swift-conventions gate. It never weakens a gate: only the mechanism is swapped,
+and whatever it needs (`exercise.web.startCommand`, `customRecipe`, `exercise.ios.*`) still comes from
+the loaded, trust-gated config — the config object and the file are untouched, so the next run without
+it sees the config value. An unknown value fails before any backend call. `sparra build` has no
+per-item override; it uses the config value.
 `allowVerify` (generator-only) lets an **in-place** run — one with no Sparra `build.branch`,
 i.e. the interactive `/sparra-loop` path — auto-run its project's `build.verifyCommands`
 (typecheck/test/build) through the same **strict** allow-hook the build loop uses on a worktree,
@@ -508,11 +517,13 @@ into the evaluator task under a generator-report label so a *"X ran, or a deviat
 clause is satisfiable through this durable channel; contents are never returned, files under `.sparra/`
 work, and a non-evaluator role or a missing path is rejected before any backend call), and
 `--loop <loop-id> --loop-unit <unit-id>` (together — the CLI form of the `loop` MCP arg: records the
-role-run in the [loop ledger](#loop-ledger)).
+role-run in the [loop ledger](#loop-ledger)), and `--exercise-mechanism <m>` (the CLI form of the
+`exerciseMechanism` MCP arg: this run's `exercise.mechanism`; an unknown value exits 1 before any
+backend call).
 
 **Standalone WIP eval** has a shortcut — `sparra eval [dir] --contract contract.md
 [--backend codex] [--holdout .sparra/HOLDOUT.md] [--out v.md] [--budget <usd>] [--max-turns <n>]
-[--loop <loop-id> --loop-unit <unit-id>] [--json]` (alias for `role run --kind
+[--loop <loop-id> --loop-unit <unit-id>] [--exercise-mechanism <m>] [--json]` (alias for `role run --kind
 evaluator`, with the brief defaulted) — to grade whatever you've been building, no full
 plan→freeze→build.
 
@@ -563,6 +574,14 @@ blocking reasons) on disk for `sparra reflect`, whose bundle rightly **excludes*
 evaluator *traces* — so before, an interactive/loop cycle that didn't pass `--out` left reflect with
 no evaluator evidence at all. Passing `--out` still writes that caller-chosen file too (byte-for-byte
 as before); you now get **both**.
+
+**A fail says why.** On a `fail` verdict both files carry a `- fail reason: …` line right under
+`- verdict:`, and the envelope carries the same text as `failReason` (absent on a pass). The harness
+computes it from the inputs it decided the verdict on: the model's own `fail`, a score below the
+threshold, a blocked exercise, every assertion un-run, an integrity violation. When the model said
+`pass` and the harness forced `fail` it reads as an override, e.g.
+`overridden to fail: exercise blocked; un-run #5, #6 (model said pass, 83.9 ≥ 75)`. It holds only
+assertion ids (normalized and holdout-redacted like everywhere else) and numbers, never assertion text.
 
 ### Loop ledger
 

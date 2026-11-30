@@ -13,6 +13,7 @@ import { info, warn } from "../util/log.ts";
 import { readMemory, memorySection } from "../memory.ts";
 import { readHoldout, assertNoHoldoutLeak, loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
+import { detectAppleProject } from "../detect.ts";
 import { deviationPolicy, selfVerifyGuidance } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
 import { reportReaskOverrides, reaskBudgetUsd } from "./jsonReask.ts";
@@ -107,7 +108,7 @@ export async function generateItem(args: {
   });
   const map = await readText(ctx.paths.frozenMap);
   const memory = memorySection(args.priorLearnings ?? (await readMemory(ctx.paths)));
-  const conventions = isApplePlatform(ctx) ? `\n${appleConventions(ctx.config.exercise.ios.platform)}\n` : "";
+  const conventions = isApplePlatform(ctx) ? `\n${appleConventions(ctx.config.exercise.ios.platform, detectAppleProject(workspaceDir))}\n` : "";
   const environment = await environmentNotesSection(ctx.paths);
 
   const task = `Implement work item ${item.id}: ${item.title}

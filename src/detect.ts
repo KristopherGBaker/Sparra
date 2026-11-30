@@ -92,3 +92,18 @@ export function detect(root: string, override?: Mode): Detection {
   const light = manifests.length > 0 || count > 0;
   return { mode: "greenfield", light, signals, sourceFileCount: count };
 }
+
+/** How an Apple project's `.xcodeproj` is produced: a Tuist manifest, an XcodeGen spec, or neither. */
+export type AppleProjectKind = "tuist" | "xcodegen";
+
+/**
+ * Cheap, side-effect-free probe of the workspace ROOT only (no walk): a `Tuist/` dir or a
+ * `Project.swift` / `Workspace.swift` manifest → `tuist`; a `project.yml` → `xcodegen`; else
+ * undefined. Tuist wins when both are present: its manifests are Tuist-only names, while a
+ * `project.yml` can belong to another tool. `exists` is injectable for tests.
+ */
+export function detectAppleProject(root: string, exists: (p: string) => boolean = fs.existsSync): AppleProjectKind | undefined {
+  if (["Tuist", "Project.swift", "Workspace.swift"].some((name) => exists(path.join(root, name)))) return "tuist";
+  if (exists(path.join(root, "project.yml"))) return "xcodegen";
+  return undefined;
+}

@@ -33,6 +33,7 @@ export const PARENT_SAFE_FIELDS = [
   "sessionId",
   "ok",
   "verdict",
+  "failReason",
   "weightedTotal",
   "passThreshold",
   "blocking",

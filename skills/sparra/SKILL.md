@@ -5,7 +5,7 @@ description: >-
   → autonomous build → reflect, over pluggable Claude/Codex agent backends). Use this
   whenever the user is working with Sparra: running, resuming, or kicking off a `sparra
   build`; setting up or editing `.sparra/config.yaml`; choosing per-role backends/models;
-  configuring the iOS/macOS exerciser (xcodebuildmcp/XcodeGen); authoring a `HOLDOUT.md`;
+  configuring the iOS/macOS exerciser (xcodebuildmcp, XcodeGen or Tuist); authoring a `HOLDOUT.md`;
   doing cross-backend (Codex builds, Claude judges) runs; or diagnosing a run from its
   artifacts (state.json, contracts, verdicts, traces, memory.md, memory.jsonl). Trigger on mentions of
   "sparra", a `.sparra/` directory, "the build harness", a stalled/failed/over-budget
@@ -38,7 +38,7 @@ ls "$SPARRA_REPO/docs"   # phases.md build-loop.md backends.md configuration.md 
 - `docs/build-loop.md` — contract negotiation, exercising, GAN pivots, holdout wall, sandbox-first, budgets, memory
 - `docs/backends.md` — the `AgentBackend` seam, Claude + Codex, per-role + cross-backend evaluation
 - `docs/configuration.md` — every knob, the `.sparra/` layout, resuming
-- `docs/ios.md` — Apple-platform builds (xcodebuildmcp, XcodeGen, the mandatory launch screen)
+- `docs/ios.md` — Apple-platform builds (xcodebuildmcp, XcodeGen or Tuist, the mandatory launch screen)
 
 If `sparra` isn't on PATH, run via `node "$SPARRA_REPO/bin/sparra.mjs"`.
 
@@ -139,7 +139,9 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   `BUILD STOPPED — run cap` + `.sparra/reports/<run>/run.stop.md`; raise it and `sparra build` resumes.
 - **`build.maxTurnsPerSession`** — per-session turn cap (default 80); `role run`/`eval --max-turns`
   and MCP `run_role`'s `maxTurns` override it per call.
-- **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`.
+- **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. `role run`/`eval
+  --exercise-mechanism <m>` and MCP `run_role`'s `exerciseMechanism` override it for one role-run
+  (e.g. `ios` for an iOS unit in a repo configured `cli`); its settings still come from the config.
 - **`build.verifyCommands`** — commands the **generator** may self-run (auto-approved) to stop
   "writing blind" (typecheck/test/build). Gated to a worktree boundary; an in-place `run_role` can
   opt in with `allowVerify: true` / `--verify`.
@@ -186,7 +188,8 @@ Needs the `codex` CLI (auth from `~/.codex`); the `@openai/codex-sdk` optional d
 
 ### iOS / macOS
 `mechanism: ios` drives `xcodebuildmcp`; the multimodal evaluator screenshots the running
-app and reads it. Needs Xcode + `xcodebuildmcp` + `xcodegen`. Set **`exercise.ios.platform`**:
+app and reads it. Needs Xcode + `xcodebuildmcp` + `xcodegen` or `tuist` (detected at the workspace
+root: `Tuist/` / `Project.swift` / `Workspace.swift` → Tuist, `project.yml` → XcodeGen). Set **`exercise.ios.platform`**:
 - **`ios`** (default) — iOS Simulator; UI via simctl/ui-automation. The project MUST set a launch
   screen (`INFOPLIST_KEY_UILaunchScreen_Generation: YES`) or the app letterboxes at 320×480 and
   UI automation misses.
@@ -284,6 +287,10 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
 - **UN-RUN ≠ FAIL.** A verdict can list `unrunAssertionIds` when the evaluator environment
   could not execute a gate; `exerciseStatus: mixed` means some gates ran and some were env-blocked,
   while `blocked` means nothing ran. Treat UN-RUN as no signal, not a product failure.
+- **A forced fail says why.** A `fail` verdict file has `- fail reason: …` right under
+  `- verdict:` (the role-run envelope: `failReason`). `overridden to fail: …` means the model said
+  pass and the harness forced fail — e.g. `exercise blocked; un-run #5, #6` is an environment
+  problem to fix (worktree, sandbox, simulator), not a bounce to feed the generator.
 - **Never commits to your main branch.** Existing repos build on a worktree/branch; opt into
   per-item conventional commits *on that branch* with `git.autoCommit` (never main/in-place).
 - **Skills are declared, not ambient.** List them in `build.skills` / `roles.*.skills`;

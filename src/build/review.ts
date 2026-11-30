@@ -9,6 +9,7 @@ import { info, ok, warn } from "../util/log.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
+import { detectAppleProject } from "../detect.ts";
 import { costUsdOrZero } from "./budget.ts";
 import { mergedBuildEnv } from "./env.ts";
 import type { WorkItem } from "./types.ts";
@@ -71,7 +72,7 @@ export async function reviewItem(args: {
 
   const conventions =
     (map ? `CONVENTIONS (CODEBASE_MAP — the change must conform to these):\n---\n${map.slice(0, 5000)}\n---\n` : "") +
-    (isApplePlatform(ctx) ? `APPLE/SWIFT HOUSE CONVENTIONS the code should follow:\n---\n${appleConventions(ctx.config.exercise.ios.platform)}\n---\n` : "");
+    (isApplePlatform(ctx) ? `APPLE/SWIFT HOUSE CONVENTIONS the code should follow:\n---\n${appleConventions(ctx.config.exercise.ios.platform, detectAppleProject(workspaceDir))}\n---\n` : "");
 
   const task = `Code-review work item ${item.id}: ${item.title} (round ${round}).
 

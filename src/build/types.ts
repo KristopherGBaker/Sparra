@@ -53,6 +53,9 @@ export interface Verdict {
   exerciseStatus?: ExerciseStatus;
   blocking: string[];
   notes: string;
+  /** Set on a `fail`: why, as one harness-computed line over assertion ids and numbers only
+   *  (`failReason` in `failReason.ts`) — never assertion text, so it carries no holdout content. */
+  failReason?: string;
   /** Set by the build loop when the generator's `assertionsClaimed` contradicted this verdict
    *  (build/claims.ts) — the round's calibration gap (assertion ids + count only). */
   claimMismatches?: { count: number; ids: AssertionId[] };

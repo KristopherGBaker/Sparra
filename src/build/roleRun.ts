@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import { normalizeMemoryConfig, type RoleConfig } from "../config.ts";
+import { normalizeMemoryConfig, parseExerciseMechanism, type ExerciseMechanism, type RoleConfig } from "../config.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
@@ -30,6 +30,8 @@ import {
   CONTRACT_ASSERTION_MAX,
 } from "./contract.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
+import { detectAppleProject } from "../detect.ts";
+import { failReason, failReasonLine } from "./failReason.ts";
 import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection, RELEVANT_TOKEN_BUDGET } from "../memory.ts";
 import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict } from "./types.ts";
@@ -417,6 +419,12 @@ export interface RoleRunRequest {
    *  sentinel — an unbounded turn cap is a footgun, so `parseMaxTurns` drops it to undefined and the
    *  config default applies. Threaded with nullish-coalescing at the session-build site. */
   maxTurns?: number;
+  /** Per-call `exercise.mechanism` for THIS role-run only: the evaluator's exerciser + guidance and
+   *  the generator/reviewer Swift-conventions gate read it instead of the config value. Only the
+   *  mechanism is swapped — whatever it needs (`exercise.web.startCommand`, `customRecipe`, …) still
+   *  comes from the loaded, trust-gated config, and neither that object nor the file is changed. An
+   *  unknown value throws before any backend call. Absent → the config value. */
+  exerciseMechanism?: ExerciseMechanism;
   /** Opt the writer/generator role into the `allowVerifyBash` allow-hook even on an in-place run
    *  that has no `build.branch` — so an interactive `run_role` (the `/sparra-loop` path) can auto-run
    *  its project's `build.verifyCommands` (typecheck/test/build) on a hooks-only backend without each
@@ -864,11 +872,11 @@ async function roleSystemPrompt(
 }
 
 /** Conventions block (CODEBASE_MAP + Apple house style) the build/contract/review roles inject. */
-async function conventionsBlock(ctx: Ctx): Promise<string> {
+async function conventionsBlock(ctx: Ctx, workspace: string): Promise<string> {
   const map = await readText(ctx.paths.frozenMap);
   return (
     (map ? `CONVENTIONS (CODEBASE_MAP — conform; don't regress existing behavior):\n---\n${map.slice(0, 5000)}\n---\n` : "") +
-    (isApplePlatform(ctx) ? `\n${appleConventions(ctx.config.exercise.ios.platform)}\n` : "")
+    (isApplePlatform(ctx) ? `\n${appleConventions(ctx.config.exercise.ios.platform, detectAppleProject(workspace))}\n` : "")
   );
 }
 
@@ -1046,7 +1054,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1055,6 +1063,16 @@ function renderInteractiveVerdict(
  *  model's self-reported `exerciseStatus`, so a model can't launder a harness-observed block into a
  *  pass — and so a blocked-but-unparseable verdict carries "blocked", not the hardcoded "ran". */
 export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: ExerciseStatus | "none" = "none"): Verdict {
+  return parseVerdictDecision(ctx, resultText, harnessStatus).verdict;
+}
+
+/** `parseVerdict` plus the model's OWN pass/fail (undefined = no parseable verdict) — the input the
+ *  harness-computed fail reason needs to say a pass was overridden. */
+function parseVerdictDecision(
+  ctx: Ctx,
+  resultText: string,
+  harnessStatus: ExerciseStatus | "none" = "none"
+): { verdict: Verdict; modelVerdict?: "pass" | "fail" } {
   const decide = (modelStatus: ExerciseStatus): ExerciseStatus => (harnessStatus !== "none" ? harnessStatus : modelStatus);
   const parsed = extractJsonWhere<Verdict>(
     resultText,
@@ -1062,16 +1080,18 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
   );
   if (!parsed || !parsed.scores) {
     return {
-      assertions: [],
-      scores: { design: 0, originality: 0, craft: 0, functionality: 0 },
-      weightedTotal: 0,
-      verdict: "fail",
-      // A missing verdict is a real failure, not a block — UNLESS the harness observed a blocked
-      // exercise (then it's inconclusive, not a behavioral fail to feed back).
-      exerciseStatus: decide("ran"),
-      unrunAssertionIds: [],
-      blocking: ["Evaluator did not produce a parseable JSON verdict; re-run."],
-      notes: "no verdict parsed",
+      verdict: {
+        assertions: [],
+        scores: { design: 0, originality: 0, craft: 0, functionality: 0 },
+        weightedTotal: 0,
+        verdict: "fail",
+        // A missing verdict is a real failure, not a block — UNLESS the harness observed a blocked
+        // exercise (then it's inconclusive, not a behavioral fail to feed back).
+        exerciseStatus: decide("ran"),
+        unrunAssertionIds: [],
+        blocking: ["Evaluator did not produce a parseable JSON verdict; re-run."],
+        notes: "no verdict parsed",
+      },
     };
   }
   for (const c of RUBRIC_CRITERIA) {
@@ -1120,15 +1140,18 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
   // interactive path surfaces + persists them (redacted) so a re-grade can thread the retirement.
   const holdoutContradictions = holdoutContradictionsFrom(parsed);
   return {
-    assertions,
-    unrunAssertionIds,
-    scores: parsed.scores,
-    weightedTotal: weighted,
-    verdict: meets ? "pass" : "fail",
-    exerciseStatus: finalStatus,
-    blocking: (Array.isArray(parsed.blocking) ? parsed.blocking : []).map((b) => String(b)),
-    notes: [String(parsed.notes ?? ""), capNote].filter(Boolean).join(" | "),
-    ...(holdoutContradictions.length ? { holdoutContradictions } : {}),
+    verdict: {
+      assertions,
+      unrunAssertionIds,
+      scores: parsed.scores,
+      weightedTotal: weighted,
+      verdict: meets ? "pass" : "fail",
+      exerciseStatus: finalStatus,
+      blocking: (Array.isArray(parsed.blocking) ? parsed.blocking : []).map((b) => String(b)),
+      notes: [String(parsed.notes ?? ""), capNote].filter(Boolean).join(" | "),
+      ...(holdoutContradictions.length ? { holdoutContradictions } : {}),
+    },
+    modelVerdict: parsed.verdict === "pass" ? "pass" : "fail",
   };
 }
 
@@ -1427,22 +1450,38 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateReportPath(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
+  // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
+  // context whose config differs from the loaded one in that one field only.
+  const run = withExerciseMechanism(req);
 
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
   // exclusive with the judge-only `useWorktree` snapshot.
   const res =
-    req.unitWorktree !== undefined
-      ? await runRoleInUnitWorktree(req)
-      : req.useWorktree
-        ? await runRoleInTempWorktree(req)
-        : await runRoleInPlace(req);
+    run.unitWorktree !== undefined
+      ? await runRoleInUnitWorktree(run)
+      : run.useWorktree
+        ? await runRoleInTempWorktree(run)
+        : await runRoleInPlace(run);
   // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
   // returns here exactly once. Best-effort: a write failure is logged, the result is unchanged.
   if (loop) {
     appendLoopLedger(req.ctx.root, loopLedgerRecord(loop, req, res, { hash: contractHashOf }), { append: req.loopLedgerAppendFn });
   }
   return res;
+}
+
+/**
+ * Apply a per-call `exerciseMechanism` (validated — an unknown value throws pre-launch): a request
+ * whose ctx carries a COPY of the config with only `exercise.mechanism` replaced. The loaded config
+ * object is never mutated, and every other field — the command-bearing ones included — is the same
+ * trust-gated value. No override → the request unchanged.
+ */
+export function withExerciseMechanism(req: RoleRunRequest): RoleRunRequest {
+  if (req.exerciseMechanism === undefined) return req;
+  const mechanism = parseExerciseMechanism(req.exerciseMechanism);
+  const { ctx } = req;
+  return { ...req, ctx: { ...ctx, config: { ...ctx.config, exercise: { ...ctx.config.exercise, mechanism } } } };
 }
 
 /**
@@ -1811,7 +1850,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       ? renderLearnings(selectLearnings(await readRecords(ctx.paths), { paths: req.relevantPaths, tokenBudget: RELEVANT_TOKEN_BUDGET }))
       : await readMemory(ctx.paths)
   );
-  const conventions = roleKind === "generator" || roleKind === "reviewer" ? await conventionsBlock(ctx) : "";
+  const conventions = roleKind === "generator" || roleKind === "reviewer" ? await conventionsBlock(ctx, workspace) : "";
 
   // Prior-round critiques (contract-evaluator re-critique / contract-generator revision) — read
   // RUNNER-side, labeled by round. Throws on a bad path / wrong role kind before any backend call.
@@ -2395,7 +2434,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // verifications actually ran; override feeds the pass gate above and the pivot/build branches.
     // `result.resultText` (not raw `res.resultText`) so a verdict recovered by the cap-death re-ask
     // above is what gets parsed; identical to `res.resultText` when no re-ask recovered anything.
-    const parsedVerdict = parseVerdict(ctx, result.resultText, exerciser?.exerciseStatus());
+    const { verdict: parsedVerdict, modelVerdict } = parseVerdictDecision(ctx, result.resultText, exerciser?.exerciseStatus());
     // U3: build the durable retirement records from the UN-redacted contradictions — holdoutId is a
     // content hash of the ORIGINAL holdout text (must be computed before redaction), while the
     // clause/reason are holdout-redacted for the conductor-facing file/header.
@@ -2414,6 +2453,19 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       );
       warn(`Integrity violation for role-run-${roleKind}: evaluator wrote ${mutatedArtifacts.length} artifact file(s) (reverted): ${mutatedArtifacts.join(", ")}.`);
     }
+    // Why a fail is a fail — from the same decision inputs, over the REDACTED ids.
+    const reason = failReason({
+      verdict: verdict.verdict,
+      modelVerdict,
+      weightedTotal: verdict.weightedTotal,
+      threshold: ctx.config.rubric.passThreshold,
+      exerciseStatus: verdict.exerciseStatus,
+      assertionCount: verdict.assertions.length,
+      unrunAssertionIds: verdict.unrunAssertionIds,
+      integrityViolations: mutatedArtifacts.length,
+      holdoutText,
+    });
+    if (reason) verdict.failReason = reason;
     // Append a same-model-grade note to the verdict notes when the cross-model gate collapsed.
     if (sameModelGrade === true) {
       verdict.notes = (verdict.notes ? verdict.notes + "\n\n" : "") +

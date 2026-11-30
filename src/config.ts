@@ -59,7 +59,16 @@ export interface RoleConfig {
   escalation?: RoleConfig;
 }
 
-export type ExerciseMechanism = "cli" | "web" | "ios" | "computer-use" | "custom";
+export const EXERCISE_MECHANISMS = ["cli", "web", "ios", "computer-use", "custom"] as const;
+export type ExerciseMechanism = (typeof EXERCISE_MECHANISMS)[number];
+
+/** Validate a per-call `exerciseMechanism` / `--exercise-mechanism` value. THROWS on anything else
+ *  (a bare flag, an unknown name), so a bad value fails before any backend call. */
+export function parseExerciseMechanism(raw: unknown, label = "exerciseMechanism"): ExerciseMechanism {
+  if (typeof raw === "string" && (EXERCISE_MECHANISMS as readonly string[]).includes(raw)) return raw as ExerciseMechanism;
+  throw new Error(`${label} must be one of: ${EXERCISE_MECHANISMS.join(", ")} (got ${JSON.stringify(raw)})`);
+}
+
 export type DeviationStrictness = "strict" | "moderate" | "free";
 export type GitStrategy = "worktree" | "branch" | "inplace";
 export type PermissionPreset = "auto" | "acceptEdits" | "plan" | "safe-auto" | "default" | "bypass";

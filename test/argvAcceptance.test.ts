@@ -194,3 +194,18 @@ describe("mutation-check — the historical missing-`--brief` bug is REJECTED (a
     expect(acceptArgv(goodArgv, { root: tmp }).accepted).toBe(true);
   });
 });
+
+describe("--exercise-mechanism — accepted by the real parser + validation, an unknown value rejected", () => {
+  it("role run and the eval alias accept every mechanism; a bogus or bare value is rejected pre-model", () => {
+    for (const m of ["cli", "web", "ios", "computer-use", "custom"]) {
+      expectAccepted(["role", "run", "--kind", "generator", "--brief", briefPath, "--exercise-mechanism", m, "--json"], `role run ${m}`);
+      expectAccepted(["eval", tmp, "--contract", contractPath, "--exercise-mechanism", m], `eval ${m}`);
+    }
+    const bogus = acceptArgv(["eval", tmp, "--exercise-mechanism", "android"], { root: tmp });
+    expect(bogus.accepted).toBe(false);
+    expect(bogus.reason).toMatch(/--exercise-mechanism must be one of/);
+    const bare = acceptArgv(["role", "run", "--kind", "evaluator", "--exercise-mechanism"], { root: tmp });
+    expect(bare.accepted).toBe(false);
+    expect(bare.reason).toMatch(/--exercise-mechanism must be one of/);
+  });
+});
