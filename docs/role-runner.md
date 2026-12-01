@@ -1,13 +1,12 @@
-# The role-runner: Sparra's roles in Claude Code
+# The role-runner: Sparra's roles in Claude Code and Antigravity (`agy`)
 
-Driving Sparra **interactively from Claude Code** is a first-class way to use it.
-Instead of handing off to the autonomous `sparra build` loop, *you* run the same
-adversarial, cross-model rigor one step at a time: **contract → generate → cross-model
-evaluate → pivot/accept**, steering between every step, with the holdout wall enforced
-for you. The **role-runner** is the seam that makes this possible, exposing Sparra's
-individual roles (generator, evaluator, contract-generator/evaluator, reviewer) as
-callable units so you drive the loop without reimplementing the engine. (Design + the
-Claude⇄Codex planning session that produced it:
+Driving Sparra **interactively from Claude Code or Antigravity (`agy`)** is a first-class way to use
+it. Instead of handing off to the autonomous `sparra build` loop, *you* run the same adversarial,
+cross-model rigor one step at a time: **contract → generate → cross-model evaluate → pivot/accept**,
+steering between every step, with the holdout wall enforced for you. The **role-runner** is the seam
+that makes this possible, exposing Sparra's individual roles (generator, evaluator,
+contract-generator/evaluator, reviewer) as callable units so you drive the loop without
+reimplementing the engine. (Design + the Claude⇄Codex planning session that produced it:
 [explorations/sparra-in-claude-code.md](explorations/sparra-in-claude-code.md).)
 
 It reuses Sparra's existing `runSession`/`AgentBackend` seam, guards, exerciser, and
@@ -49,9 +48,42 @@ After committing them (on the branch the marketplace resolves, i.e. `main`), run
 plugin update sparra@sparra-skills`) and start a fresh session. For rapid skill-only
 iteration, symlink instead: `ln -s "$PWD/skills/sparra-loop" ~/.claude/skills/sparra-loop`.
 
+## Conducting from agy
+
+Antigravity (`agy`) is a second supported conductor host alongside Claude Code. The agy plugin is
+generated directly from this checkout's `skills/`, `agents/sparra-role.md`, and
+`.claude-plugin/marketplace.json` by `conductors/agy/buildPlugin.ts` (no hand-maintained copy).
+
+One-time, from the Sparra repo:
+
+```bash
+make link         # puts `sparra` + `sparra-run-mcp` on PATH
+make setup-agy    # stages the plugin and runs `agy plugin install`
+```
+
+What `make setup-agy` installs:
+- **Skills:** `sparra` and `sparra-loop` (with the `agy` adapter in `skills/sparra-loop/references/agy.md`).
+- **MCP server (`sparra-run`, exposed as `sparra_sparra-run`):** configured with `"timeoutSeconds": -1`
+  (required because `notifications/progress` does not reset `agy`'s 180s default tool-call timeout).
+  Runs through `conductors/agy/hooks/sparra-run-launcher.mjs`, which queries MCP `roots/list` (with
+  a `PWD` fallback) to pass `--root <workspace>` to `sparra-run-mcp`, since `agy` launches plugin MCP
+  servers with `cwd` set to the plugin folder.
+- **Subagent (`sparra-role`):** `subagent: true`, `tools: [read_file]`, and `mcpServers` mounting
+  `sparra_sparra-run` with `run_role: { eager: true }` (`mcp_sparra_sparra-run_run_role`). The
+  conductor launches independent role-runs concurrently in one turn via `invoke_subagent`, then
+  waits for reactive completion messages without polling.
+- **Safety hooks (`hooks.json` + `hooks/guard.mjs`):** bundles the host-side holdout wall and
+  live-run git guard as `PreToolUse`/`PostToolUse` command hooks (enforced in both the parent and
+  `sparra-role` subagents). See [docs/mods.md](mods.md#antigravity-agy-safety-hooks).
+
+After editing skills, `agents/sparra-role.md`, or hooks, run `make update-agy` and start a fresh
+`agy` session. `make agy-check` validates the generated plugin with `agy plugin validate --strict`
+without installing globally.
+
 > **Removed 2026-11-28:** the Codex and Pi conductor hosts (`.codex-plugin/`, the `sparra-loop`
-> Codex adapter, `conductors/pi/`). Sparra is conducted from Claude Code only. Codex as a role
-> *backend* (building or judging a role, the cross-model seam) is fully supported and unchanged.
+> Codex adapter, `conductors/pi/`). Sparra is conducted from Claude Code and Antigravity (`agy`).
+> Codex as a role *backend* (building or judging a role, the cross-model seam) is fully supported
+> and unchanged.
 
 ## Two surfaces, one runner
 

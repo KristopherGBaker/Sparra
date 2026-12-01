@@ -170,3 +170,50 @@ it loads it, under `.claude-plugin/types/` (gitignored). Gotchas seen on this bu
   `{ turnId }`), and a deny reaches `$.tool.call` either as `{ deny }` or as an errored result.
 
 Mutation-test every guard test: break the check and confirm a test fails.
+
+## Antigravity (`agy`) safety hooks
+
+Antigravity does not run Claude Code's function-hook mods (`{ "modules": ["./register.tsx"] }`).
+Instead, `make setup-agy` bundles `PreToolUse` and `PostToolUse` command hooks
+([`conductors/agy/hooks/guard.mjs`](../conductors/agy/hooks/guard.mjs)) directly in the generated
+`sparra` plugin. `agy` runs plugin `PreToolUse` hooks in **both** the parent conductor and its
+`sparra-role` subagents.
+
+### Ported (safety-critical)
+
+- **Host-side holdout wall** (from `sparra-loop-guard`):
+  - Denies `read_file` / `view_file` / `edit_file` / `replace_file_content` /
+    `multi_replace_file_content` targeting `HOLDOUT.md`, `HOLDOUT.frozen.md`, or
+    `traces/role-run-evaluator-*` (both lexical paths and resolved symlinks). `write_file` /
+    `write_to_file` stays allowed for authoring a holdout (still denied into evaluator traces), and
+    redacted verdicts under `.sparra/verdicts/` stay readable.
+  - Denies `grep_search` / `find_by_name` / `list_dir` rooted at or matching holdout files or
+    evaluator trace dirs, and `grep_search` directly on `.sparra/` or `.sparra/frozen/`.
+  - Best-effort shell check on `run_command` (same `stripHoldoutArgs` / `stripHeredocs` /
+    `stripCommitMessages` / unquote / `.sparra` sweep / evaluator-trace rules as
+    `sparra-loop-guard`).
+  - MCP check on both lazy (`call_mcp_tool`) and eager (`mcp_*`) invocations: allows `run_role`
+    with `roleKind: "evaluator"` to pass `holdoutPath`, denies `holdoutPath` on non-evaluator roles,
+    denies holdout/evaluator-trace paths in non-holdout `run_role` arguments, and denies holdout or
+    evaluator-trace mentions in any other MCP tool's arguments.
+- **Live-run git guard** (from `sparra-loop-discipline`):
+  - Always denies `git checkout --ours/--theirs` and switching a linked worktree to `main`/`master`.
+  - Tracks live runs via per-workspace active-run markers (`PreToolUse` on `run_role` or CLI
+    `sparra role run`/`eval`, cleared in `PostToolUse`, with a 30-minute stale TTL) plus
+    `.sparra/state.json` mtime within 2 minutes.
+  - While live, denies `git reset --hard`, file `checkout`, `restore` (without `--staged`),
+    `clean -f`, and destructive `stash`.
+
+### Skipped on `agy` (optional UI / stateful conveniences)
+
+`agy` command hooks are stateless per invocation and cannot render custom TUI chrome, register
+slash commands, or attach non-destructive advisory notes on `PostToolUse`. The following Claude Code
+mod conveniences were intentionally skipped:
+
+- `sparra-loop-guard`: above-prompt live role-run band, `/sparra-guard` (`wall off`/`clear`),
+  toast/status-bar independence alarm (the runner still sets `sameModelGrade: true` / `fallbackFrom`
+  on the `run_role` envelope and `sparra-loop` enforces it in workflow rules).
+- `sparra-loop-discipline`: stateful under-scheduling tripwire and `/sparra-units`, live-run
+  advisory notes on `git commit`/`merge`/`push`, and brief/contract lint notes on write/edit.
+- `sparra-loop-companion`: `/loop-board`, `/loop-resume`, session-start loop context injection,
+  stale-MCP toast, push notification, and post-merge checklist.

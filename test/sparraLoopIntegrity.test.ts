@@ -34,11 +34,13 @@ describe("sparra-loop skill and plugin manifest integrity", () => {
 
     const linkedReferences = [...skill.matchAll(/\]\(references\/(.+?\.md)\)/g)].map((m) => m[1]!);
     const phaseOneReferences = [
-      "interactive-build.md", "loop-core.md", "role-result.md", "recovery.md", "scheduling.md", "claude-code.md", "loop-plan.md",
+      "interactive-build.md", "loop-core.md", "role-result.md", "recovery.md", "scheduling.md", "claude-code.md", "agy.md", "loop-plan.md",
     ];
     for (const file of [...new Set([...linkedReferences, ...phaseOneReferences])]) {
       expect(fs.existsSync(path.join(skillDir, "references", file)), file).toBe(true);
     }
+    expect(linkedReferences).toContain("claude-code.md");
+    expect(linkedReferences).toContain("agy.md");
 
     const evals = [
       "config-less-codex-eval.md", "cross-model-and-reverse.md", "collapsed-independence.md",
@@ -63,13 +65,26 @@ describe("sparra-loop skill and plugin manifest integrity", () => {
       for (const m of hooks.modules) expect(fs.existsSync(path.resolve(dir, "hooks", m)), `${mod.source} ${m}`).toBe(true);
     }
 
-    // Claude Code is the only conductor host: the references are exactly the shared ones plus the
-    // Claude Code adapter (no other host adapter), and Claude-specific tool names stay in that adapter.
+    // Claude Code and Antigravity (agy) are the two conductor hosts: shared references and SKILL.md
+    // stay host-neutral, while host-specific tool names live only in their respective adapters.
     const referencesDir = path.join(skillDir, "references");
     const references = fs.readdirSync(referencesDir).filter((file) => file.endsWith(".md"));
     expect([...references].sort()).toEqual([...phaseOneReferences].sort());
+    expect(skill, "SKILL.md stays free of Claude-only tool names").not.toMatch(
+      /run_in_background|\bTask\b|\bAgent\b|SendMessage|mcp__sparra-run__run_role/
+    );
+    expect(skill, "SKILL.md stays free of agy-only tool names").not.toMatch(
+      /invoke_subagent|manage_subagents|call_mcp_tool|mcp_sparra_sparra-run_run_role/
+    );
     for (const file of references.filter((file) => file !== "claude-code.md")) {
-      expect(fs.readFileSync(path.join(referencesDir, file), "utf8"), file).not.toMatch(/run_in_background|\bTask\b/);
+      expect(fs.readFileSync(path.join(referencesDir, file), "utf8"), file).not.toMatch(
+        /run_in_background|\bTask\b|\bAgent\b|SendMessage|mcp__sparra-run__run_role/
+      );
+    }
+    for (const file of references.filter((file) => file !== "agy.md")) {
+      expect(fs.readFileSync(path.join(referencesDir, file), "utf8"), file).not.toMatch(
+        /invoke_subagent|manage_subagents|call_mcp_tool|mcp_sparra_sparra-run_run_role/
+      );
     }
   });
 

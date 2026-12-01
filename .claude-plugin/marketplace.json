@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Skills for driving and debugging Sparra \u2014 the autonomous build harness.",
-    "version": "2026.11.30.2"
+    "version": "2026.12.02.1"
   },
   "plugins": [
     {

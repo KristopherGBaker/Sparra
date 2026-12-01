@@ -7,10 +7,11 @@ Start every conductor reply with this exact tracker shape:
 
 Compute all runnable stages before launching anything. Refill capacity as completions arrive.
 
-In Claude Code, **launch every runnable role in ONE message** as background `sparra-role` workers;
-see [claude-code.md](claude-code.md). A role that is not yet runnable (its unit is mid-stage, or the
-safety matrix below forbids it) is queued, never dropped, and launched as soon as it becomes
-runnable. Fall back to sequential execution only when concurrency is unavailable.
+**Launch every runnable role in ONE turn** as concurrent background `sparra-role` workers; see your
+host adapter ([claude-code.md](claude-code.md) or [agy.md](agy.md)). A role that is not yet
+runnable (its unit is mid-stage, or the safety matrix below forbids it) is queued, never dropped,
+and launched as soon as it becomes runnable. Fall back to sequential execution only when concurrency
+is unavailable.
 
 ## Safety matrix
 

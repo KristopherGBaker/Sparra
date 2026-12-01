@@ -5,8 +5,8 @@ BRIDGE_LABEL := com.sparra.bridge
 BRIDGE_PLIST := $(HOME)/Library/LaunchAgents/$(BRIDGE_LABEL).plist
 
 .DEFAULT_GOAL := help
-.PHONY: help link setup-claude \
-	update-plugin install-mods mods-check \
+.PHONY: help link setup-claude setup-agy \
+	update-plugin update-agy install-mods mods-check agy-check \
 	bridge-install bridge-update bridge-remove bridge-status bridge-logs bridge-token \
 	typecheck test check version bump-version
 
@@ -27,6 +27,12 @@ setup-claude: ## One-time Claude Code setup: sparra-run MCP + marketplace + plug
 	claude plugin install $(PLUGIN)
 	@echo "✓ Claude Code ready — open a project and type /sparra-loop."
 
+setup-agy: ## One-time Antigravity (agy) setup: build + install the sparra plugin (/sparra-loop, MCP, hooks)
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	./node_modules/.bin/tsx conductors/agy/buildPlugin.ts --out "$$tmp/sparra" && \
+	agy plugin install "$$tmp/sparra"
+	@echo "✓ Antigravity (agy) ready — open a project and run /sparra-loop."
+
 # ── Plugin refresh (after content changes) ─────────────────────────────────────────────
 
 ## Re-snapshot the installed Sparra plugin (skill + agents) from the COMMITTED repo,
@@ -37,6 +43,12 @@ update-plugin: ## Refresh the installed sparra plugin/skills from the repo's com
 	claude plugin update $(PLUGIN)
 	@echo "↻ Re-snapshotted. Start a FRESH Claude Code session to load the changes."
 
+update-agy: ## Rebuild and reinstall the Antigravity (agy) sparra plugin from this checkout
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	./node_modules/.bin/tsx conductors/agy/buildPlugin.ts --out "$$tmp/sparra" && \
+	agy plugin install "$$tmp/sparra"
+	@echo "↻ Reinstalled. Start a FRESH agy session to load the changes."
+
 MODS := sparra-loop-guard sparra-loop-discipline sparra-loop-companion
 
 install-mods: ## Install the optional Claude Code mods (mods/) from this checkout's marketplace
@@ -46,6 +58,11 @@ install-mods: ## Install the optional Claude Code mods (mods/) from this checkou
 
 mods-check: ## Validate + test every Claude Code mod (needs the claude CLI; not part of npm test)
 	@for m in $(MODS); do claude plugin validate mods/$$m && claude plugin test mods/$$m || exit 1; done
+
+agy-check: ## Stage the Antigravity (agy) plugin to a temp dir and run `agy plugin validate --strict`
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	./node_modules/.bin/tsx conductors/agy/buildPlugin.ts --out "$$tmp/sparra" && \
+	agy plugin validate --strict "$$tmp/sparra"
 
 # ── HTTP bridge launchd service (macOS LaunchAgent) ────────────────────────────────────
 

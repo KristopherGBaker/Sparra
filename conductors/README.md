@@ -5,10 +5,11 @@ loop (contract → generate → cross-model evaluate → decide) from the outsid
 **backend** (`src/sdk/backends/*`), which is a model that *plays a role*; a conductor is the host
 that *orchestrates the roles*.
 
-The loop is conducted from **Claude Code** via the `sparra-loop` skill (the headless `sparra conduct`
-was removed 2026-11-28; `sparra build` is the autonomous engine). Codex stays a fully supported role
-*backend*: any role can run on it, whoever conducts. `conductors/` holds the host-agnostic core and
-the **HTTP bridge**, a remote transport over that core.
+The loop is conducted from **Claude Code** or **Antigravity (`agy`)** via the `sparra-loop` skill
+(the headless `sparra conduct` was removed 2026-11-28; `sparra build` is the autonomous engine).
+Codex stays a fully supported role *backend*: any role can run on it, whoever conducts.
+`conductors/` holds the host-agnostic core, the **Antigravity (`agy`) plugin generator + safety
+hooks**, and the **HTTP bridge**, a remote transport over that core.
 
 > **Removed 2026-11-27:** the programmatic loop that used to live here — `conductors/core/loop.ts`
 > (`runBuildCycle`), `contract.ts` (`negotiateContract`/`runUnit`) and `scheduler.ts`
@@ -59,6 +60,15 @@ re-introduce raw role output, full verdicts, or evaluator traces into its contex
 holdout guard, the process boundary via a stub `sparra`, the bounded pump and pool (peak==bound, no
 cross-talk). No live model/network. `npm run typecheck && npm test` must stay green (`npm test`
 includes every `conductors/**/*.test.ts`).
+
+## `conductors/agy` — Antigravity (`agy`) conductor host
+
+Generates a self-contained Antigravity (`agy`) plugin from the repo's single sources of truth
+(`skills/sparra`, `skills/sparra-loop`, `agents/sparra-role.md`, `.claude-plugin/marketplace.json`),
+wiring `sparra-run-mcp` with `timeoutSeconds: -1` via an MCP `roots/list` workspace launcher plus
+`PreToolUse`/`PostToolUse` holdout-wall and live-run git guard hooks. Install with `make setup-agy`,
+refresh with `make update-agy`, and validate with `make agy-check`. See
+[`conductors/agy/README.md`](agy/README.md) and [`docs/role-runner.md`](../docs/role-runner.md#conducting-from-agy).
 
 ## `conductors/http` — the HTTP bridge (remote conductor host)
 

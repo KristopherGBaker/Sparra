@@ -44,11 +44,15 @@ If `sparra` isn't on PATH, run via `node "$SPARRA_REPO/bin/sparra.mjs"`.
 
 ## Installing the interactive conductor
 
-Sparra is conducted from Claude Code. Run `npm install && npm link` in the Sparra checkout
-(`make link`); the link exposes the `sparra` and `sparra-run-mcp` package bins on `PATH`.
+Sparra is conducted from **Claude Code** or **Antigravity (`agy`)**. Run `npm install && npm link`
+in the Sparra checkout (`make link`); the link exposes the `sparra` and `sparra-run-mcp` package
+bins on `PATH`.
 
 - **Claude Code:** `make setup-claude` — registers `sparra-run-mcp`, adds the repo marketplace,
   installs `sparra@sparra-skills`; then invoke `/sparra-loop` in the target project.
+- **Antigravity (`agy`):** `make setup-agy` — generates and installs the `sparra` agy plugin
+  (skills, `sparra-run` MCP server with `timeoutSeconds: -1`, `sparra-role` subagent, and
+  `PreToolUse` holdout + live-run git hooks); refresh after edits with `make update-agy`.
 - **Remote (HTTP bridge):** trigger `sparra` phases/role-runs on another Mac over Tailscale via
   `conductors/http` (Bearer token, path allowlist, holdout wall preserved) — see `docs/http-bridge.md`.
 

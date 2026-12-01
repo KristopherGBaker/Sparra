@@ -1,17 +1,19 @@
 ---
 name: sparra-loop
 description: >-
-  Run Sparra's adversarial build loop from Claude Code: set up per-role
-  backends/models, decide who builds versus judges, and drive contract → generate →
-  cross-model evaluate → decide with the holdout wall enforced by `run_role` or
-  `sparra role run`. Use for one-off evaluation, a cross-model second opinion, or
-  grading an artifact against a contract and optional holdout.
+  Run Sparra's adversarial build loop from Claude Code or Antigravity (agy): set
+  up per-role backends/models, decide who builds versus judges, and drive
+  contract → generate → cross-model evaluate → decide with the holdout wall
+  enforced by `run_role` or `sparra role run`. Use for one-off evaluation, a
+  cross-model second opinion, or grading an artifact against a contract and
+  optional holdout.
 ---
 
 # sparra-loop — interactive conductor
 
-You are the conductor, running in Claude Code; rigor and isolation live in Sparra's runner. Each
-role runs on its configured Claude, Codex, or other backend, independent of the conductor.
+You are the conductor, running in Claude Code or Antigravity (`agy`); rigor and isolation live in
+Sparra's runner. Each role runs on its configured Claude, Codex, or other backend, independent of
+the conductor.
 
 ## One safety rule
 
@@ -38,11 +40,13 @@ returned `verdictPath`, not raw role output.
   `loop: { id, unit }` on every `run_role`, and append the `sparra loop trailer` line to each
   unit's commit so `sparra trace` can follow it.
 
-## Claude Code
+## Conductor host
 
-Claude Code is the conductor host. After the shared references above, read
-[claude-code.md](references/claude-code.md) for how to delegate role calls to the `sparra-role`
-worker and launch them in the background.
+After the shared references above, read the adapter for your host for how to delegate role calls to
+the `sparra-role` worker and run independent roles concurrently:
+
+- **Claude Code:** [claude-code.md](references/claude-code.md)
+- **Antigravity (`agy`):** [agy.md](references/agy.md)
 
 ## First-run setup
 

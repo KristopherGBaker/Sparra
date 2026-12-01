@@ -36,22 +36,23 @@ From a clone of this repo:
 ```bash
 npm install && npm link       # puts `sparra` and `sparra-run-mcp` on your PATH
 make setup-claude             # registers the run_role MCP tool and the plugin with Claude Code
+make setup-agy                # or installs the generated Sparra plugin in Antigravity (agy)
 ```
 
 Codex roles also need the `codex` CLI, logged in. `make help` lists the other targets, including
 `install-mods` for the optional Claude Code [mods](docs/mods.md) that back the loop's rules with
-code.
+code (`setup-agy` bundles the safety hooks automatically).
 
 ## Use it
 
 There are three ways in, from most hands-on to fully unattended.
 
-**1. Drive the loop from Claude Code (recommended).** Open Claude Code in your project and type
-`/sparra-loop`. Your agent conducts: it writes the brief and contract and launches each role through
-Sparra's runner. The runner enforces the holdout wall and returns only the redacted verdict. You
-accept, iterate or pivot. Each loop keeps its plan and a runner-written ledger of its role-runs in
-`.sparra/loop/<loop-id>/`, and each unit's commit carries a trailer that `sparra trace` follows back
-to them. → [docs/role-runner.md](docs/role-runner.md)
+**1. Drive the loop from Claude Code or Antigravity (`agy`) (recommended).** Open Claude Code or
+`agy` in your project and invoke `/sparra-loop`. Your agent conducts: it writes the brief and
+contract and launches each role through Sparra's runner. The runner enforces the holdout wall and
+returns only the redacted verdict. You accept, iterate or pivot. Each loop keeps its plan and a
+runner-written ledger of its role-runs in `.sparra/loop/<loop-id>/`, and each unit's commit carries
+a trailer that `sparra trace` follows back to them. → [docs/role-runner.md](docs/role-runner.md)
 
 **2. Get a second opinion.** Grade any work-in-progress tree against a contract, with no setup:
 
@@ -107,7 +108,7 @@ wall. → [docs/http-bridge.md](docs/http-bridge.md)
 | [Backends](docs/backends.md) | Claude and Codex, per-role models, OpenAI-compatible endpoints, skills |
 | [Configuration](docs/configuration.md) | every setting and the `.sparra/` layout |
 | [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen or Tuist |
-| [Mods](docs/mods.md) | optional Claude Code mods for `/sparra-loop` hosts |
+| [Mods](docs/mods.md) | optional Claude Code mods and Antigravity (`agy`) safety hooks for `/sparra-loop` hosts |
 | [HTTP bridge](docs/http-bridge.md) | remote phases and role-runs |
 
 ## Requirements
