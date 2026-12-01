@@ -125,9 +125,11 @@ now lives in **[subskills/configure.md](subskills/configure.md)**; the complete
 knob list is also in `docs/configuration.md`. The few that matter most:
 
 - **`roles.<role>: { backend?, model, effort?, sandbox? }`** — `backend` defaults to `claude`;
-  set `codex` to run that role on Codex. `roles.generatorLocal` + item `gen: "local"` hybrid-routes
-  trivial items to a local model. Roles: orienter, planner, decomposer, prototyper,
-  contractGenerator, contractEvaluator, generator, evaluator, evaluatorSecond, reviewer, reflector.
+  set `codex` (OpenAI Codex) or `agy` (Antigravity CLI — Gemini models like `gemini-4-neon-high`
+  on your `agy` subscription; see `agy models`) to run that role on another family. `roles.generatorLocal`
+  + item `gen: "local"` hybrid-routes trivial items to a local model. Roles: orienter, planner,
+  decomposer, prototyper, contractGenerator, contractEvaluator, generator, evaluator,
+  evaluatorSecond, reviewer, reflector.
 - **`build.maxBudgetUsdPerItem` / `maxTokensPerItem`** — per-item spend caps;
   crossing halts the item `BUDGET_EXCEEDED`, and the build proceeds unless a run cap also tripped
   (`0` = no cap). `maxTokensPerItem` is the only bound when cost reports `$0`/unknown (the old

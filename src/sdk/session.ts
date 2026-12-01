@@ -3,6 +3,7 @@ import path from "node:path";
 import { getBackend } from "./backend.ts";
 import "./backends/claude.ts"; // side-effect: registers the "claude" backend
 import "./backends/codex.ts"; // side-effect: registers the "codex" backend (SDK loaded lazily)
+import "./backends/agy.ts"; // side-effect: registers the "agy" backend (Antigravity CLI subprocess)
 import type { AgentRequest, AgentResult, SessionEvent } from "./backend.ts";
 import { ensureScratch, isOwnedScratch, releaseScratch, SCRATCH_DIR_ENV, SCRATCH_SUBDIRS } from "../util/scratch.ts";
 import { makeGuardHook, mergeHooks } from "./hooks.ts";

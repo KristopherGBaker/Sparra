@@ -445,7 +445,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
         ),
       workspace: z.string().optional().describe("Working dir / artifact dir (default: project root)."),
       holdoutPath: z.string().optional().describe("Holdout file PATH (evaluator-only). Contents are never returned."),
-      backend: z.string().optional().describe("Backend override: claude | codex | … (default: the role's config)."),
+      backend: z.string().optional().describe("Backend override: claude | codex | agy | … (default: the role's config)."),
       model: z.string().optional().describe("Model override."),
       effort: z
         .enum(["low", "medium", "high", "xhigh", "max"])

@@ -78,8 +78,8 @@ sparra resume                    # continue any phase from disk
 
 - **The evaluator runs your code.** It builds, launches and exercises the artifact (CLI, web, or the
   iOS Simulator with screenshots) and grades on evidence. → [build loop](docs/build-loop.md)
-- **Cross-model judging.** Pick the backend (Claude or Codex) and model per role, so one model
-  family builds while another judges. → [backends](docs/backends.md)
+- **Cross-model judging.** Pick the backend (Claude, Codex, or Antigravity `agy` for Gemini models)
+  and model per role, so one model family builds while another judges. → [backends](docs/backends.md)
 - **Holdout wall.** Evaluator-only checks are passed by path and redacted from everything the
   builder sees. → [role-runner](docs/role-runner.md#what-the-runner-enforces-the-holdout-wall)
 - **Keeps the best round.** Each graded round is snapshotted, so a failed item ends with its best
@@ -115,7 +115,8 @@ wall. → [docs/http-bridge.md](docs/http-bridge.md)
 
 - **Node 20+** to run Sparra; **22.12+** to run its tests (vitest 5).
 - At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
-  or a logged-in **Codex CLI** (its SDK installs with `npm install`).
+  a logged-in **Codex CLI** (its SDK installs with `npm install`), or a logged-in **Antigravity
+  (`agy`) CLI** (for Gemini models on your `agy` subscription).
 - Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` or `tuist` for iOS/macOS exercising.
 
 There's no build step: the bins run the TypeScript directly through `tsx`, so a `git pull` takes

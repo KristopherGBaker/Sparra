@@ -1,24 +1,24 @@
-# Agent backends (Claude · Codex · …)
+# Agent backends (Claude · Codex · Antigravity `agy` · …)
 
 Every model-driven step goes through a pluggable **`AgentBackend`** (`src/sdk/backend.ts`), so the orchestration loop is independent of which coding agent runs a task. `src/sdk/session.ts` is the single choke point: `runSession(req)` → `getBackend(req.backend).runTask(req)`.
 
-Two backends ship today:
+Three backends ship today:
 
-| | **`claude`** (default) | **`codex`** |
-|---|---|---|
-| SDK | `@anthropic-ai/claude-agent-sdk` | `@openai/codex-sdk` (optional peer dep, lazy-loaded) |
-| Sessions / resume | ✓ | ✓ (threads) |
-| Streaming + usage | ✓ | ✓ |
-| Structured output (`outputSchema`) | **native** `Options.outputFormat` (`json_schema`) → `structured_output` | **native** `TurnOptions.outputSchema` |
-| Tool-call hooks | ✓ (Pre/PostToolUse) | — |
-| External MCP tools (`mcp`) | ✓ | ✓ |
-| In-process MCP host (`inProcessMcp`) | ✓ (hosts `createSdkMcpServer` — the exerciser) | — (no `ThreadOptions.mcpServers`) |
-| Sandbox | — (hooks + permission mode) | **native OS sandbox** |
-| Skills | native (scoped local plugin) | `SKILL.md` inlined into input |
-| Env injection | `Options.env` | `CodexOptions.env` |
-| Cost | USD + tokens | tokens |
+| | **`claude`** (default) | **`codex`** | **`agy`** |
+|---|---|---|---|
+| Transport / SDK | `@anthropic-ai/claude-agent-sdk` | `@openai/codex-sdk` (optional peer dep, lazy-loaded) | `agy` CLI (`--input-format stream-json --output-format stream-json`) |
+| Sessions / resume | ✓ | ✓ (threads) | ✓ (`--resume <conversation_id>`) |
+| Streaming + usage | ✓ | ✓ | ✓ (NDJSON `init` / `step_update` / `result`) |
+| Structured output (`outputSchema`) | **native** `Options.outputFormat` (`json_schema`) → `structured_output` | **native** `TurnOptions.outputSchema` | **native** `--json-schema` → `result.structured_output` |
+| Tool-call hooks | ✓ (Pre/PostToolUse) | — | — (`--settings` `permissions.deny` blocks ambient `mcp(*)` and read-only writes) |
+| External MCP tools (`mcp`) | ✓ | ✓ | ✓ (denied per-session via `mcp(*)` for role isolation) |
+| In-process MCP host (`inProcessMcp`) | ✓ (hosts `createSdkMcpServer` — the exerciser) | — (no `ThreadOptions.mcpServers`) | — (CLI subprocess) |
+| Sandbox | — (hooks + permission mode) | **native OS sandbox** | **native `--sandbox`** + `--settings` `permissions.deny` |
+| Skills | native (scoped local plugin) | `SKILL.md` inlined into input | `SKILL.md` inlined into input |
+| Env injection | `Options.env` | `CodexOptions.env` | child process `env` |
+| Cost | USD + tokens (cumulative on resume) | tokens (per-turn) | tokens (cumulative on resume) |
 
-The Codex SDK is an **optional dependency**: `npm install` installs it (skip it with `--omit=optional`); a Codex role also needs the `codex` CLI on PATH (auth comes from `~/.codex`). Absent, the backend no-ops with a clear message; the rest of the harness runs fine.
+The Codex SDK is an **optional dependency**: `npm install` installs it (skip it with `--omit=optional`); a Codex role also needs the `codex` CLI on PATH (auth comes from `~/.codex`). The **`agy`** backend runs the unmodified `agy` CLI on PATH using your existing Antigravity login/subscription (`agy models` lists available Gemini and Claude models, e.g. `gemini-4-neon-high`, `gemini-4-carbon-high`). Because `agy` reports tokens rather than USD (`cost: "tokens"`), cap `agy` roles with `build.maxTokensPerItem` (just like Codex). Absent, either CLI fails cleanly with a remediation hint; the rest of the harness runs fine.
 
 ## Per-role backend
 Pick the backend **per role** in `config.yaml`. Each role is `{ backend?, model, effort?, baseUrl?, apiKey?, skills?, sandbox?, fallback?, escalation? }` (backend defaults to `claude`; `baseUrl` targets an OpenAI-compatible endpoint (OpenRouter or local) — see [OpenAI-compatible endpoints](#openai-compatible-endpoints-openrouter-lm-studio-ollama); `fallback` is a limit-triggered backup RoleConfig and `escalation` a quality-triggered stronger one for generator roles — see [configuration](configuration.md#notes-on-a-few-knobs)):

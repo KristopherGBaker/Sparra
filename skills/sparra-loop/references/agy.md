@@ -6,7 +6,8 @@ read-only `read_file` plus the plugin's `sparra-run` MCP server (`mcp_sparra_spa
 eagerly, or `call_mcp_tool` with `ServerName: "sparra_sparra-run"`, `ToolName: "run_role"`). The
 plugin configures `"timeoutSeconds": -1` on `sparra-run` because `notifications/progress` does not
 reset `agy`'s 180s default tool-call timeout, and resolves the project root via MCP `roots/list`.
-The configured role backend (Claude or Codex) does not change merely because `agy` conducts it.
+The configured role backend (`claude`, `codex`, or `agy` for Gemini models via `agy models`) does
+not change merely because `agy` conducts it.
 
 For each scheduler turn, **launch every runnable role in ONE turn** with parallel `invoke_subagent`
 calls; only then do conductor-local work, and stop calling tools to wait for completion notices.

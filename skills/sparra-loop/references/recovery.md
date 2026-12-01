@@ -7,8 +7,8 @@ Classify from the canonical summary before changing the artifact:
 - `authFailure` (with `limitHit.kind: "auth"`): the named backend's login expired or is missing.
   The runner did NOT fall back, and you shouldn't either — another model would only hide it. Stop,
   tell the human the `authFailure.hint` (Codex: `codex logout && codex login`; Claude:
-  re-authenticate Claude Code or check `ANTHROPIC_API_KEY`), and re-run the same call once the login
-  is fixed. Not behavioral FAIL feedback.
+  re-authenticate Claude Code or check `ANTHROPIC_API_KEY`; `agy`: run `agy` to re-authenticate),
+  and re-run the same call once the login is fixed. Not behavioral FAIL feedback.
 - Evaluator stopped with no verdict and artifact unchanged: skip regeneration and rerun only the
   evaluator.
 - Evaluator stopped with no verdict after landed or ambiguous generator changes: resume the

@@ -69,6 +69,8 @@ export function authRemediationHint(backend: string): string {
   if (backend === "codex") return "the Codex login has expired or is missing: run `codex logout && codex login`, then re-run";
   if (backend === "claude")
     return "the Claude login has expired or is missing: re-authenticate Claude Code (`claude` then `/login`) or check `ANTHROPIC_API_KEY`, then re-run";
+  if (backend === "agy")
+    return "the Antigravity (agy) login has expired or is missing: run `agy` to re-authenticate, then re-run";
   return `the ${backend} backend rejected its credentials: re-authenticate it, then re-run`;
 }
 
