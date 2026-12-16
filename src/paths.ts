@@ -259,6 +259,20 @@ export class Paths {
   roleRunCritiqueFile(roleKind: string, token: string) {
     return path.join(this.critiques, `role-run-${roleKind}-${token}.critique.md`);
   }
+  /** Runner-owned HARNESS EVIDENCE bundles (`src/build/evidence.ts`): the gates the harness ran once
+   *  in the graded workspace, as JSON. Holdout-free (contract + config commands only). */
+  get evidence() {
+    return path.join(this.dir, "evidence");
+  }
+  /** A build-loop evaluator round's bundle; run-scoped like {@link verdictFile}. */
+  evidenceFile(itemId: string, round: number, runId?: string) {
+    const file = `${itemId}.r${round}.evidence.json`;
+    return runId ? containedJoin(this.evidence, runId, file) : containedJoin(this.evidence, file);
+  }
+  /** An interactive evaluator role-run's bundle, named by the same unique token as its verdict file. */
+  roleRunEvidenceFile(roleKind: string, token: string) {
+    return containedJoin(this.evidence, `role-run-${roleKind}-${token}.evidence.json`);
+  }
   reviewFile(itemId: string, round: number) {
     return containedJoin(this.reviews, `${itemId}.r${round}.review.md`);
   }
@@ -277,6 +291,7 @@ export class Paths {
       ensureDir(this.briefs),
       ensureDir(this.verdicts),
       ensureDir(this.critiques),
+      ensureDir(this.evidence),
       ensureDir(this.reviews),
       ensureDir(this.proposals),
       ensureDir(this.prompts),

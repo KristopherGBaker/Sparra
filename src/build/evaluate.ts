@@ -35,6 +35,7 @@ import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutCon
 import type { RoleConfig, SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
+import { prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
 
 export interface EvalOutput {
   verdict: Verdict;
@@ -44,6 +45,9 @@ export interface EvalOutput {
   limitHit?: LimitHit;
   costUsd: number;
   tokens: number;
+  /** `harnessEvidence` rounds only: the persisted runner-owned evidence bundle (JSON under
+   *  `.sparra/evidence/`). Absent when the opt-in is off or the write failed. */
+  evidencePath?: string;
 }
 
 /** Normalize the rubric weights and compute the weighted total ourselves (don't trust model arithmetic). */
@@ -197,6 +201,12 @@ export async function evaluateItem(args: {
    *  Normally supplied by the build loop from the durable verdict channel; when omitted, evaluateItem
    *  reads them itself from disk (`readPriorRetirements`, resume-safe). */
   priorRetirements?: RetiredHoldout[];
+  /** INTERNAL opt-in (no config knob yet): the runner runs the contract's verify commands (+ the
+   *  existing-suite command) ONCE in `workspaceDir` before the session and injects the runner-owned
+   *  `[HARNESS EVIDENCE]` block. Unset → today's behavior, byte-for-byte. */
+  harnessEvidence?: boolean;
+  /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
+  harnessEvidenceDeps?: Partial<EvidenceDeps>;
 }): Promise<EvalOutput> {
   const { ctx, item, contractText, workspaceDir, round } = args;
   const role = args.role ?? ctx.config.roles.evaluator;
@@ -265,6 +275,14 @@ export async function evaluateItem(args: {
     workspaceDir,
   });
 
+  // Harness evidence (opt-in): run the gates ONCE before the integrity snapshot and the session, so
+  // their caches/writes are part of the snapshot baseline and never attributed to the evaluator.
+  const evidence = args.harnessEvidence
+    ? await prepareHarnessEvidence(ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps)
+    : undefined;
+  const evidenceBlock = evidence ? `${evidence.block}\n` : "";
+  const evidencePath = evidence?.evidencePath;
+
   const task = `Adversarially evaluate work item ${item.id}: ${item.title} (round ${round}).
 
 The artifact is in: ${workspaceDir}
@@ -273,7 +291,7 @@ AGREED CONTRACT (grade against THIS, not the plan prose):
 ---
 ${contractText}
 ---
-${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real, check every assertion with evidence, score the rubric, and emit the JSON verdict exactly as specified in your instructions.`;
+${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the artifact for real, check every assertion with evidence, score the rubric, and emit the JSON verdict exactly as specified in your instructions.`;
 
   info(`Evaluating ${item.id} (round ${round}) with ${role.model} — exercising via ${ctx.config.exercise.mechanism}…`);
   // Snapshot the artifact surface before an exercise that may write (Codex workspace-write); the
@@ -395,6 +413,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
       limitHit: res.limitHit,
       costUsd,
       tokens,
+      ...(evidencePath ? { evidencePath } : {}),
     };
   }
 
@@ -629,11 +648,11 @@ ${holdout}${retirement}${memory}${capabilityNotes}Exercise the artifact for real
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
   await writeText(
     ctx.paths.verdictFile(item.id, round, args.runId),
-    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
   );
 
   if (verdict.verdict === "pass") ok(`${item.id} PASSED round ${round} (${verdict.weightedTotal}).`);
   else warn(`${item.id} FAILED round ${round} (${verdict.weightedTotal}); ${verdict.blocking.length} blocking issue(s).`);
 
-  return { verdict, raw: safeRaw, sessionId: res.sessionId, limitHit: res.limitHit, costUsd, tokens };
+  return { verdict, raw: safeRaw, sessionId: res.sessionId, limitHit: res.limitHit, costUsd, tokens, ...(evidencePath ? { evidencePath } : {}) };
 }

@@ -5,6 +5,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { unitWorktreeWipGap, unitWorktreeWipWarning } from "../src/build/unitWorktree.ts";
 import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind } from "../src/build/roleRun.ts";
+import { runRoleInTempWorktree } from "../src/build/roleRun.ts";
+import type { EvidenceDeps } from "../src/build/evidence.ts";
 import { branchExists, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
 import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
@@ -4510,6 +4512,275 @@ describe("runRole — per-run cost on a resumed session (sessionCostUsd)", () =>
     expect(r.costUsd).toBeCloseTo(2.3, 6); // was 4.3: the cumulative re-ask figure double-counted the run
     expect(r.tokens).toBe(120);
     expect(r.sessionCostUsd).toBeUndefined(); // not a caller resume
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — harness evidence (internal opt-in)", () => {
+  const SENTINEL = "HOLDOUT_EVIDENCE_SENTINEL";
+  const EVIDENCE_CONTRACT = "## Item\nx\n\n## I will verify by\n- `npm test` → exit 0\n- `rm -rf x`\n\n## Assertions\n1. y\n";
+
+  /** A fake evidence runner + git/clock seams; `log` records the call order shared with the session. */
+  function evidenceDeps(log: string[], onRun?: () => void) {
+    const calls: { workspace: string; command: string }[] = [];
+    const deps: Partial<EvidenceDeps> = {
+      runCommandFn: async (workspace, command) => {
+        calls.push({ workspace, command });
+        log.push("evidence");
+        onRun?.();
+        return { ran: true, command, exitCode: 1, stdout: "1 failed", stderr: "", timedOut: false };
+      },
+      headFn: () => "abc1234",
+      dirtyFn: () => false,
+      nowFn: () => 0,
+    };
+    return { calls, deps };
+  }
+
+  function loggingSession(log: string[], resultText = EVAL_JSON) {
+    const rec = recorder(resultText);
+    const fn = async (p: RunSessionParams) => {
+      log.push("session");
+      return rec.fn(p);
+    };
+    return { calls: rec.calls, fn };
+  }
+
+  const evidenceFiles = (ctx: Ctx) => (fs.existsSync(ctx.paths.evidence) ? fs.readdirSync(ctx.paths.evidence) : []);
+  const noProvision = () => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] });
+
+  it("ON: the block is in the task, the runner ran before the session, and the JSON/result/verdict/payload agree on the path", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.appendFileSync(ctx.paths.holdout, `- \`npm run ${SENTINEL}\`\n`);
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const session = loggingSession(log);
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, runSessionFn: session.fn,
+      integrityDeps: cleanIntegrityDeps, harnessEvidence: true, harnessEvidenceDeps: ev.deps,
+    });
+    const task = session.calls[0]!.prompt;
+    expect(task).toContain("[HARNESS EVIDENCE @ abc1234]");
+    expect(log).toEqual(["evidence", "session"]);
+    expect(ev.calls.map((c) => c.command)).toEqual(["npm test"]); // `rm -rf x` refused, never handed over
+
+    const files = evidenceFiles(ctx);
+    expect(files).toHaveLength(1);
+    const file = path.join(ctx.paths.evidence, files[0]!);
+    const bundle = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(bundle.status).toBe("mixed");
+    expect(bundle.commands.map((c: { command: string }) => c.command)).toEqual(["npm test", "rm -rf x"]);
+    expect(r.evidencePath).toBe(file);
+    const verdictFile = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(verdictFile).toContain(`- evidence: ${file}`);
+    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold);
+    expect(payload.evidencePath).toBe(file);
+
+    // Holdout wall: the evaluator task carries the holdout by design, but the evidence block, the
+    // JSON, the verdict's evidence line and the envelope never do.
+    const block = task.slice(task.indexOf("[HARNESS EVIDENCE @"), task.indexOf("[/HARNESS EVIDENCE]"));
+    expect(task).toContain(SENTINEL); // the sentinel really was in the evaluator's holdout
+    expect(block).not.toContain(SENTINEL);
+    expect(fs.readFileSync(file, "utf8")).not.toContain(SENTINEL);
+    expect(verdictFile.split("\n").find((l) => l.startsWith("- evidence:"))).not.toContain(SENTINEL);
+    expect(JSON.stringify(payload)).not.toContain(SENTINEL);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("OFF: no block, no runner call, no evidence file, no evidencePath on the result or payload", async () => {
+    const { ctx, dir } = await makeCtx();
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const session = loggingSession(log);
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, runSessionFn: session.fn,
+      integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps,
+    });
+    expect(session.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    expect(r).not.toHaveProperty("evidencePath");
+    expect(buildRunRolePayload(r, 75)).not.toHaveProperty("evidencePath");
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).not.toContain("- evidence:");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("OFF is byte-identical: the task equals a run without the option at all", async () => {
+    const { ctx, dir } = await makeCtx();
+    const a = recorder();
+    const b = recorder();
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, runSessionFn: a.fn, integrityDeps: cleanIntegrityDeps });
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, runSessionFn: b.fn, integrityDeps: cleanIntegrityDeps, harnessEvidence: false });
+    expect(b.calls[0]!.prompt).toBe(a.calls[0]!.prompt);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a failed bundle write leaves no evidencePath; the session still runs and the verdict is produced", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.rmSync(ctx.paths.evidence, { recursive: true, force: true });
+    fs.writeFileSync(ctx.paths.evidence, "a file where the dir should be");
+    const log: string[] = [];
+    const session = loggingSession(log);
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, runSessionFn: session.fn,
+      integrityDeps: cleanIntegrityDeps, harnessEvidence: true, harnessEvidenceDeps: evidenceDeps(log).deps,
+    });
+    expect(r.evidencePath).toBeUndefined();
+    expect(session.calls).toHaveLength(1);
+    expect(session.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(r.verdict).toBeDefined();
+    expect(fs.existsSync(r.verdictPath!)).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a request that fails closed (missing holdout path) throws before the evidence runner is called", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const session = loggingSession(log);
+    await expect(
+      runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, holdoutPath: path.join(dir, "nope.md"),
+        runSessionFn: session.fn, integrityDeps: cleanIntegrityDeps, harnessEvidence: true, harnessEvidenceDeps: ev.deps,
+      })
+    ).rejects.toThrow(/holdout path not found/i);
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("useWorktree: the evidence runs in the temp WIP worktree, not the source dir", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const src = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evsrc-"));
+    const wt = `${src}-wt`;
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const session = loggingSession(log);
+    const r = await runRoleInTempWorktree(
+      {
+        ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, workspace: src, useWorktree: true,
+        runSessionFn: session.fn, integrityDeps: cleanIntegrityDeps, isLinkedWorktreeFn: () => false,
+        harnessEvidence: true, harnessEvidenceDeps: ev.deps,
+      },
+      {
+        worktreeDirFn: () => wt,
+        addWorktreeFn: (_s, w) => {
+          fs.mkdirSync(w, { recursive: true });
+          return { ok: true, out: "" };
+        },
+        removeWorktreeFn: (_s, w) => {
+          fs.rmSync(w, { recursive: true, force: true });
+          return { ok: true, out: "" };
+        },
+      }
+    );
+    expect(ev.calls.length).toBeGreaterThan(0);
+    for (const c of ev.calls) expect(c.workspace).toBe(wt);
+    expect(r.evidencePath).toBeDefined();
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    { roleKind: "reviewer" as RoleKind, useWorktree: false },
+    { roleKind: "contract-evaluator" as RoleKind, useWorktree: true },
+  ])("a non-evaluator ($roleKind, useWorktree $useWorktree) is rejected pre-launch: no worktree, no session, no runner", async ({ roleKind, useWorktree }) => {
+    const { ctx, dir } = await makeCtx(false);
+    // A REAL repo as the source, so a temp worktree WOULD be created if the run got that far.
+    const src = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evrej-"));
+    const g = (...a: string[]) => execFileSync("git", ["-C", src, ...a], { stdio: "pipe" });
+    g("init", "-q");
+    fs.writeFileSync(path.join(src, "a.txt"), "a\n");
+    g("add", ".");
+    g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const session = loggingSession(log);
+    await expect(
+      runRole({
+        ctx, roleKind, brief: "judge it", contract: EVIDENCE_CONTRACT, workspace: src, useWorktree,
+        runSessionFn: session.fn, harnessEvidence: true, harnessEvidenceDeps: ev.deps,
+      })
+    ).rejects.toThrow(/harnessEvidence is evaluator-only/);
+    expect(session.calls).toHaveLength(0);
+    expect(ev.calls).toHaveLength(0);
+    expect(listWorktrees(src)).toHaveLength(1); // only the main checkout — no temp worktree was added
+    const siblings = fs.readdirSync(path.dirname(src)).filter((n) => n.startsWith(`${path.basename(src)}-eval-`));
+    expect(siblings).toEqual([]);
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** In-memory artifact surface: the integrity snapshot reads it, the evidence runner (or the
+   *  session) writes to it. `log` records when the snapshot was taken. */
+  function memoryIntegrity(ws: string, log: string[]) {
+    const files = new Map<string, string>([[path.join(ws, "src/App.ts"), "app"]]);
+    let snapped = false;
+    const deps: IntegrityDeps = {
+      listArtifactFiles: () => {
+        if (!snapped) {
+          snapped = true;
+          log.push("snapshot");
+        }
+        return [...files.keys()].map((abs) => path.relative(ws, abs));
+      },
+      readFile: (abs) => (files.has(abs) ? Buffer.from(files.get(abs)!) : null),
+      writeFile: (abs, c) => {
+        files.set(abs, c.toString());
+      },
+      removeFile: (abs) => {
+        files.delete(abs);
+      },
+    };
+    return { files, deps };
+  }
+
+  it("integrity ordering on a linked worktree: provision → evidence → snapshot → session, and its writes are no violation", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.exercise.sandbox = "workspace-write";
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evws-"));
+    const log: string[] = [];
+    const mem = memoryIntegrity(ws, log);
+    const ev = evidenceDeps(log, () => mem.files.set(path.join(ws, "src/generated-cache.ts"), "written by the gate"));
+    const session = loggingSession(log);
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, workspace: ws, runSessionFn: session.fn,
+      isLinkedWorktreeFn: () => true,
+      provisionFn: (() => {
+        log.push("provision");
+        return noProvision();
+      }) as any,
+      prewarmSwiftFn: (() => undefined) as any,
+      integrityDeps: mem.deps, harnessEvidence: true, harnessEvidenceDeps: ev.deps,
+    });
+    expect(session.calls[0]!.exerciseScratch).toBe(true); // the integrity snapshot was armed
+    expect(log).toEqual(["provision", "evidence", "snapshot", "session"]);
+    expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    expect(mem.files.has(path.join(ws, "src/generated-cache.ts"))).toBe(true); // not reverted
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("(sensitivity) the same write made DURING the session is an integrity violation", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.exercise.sandbox = "workspace-write";
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evws-"));
+    const log: string[] = [];
+    const mem = memoryIntegrity(ws, log);
+    const rec = recorder();
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: EVIDENCE_CONTRACT, workspace: ws,
+      runSessionFn: async (p) => {
+        mem.files.set(path.join(ws, "src/generated-cache.ts"), "written by the judge");
+        return rec.fn(p);
+      },
+      isLinkedWorktreeFn: () => true,
+      provisionFn: noProvision as any,
+      prewarmSwiftFn: (() => undefined) as any,
+      integrityDeps: mem.deps, harnessEvidence: true, harnessEvidenceDeps: evidenceDeps(log).deps,
+    });
+    expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(true);
+    fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

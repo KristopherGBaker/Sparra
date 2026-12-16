@@ -162,6 +162,8 @@ export function buildRunRolePayload(
         // conductor/reflect can find it. Distinct from the caller-chosen `outPath`. Holdout-safe:
         // a PATH under .sparra/verdicts/, never verdict/holdout contents.
         verdictPath: r.verdictPath,
+        // The runner-owned evidence bundle, only when the evaluator ran with harness evidence.
+        ...(r.evidencePath ? { evidencePath: r.evidencePath } : {}),
         outPath: r.outPath,
         tokens: r.tokens,
         costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)

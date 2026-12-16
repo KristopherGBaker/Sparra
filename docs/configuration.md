@@ -476,6 +476,10 @@ your-project/
    │  │                #   item ids never clobber a prior run; a resumed run reuses its own subdir
    │  └─ role-run-<role>-<stamp>.verdict.md #   interactive/loop role-runs auto-persist here (no `out`
    │                   #   needed) under a unique name, so `sparra reflect` gets evaluator evidence
+   ├─ evidence/        # HARNESS EVIDENCE bundles (JSON): the gates the runner ran ONCE in the graded
+   │  ├─ <run>/<item>.rN.evidence.json      #   workspace for an evaluator (exit codes, timeouts,
+   │  └─ role-run-<role>-<stamp>.evidence.json #   refusals, bounded output tails). Internal opt-in for
+   │                   #   now — written only when the evaluator ran with harness evidence
    ├─ interactive/<run>/<item>/  # human-in-the-loop steering folders (`build --step`):
    │                   #   pause.md (redacted), decision.json, feedback.md — see build-loop.md
    ├─ reports/<run>/<item>.stop.md  # STOP REPORT — a terminal non-pass BUILD item's structured
@@ -532,7 +536,7 @@ written **only when absent** — a `.sparra/.gitignore` you have edited is never
 
 | | Rides git (durable, shareable) | Stays local / never committed (volatile) |
 |---|---|---|
-| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `loop/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
+| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `loop/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `evidence/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
 | **Why** | role/model config + prompt overrides + taste samples are the same everywhere | absolute paths, per-machine toolchain, and every **holdout-derived** artifact must not travel |
 
 **Working across machines.** Commit the human-facing docs (`CODEBASE_MAP.md`, `PLAN.md`,

@@ -79,6 +79,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       fallbackFrom: true, sameModelGrade: true, verifyGateWarning: true, remapCount: true,
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true, endReason: true,
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
+      evidencePath: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -95,6 +96,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       endReason: { terminalReason: "completed", stopReason: "end_turn", permissionDenials: 2 },
       authFailure: { backend: "codex", model: "gpt-complete", hint: "run `codex logout && codex login`" },
       sessionCostUsd: 15.06, sessionTokens: 4321, budgetExceeded: true,
+      evidencePath: "/p/.sparra/evidence/role-run-evaluator-x.evidence.json",
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -107,7 +109,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
-      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
+      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -127,6 +129,14 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "resultText", "noProgress", "emptyCompletion", "filesChanged", "unitWorktree", "verifyGateWarning",
     ]);
     expect(Object.keys(resultFields).filter((key) => !accounted.has(key as keyof RoleRunResult))).toEqual([]);
+  });
+
+  it("evidencePath rides the EVALUATOR payload only when the run produced one", () => {
+    const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
+    const evidencePath = "/p/.sparra/evidence/role-run-evaluator-t.evidence.json";
+    expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, evidencePath }), 75).evidencePath).toBe(evidencePath);
+    expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict }), 75)).not.toHaveProperty("evidencePath");
+    expect(buildRunRolePayload(baseResult({ roleKind: "generator", evidencePath }), 75)).not.toHaveProperty("evidencePath");
   });
 
   it("the EVALUATOR payload OMITS traceDir (its trace is holdout-bearing) and carries the verdict", () => {

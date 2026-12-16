@@ -17,6 +17,7 @@ failedAssertions: object[]?
 resultText: string?
 resultDigest: string?
 verdictPath: string?
+evidencePath: string? # evaluator only, internal opt-in: the runner-run gate bundle (.sparra/evidence/*.json)
 outPath: string?
 traceDir: string?
 filesChanged: number?

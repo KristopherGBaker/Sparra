@@ -15,6 +15,7 @@ import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem } from "../src/build/types.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
+import type { EvidenceDeps } from "../src/build/evidence.ts";
 
 async function makeCtx(): Promise<{ ctx: Ctx; dir: string }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-eval-"));
@@ -1551,5 +1552,164 @@ describe("evaluateItem — U3 holdout retirement", () => {
     expect(r2.rec.calls[0]!.prompt).toContain(holdoutId(HOLDOUT_A));
     expect(r2.rec.calls[0]!.prompt).not.toContain(holdoutId(HOLDOUT_B));
     fs.rmSync(base.dir, { recursive: true, force: true });
+  });
+});
+
+describe("evaluateItem — harness evidence (internal opt-in)", () => {
+  const SENTINEL = "HOLDOUT_EVIDENCE_SENTINEL";
+  const CONTRACT = "## Item\nx\n\n## I will verify by\n- `npm test` → exit 0\n- `npm run typecheck`\n\n## Assertions\n1. y\n";
+
+  function evidenceDeps(log: string[], onRun?: () => void) {
+    const calls: { workspace: string; command: string }[] = [];
+    const deps: Partial<EvidenceDeps> = {
+      runCommandFn: async (workspace, command) => {
+        calls.push({ workspace, command });
+        log.push("evidence");
+        onRun?.();
+        return { ran: true, command, exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+      },
+      headFn: () => "abc1234",
+      dirtyFn: () => true,
+      nowFn: () => 0,
+    };
+    return { calls, deps };
+  }
+
+  async function evalWith(
+    ctx: Ctx,
+    dir: string,
+    over: Partial<Parameters<typeof evaluateItem>[0]>,
+    log: string[] = [],
+    integrityDeps: IntegrityDeps = cleanIntegrityDeps
+  ) {
+    const rec = recorder();
+    const out = await evaluateItem({
+      ctx,
+      item: ITEM,
+      contractText: CONTRACT,
+      workspaceDir: dir,
+      round: 2,
+      runId: "build-1",
+      traceDir: path.join(dir, "trace"),
+      traceSeq: 1,
+      runSessionFn: async (p) => {
+        log.push("session");
+        return rec.fn(p);
+      },
+      integrityDeps,
+      ...over,
+    });
+    return { out, rec, verdictText: fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 2, "build-1"), "utf8") };
+  }
+
+  it("ON: block in the task, evidence line in the verdict, EvalOutput.evidencePath set and the JSON on disk", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(ctx.paths.holdout, `# Holdout\n\n- \`npm run ${SENTINEL}\`\n`);
+    const log: string[] = [];
+    const ev = evidenceDeps(log);
+    const { out, rec, verdictText } = await evalWith(ctx, dir, { harnessEvidence: true, harnessEvidenceDeps: ev.deps }, log);
+    const task = rec.calls[0]!.prompt;
+    expect(task).toContain("[HARNESS EVIDENCE @ abc1234+dirty]");
+    expect(log).toEqual(["evidence", "evidence", "session"]);
+    expect(ev.calls.map((c) => c.command)).toEqual(["npm test", "npm run typecheck"]);
+    expect(ev.calls.every((c) => c.workspace === dir)).toBe(true);
+
+    expect(out.evidencePath).toBe(ctx.paths.evidenceFile(ITEM.id, 2, "build-1"));
+    expect(path.dirname(path.dirname(out.evidencePath!))).toBe(ctx.paths.evidence);
+    const bundle = JSON.parse(fs.readFileSync(out.evidencePath!, "utf8"));
+    expect(bundle.status).toBe("ran");
+    expect(bundle.commands).toHaveLength(2);
+    expect(verdictText).toContain(`- evidence: ${out.evidencePath}`);
+
+    // Holdout wall: the sentinel is in the evaluator's holdout, never in the bundle/block/verdict line.
+    expect(task).toContain(SENTINEL);
+    const block = task.slice(task.indexOf("[HARNESS EVIDENCE @"), task.indexOf("[/HARNESS EVIDENCE]"));
+    expect(block).not.toContain(SENTINEL);
+    expect(fs.readFileSync(out.evidencePath!, "utf8")).not.toContain(SENTINEL);
+    expect(verdictText.split("\n").find((l) => l.startsWith("- evidence:"))).not.toContain(SENTINEL);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("OFF: no block, no runner call, no evidence line, no evidencePath, and the task is byte-identical", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidenceDeps([]);
+    const off = await evalWith(ctx, dir, { harnessEvidenceDeps: ev.deps });
+    const plain = await evalWith(ctx, dir, {});
+    expect(off.rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(off.rec.calls[0]!.prompt).toBe(plain.rec.calls[0]!.prompt);
+    expect(ev.calls).toHaveLength(0);
+    expect(off.verdictText).not.toContain("- evidence:");
+    expect(off.out).not.toHaveProperty("evidencePath");
+    expect(fs.readdirSync(ctx.paths.evidence)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a failed bundle write leaves no evidencePath; the session still runs and the verdict is written", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.rmSync(ctx.paths.evidence, { recursive: true, force: true });
+    fs.writeFileSync(ctx.paths.evidence, "a file where the dir should be");
+    const { out, rec, verdictText } = await evalWith(ctx, dir, { harnessEvidence: true, harnessEvidenceDeps: evidenceDeps([]).deps });
+    expect(out.evidencePath).toBeUndefined();
+    expect(rec.calls).toHaveLength(1);
+    expect(rec.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(verdictText).toMatch(/- verdict: \*\*/);
+    expect(verdictText).not.toContain("- evidence:");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** In-memory artifact surface; `log` records when the integrity snapshot was taken. */
+  function memoryIntegrity(ws: string, log: string[]) {
+    const files = new Map<string, string>([[path.join(ws, "src/App.ts"), "app"]]);
+    let snapped = false;
+    const deps: IntegrityDeps = {
+      listArtifactFiles: () => {
+        if (!snapped) {
+          snapped = true;
+          log.push("snapshot");
+        }
+        return [...files.keys()].map((abs) => path.relative(ws, abs));
+      },
+      readFile: (abs) => (files.has(abs) ? Buffer.from(files.get(abs)!) : null),
+      writeFile: (abs, c) => {
+        files.set(abs, c.toString());
+      },
+      removeFile: (abs) => {
+        files.delete(abs);
+      },
+    };
+    return { files, deps };
+  }
+
+  it("integrity ordering: evidence → snapshot → session, and the evidence's workspace write is no violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x";
+    ctx.config.exercise.sandbox = "workspace-write";
+    const log: string[] = [];
+    const mem = memoryIntegrity(dir, log);
+    const ev = evidenceDeps(log, () => mem.files.set(path.join(dir, "src/generated-cache.ts"), "written by the gate"));
+    const { out, rec } = await evalWith(ctx, dir, { harnessEvidence: true, harnessEvidenceDeps: ev.deps }, log, mem.deps);
+    expect(rec.calls[0]!.exerciseScratch).toBe(true); // the integrity snapshot was armed
+    expect(log).toEqual(["evidence", "evidence", "snapshot", "session"]);
+    expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    expect(mem.files.has(path.join(dir, "src/generated-cache.ts"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("(sensitivity) the same write made DURING the session is an integrity violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x";
+    ctx.config.exercise.sandbox = "workspace-write";
+    const mem = memoryIntegrity(dir, []);
+    const rec = recorder();
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: CONTRACT, workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: async (p) => {
+        mem.files.set(path.join(dir, "src/generated-cache.ts"), "written by the judge");
+        return rec.fn(p);
+      },
+      integrityDeps: mem.deps, harnessEvidence: true, harnessEvidenceDeps: evidenceDeps([]).deps,
+    });
+    expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

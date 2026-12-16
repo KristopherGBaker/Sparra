@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Paths } from "../src/paths.ts";
 
@@ -41,6 +43,30 @@ describe("Paths docsDir", () => {
     // The run id is a segment too.
     expect(() => p.stopReportFile("../..", "item-001")).toThrow(/refusing a path outside/);
     expect(() => p.verdictFile("item-001", 1, "../x")).toThrow(/refusing a path outside/);
+  });
+
+  it("evidence helpers resolve under .sparra/evidence/ and refuse an unsafe id", () => {
+    const p = new Paths(root);
+    const ev = path.join(root, ".sparra", "evidence");
+    expect(p.evidence).toBe(ev);
+    expect(p.evidenceFile("item-001", 2)).toBe(path.join(ev, "item-001.r2.evidence.json"));
+    expect(p.evidenceFile("item-001", 2, "build-x")).toBe(path.join(ev, "build-x", "item-001.r2.evidence.json"));
+    expect(p.roleRunEvidenceFile("evaluator", "20261216-ab12cd34")).toBe(path.join(ev, "role-run-evaluator-20261216-ab12cd34.evidence.json"));
+    for (const bad of ["../x", "a/b"]) {
+      expect(() => p.evidenceFile(bad, 1)).toThrow(/refusing a path outside/);
+      expect(() => p.evidenceFile(bad, 1, "build-x")).toThrow(/refusing a path outside/);
+      expect(() => p.evidenceFile("item-001", 1, bad)).toThrow(/refusing a path outside/);
+      expect(() => p.roleRunEvidenceFile("evaluator", bad)).toThrow(/refusing a path outside/);
+      expect(() => p.roleRunEvidenceFile(bad, "tok")).toThrow(/refusing a path outside/);
+    }
+  });
+
+  it("ensureScaffold creates the .sparra/evidence/ dir", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-paths-"));
+    const p = new Paths(dir);
+    await p.ensureScaffold();
+    expect(fs.statSync(p.evidence).isDirectory()).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("leaves .sparra machinery at the root regardless of docsDir", () => {

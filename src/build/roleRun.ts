@@ -16,6 +16,7 @@ import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { runVerifyCommand } from "./exec.ts";
+import { prepareHarnessEvidence, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 
 // Re-exported for the interactive runner's existing importers (and tests) — the implementation
@@ -476,6 +477,14 @@ export interface RoleRunRequest {
   /** Injectable seams for the baseline computation (tests inject fakes so no real worktree/spawn
    *  is needed). Defaults use the real git/provision/exec seams. */
   baselineCommandDeps?: VerifiedBaselineDeps;
+  /** INTERNAL (evaluator-only; no CLI/MCP surface yet): run the contract's verify commands (+ the
+   *  existing-suite command) ONCE in the graded workspace — the temp WIP worktree on a `useWorktree`
+   *  run — before the session, inject the runner-owned `[HARNESS EVIDENCE]` block into the task and
+   *  persist the bundle under `.sparra/evidence/` (`evidencePath`). Rejected pre-launch for any other
+   *  role. Unset → today's behavior, byte-for-byte. */
+  harnessEvidence?: boolean;
+  /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
+  harnessEvidenceDeps?: Partial<EvidenceDeps>;
   /** INTERNAL: pre-computed baseline manifest threaded from the temp-worktree wrapper to the
    *  in-place delegate (mirrors `provenanceText`). Not a public API — set `baselineCommand` instead. */
   baselineManifest?: string;
@@ -601,6 +610,9 @@ export interface RoleRunResult {
    *  reflect`, whose bundle rightly excludes the holdout-bearing evaluator traces. Uniquely named,
    *  so runs that reuse item ids never clobber each other. */
   verdictPath?: string;
+  /** Evaluator `harnessEvidence` runs only: the persisted runner-owned evidence bundle (JSON under
+   *  `.sparra/evidence/`). Absent when the opt-in is off or the write failed. */
+  evidencePath?: string;
   /** Dir the run streamed its transcript to (`NN-role.md` inside). For a non-evaluator role this
    *  is holdout-free (holdout is dropped from its scope) and the conductor may tail it for live
    *  progress; the EVALUATOR's trace dir is holdout-bearing and is NOT exposed over MCP. */
@@ -1046,7 +1058,8 @@ function renderInteractiveVerdict(
   verdict: Verdict,
   threshold: number,
   fallbackFrom?: { backend: string; model?: string },
-  retired: RetiredHoldout[] = []
+  retired: RetiredHoldout[] = [],
+  evidencePath?: string
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   const failed = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
@@ -1054,7 +1067,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1224,6 +1237,15 @@ export function validateReportPath(req: RoleRunRequest): void {
     throw new Error(
       `reportPath is the generator-report channel for an evaluator run only; rejected for "${req.roleKind}". Drop --report, or run an evaluator role.`
     );
+  }
+}
+
+/** VALIDATE `harnessEvidence` pre-launch: evaluator-only (it injects runner-run gate results into a
+ *  GRADER's task). Called by the `runRole` choke point before any worktree or session. No-op when unset. */
+export function validateHarnessEvidence(req: RoleRunRequest): void {
+  if (!req.harnessEvidence) return;
+  if (req.roleKind !== "evaluator") {
+    throw new Error(`harnessEvidence is evaluator-only; rejected for "${req.roleKind}". Drop it, or run an evaluator role.`);
   }
 }
 
@@ -1448,6 +1470,8 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   // baseline guard, so a non-evaluator `reportPath` is rejected before ANY backend call on every
   // entry/wrapper path. The missing-file check is fail-closed later at task assembly. No-op when absent.
   validateReportPath(req);
+  // Pre-launch harness-evidence guard (evaluator-only): before any worktree add or session.
+  validateHarnessEvidence(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
@@ -1868,11 +1892,22 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // contract text under a generator-report label. Throws on a bad path / wrong role kind before any
   // backend call. "" when no reportPath was supplied.
   const reportBlock = await resolveReportBlock(req, holdoutText);
+  // Harness evidence (evaluator opt-in): the runner runs the gates ONCE in THIS workspace — after dep
+  // provisioning above (so they can run) and the fail-closed input reads (so a rejected request
+  // spends nothing), and before the integrity snapshot and the session below, so its test
+  // caches/writes are part of the baseline the integrity guard compares against and are never
+  // attributed to the evaluator.
+  let evidence: HarnessEvidence | undefined;
+  if (req.harnessEvidence && evaluator) {
+    const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
+    evidence = await prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
+  }
   const contractBlock = contract.trim() ? `\nAGREED CONTRACT (satisfy/grade against THIS):\n---\n${contract.trim()}\n---\n` : "";
   const environment = roleKind === "generator" ? await environmentNotesSection(ctx.paths) : "";
   let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${contractBlock}${conventions}${memory}`;
   if (evaluator) {
     task += holdoutSection(holdoutText); // injected ONLY here
+    if (evidence) task += `\n${evidence.block}`;
   } else {
     // Throws BEFORE any backend call if the brief/contract leak the holdout — but with a
     // SANITIZED message (the raw assertion includes a holdout snippet; don't surface it).
@@ -2229,6 +2264,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // F1: informational brief-remap neutralization count — present only when > 0 (a worktree remap
     // that neutralized a .sparra prose reference); absent for an in-place run / no-.sparra brief.
     remapCount: remapCount > 0 ? remapCount : undefined,
+    ...(evidence?.evidencePath ? { evidencePath: evidence.evidencePath } : {}),
     // Inputs the guard refused this role (see `degraded`). Only READ tools count: a refused write or
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
@@ -2475,7 +2511,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     result.ok = res.ok && verdict.verdict === "pass";
     // Pass `ranRole` (the actual grader) — NOT the requested `role` — so the header names who
     // actually graded. When a fallback occurred, append a note naming the requested identity.
-    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords);
+    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath);
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence
     // for `sparra reflect` (whose bundle excludes the holdout-bearing evaluator traces). The token

@@ -84,6 +84,16 @@ From the project root (the dir you ran `sparra` in):
    collide); interactive/loop evaluator role-runs auto-persist a redacted verdict to
    **`.sparra/verdicts/role-run-evaluator-<stamp>.verdict.md`** even with no `out` given.
 
+   **`.sparra/evidence/<run>/<id>.r<n>.evidence.json`** / **`.sparra/evidence/role-run-evaluator-<stamp>.evidence.json`**
+   — the **harness evidence bundle**, present only when the evaluator ran with the internal
+   harness-evidence opt-in (the verdict's `- evidence:` line / the envelope's `evidencePath` point
+   at it). The runner (no model) ran the contract's verify commands (+ the existing-suite command)
+   ONCE in the graded workspace: per command `exitCode`, `timedOut`, `unsafeReason`/`error` for a
+   not-run entry, and a bounded output tail; plus the graded `headSha`/`dirty` and a `status`
+   (`ran` = every command observed — a non-zero exit is evidence of FAILURE, not a block; `mixed`;
+   `blocked` = nothing observed). Read it to tell an artifact failure (non-zero exit) from an
+   environment block (timeout, 127, refused command) without re-running the gates.
+
    **`.sparra/reviews/<id>.r<n>.review.md`** — if `review.enabled`, the code-review findings
    (blocking vs advisory, with `blockOn`). An item that passes the exercise but isn't accepted
    was blocked here.

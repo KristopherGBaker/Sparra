@@ -374,6 +374,12 @@ the run ended**, and every writer result carries:
   contract NAMES** such a path (matched on the repo-relative path, never a bare basename, so the
   warning stays worth reading). Advisory, not a failure: commit the file in the source, or drop it
   from the contract, before the round.
+- **`evidencePath`** (evaluator only; **internal**, not yet user-exposed) — the runner-owned
+  **harness evidence** bundle: the contract's verify commands (+ the existing-suite command) the
+  runner ran ONCE in the graded workspace before the session, as JSON under `.sparra/evidence/`
+  (see [build-loop](build-loop.md)). Present only when the evaluator ran with the internal
+  `harnessEvidence` request option — there is no CLI flag or MCP input for it yet — and the write
+  succeeded. Holdout-safe (a path; commands come from the contract/config only).
 - **`critiquePath`** (`contract-evaluator` only) — where the runner **auto-persisted** the critique,
   set whenever the role produced one, independent of `out`. The critique exists nowhere else: the
   trace records the inlined prompt and short progress notes, not the critique body, so before this
