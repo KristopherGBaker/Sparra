@@ -9,7 +9,7 @@ export const AGY_MCP_SERVER_KEY = "sparra-run";
 export const AGY_SCOPED_MCP_SERVER_NAME = `${AGY_PLUGIN_NAME}_${AGY_MCP_SERVER_KEY}`;
 /** Eager tool name agy exposes when `run_role` is marked `eager: true` in agent `mcpServers`. */
 export const AGY_EAGER_RUN_ROLE_TOOL = `mcp_${AGY_SCOPED_MCP_SERVER_NAME}_run_role`;
-export const AGY_BUNDLED_SKILLS = ["sparra", "sparra-loop"] as const;
+export const AGY_BUNDLED_SKILLS = ["sparra", "sparra-loop", "sparra-setup"] as const;
 
 export interface BuildAgyPluginResult {
   outDir: string;

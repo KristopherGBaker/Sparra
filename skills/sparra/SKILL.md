@@ -113,7 +113,8 @@ an out-of-repo work dir.
 
 ## Configuring (`.sparra/config.yaml`)
 
-Seeded on `init`; edit and re-run (picked up live). **Trust gate:** a config that sets a
+Seeded on `init`; edit and re-run (picked up live). For a guided, role-by-role setup of a
+project's config, use the **[sparra-setup](../sparra-setup/SKILL.md)** skill. **Trust gate:** a config that sets a
 command-bearing field (`scriptHooks`, `build.verifyCommands`, `build.env`, `format.command`,
 `measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`) runs nothing —
 every phase/`role run`/`eval`/MCP `run_role` refuses with `config not trusted` — until
@@ -132,28 +133,20 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   evaluatorSecond, reviewer, reflector.
 - **`build.maxBudgetUsdPerItem` / `maxTokensPerItem`** — per-item spend caps;
   crossing halts the item `BUDGET_EXCEEDED`, and the build proceeds unless a run cap also tripped
-  (`0` = no cap). `maxTokensPerItem` is the only bound when cost reports `$0`/unknown (the old
-  `zeroCostTokenCap` fallback was retired). The USD cap is a
-  **pre-re-ask** ceiling: a cap death that forfeited its report adds one bounded recovery turn
-  (≤ **$4**), so size for `cap + min($4, cap)` (`build.jsonReask: false` makes it absolute).
-  A resumed session (a patch round, a JSON re-ask) adds only its own spend to the item, never the
-  running total a Claude resume reports.
+  (`0` = no cap). `maxTokensPerItem` is the only bound when cost reports `$0`/unknown. The USD cap is
+  **pre-re-ask**: size for `cap + min($4, cap)`.
 - **`build.maxBudgetUsdPerRun` / `maxWallClockMinutesPerItem` / `maxWallClockMinutesPerRun`** —
-  run-level caps (all `0` = off): total USD per runId (cumulative across resumes) and ACTIVE
-  wall-clock minutes per item / per run (autoRestart waits count). An item wall-clock trip acts like
-  the per-item USD cap; a RUN cap halts the in-flight item, leaves the rest `pending`, stops with
-  `BUILD STOPPED — run cap` + `.sparra/reports/<run>/run.stop.md`; raise it and `sparra build` resumes.
-- **`build.maxTurnsPerSession`** — per-session turn cap (default 80); `role run`/`eval --max-turns`
+  run-level caps (all `0` = off). A RUN cap stops with `BUILD STOPPED — run cap` +
+  `.sparra/reports/<run>/run.stop.md`; raise it and `sparra build` resumes.
+- **`build.maxTurnsPerSession`** — per-session turn cap (default 60); `role run`/`eval --max-turns`
   and MCP `run_role`'s `maxTurns` override it per call.
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. `role run`/`eval
   --exercise-mechanism <m>` and MCP `run_role`'s `exerciseMechanism` override it for one role-run
   (e.g. `ios` for an iOS unit in a repo configured `cli`); its settings still come from the config.
-- **`evaluator.mode`** — `auto` (default) | `exercise` | `evidence` | `inspect`: how the evaluator gets
-  its evidence. `exercise` = it runs the gates; `evidence` = the harness runs the contract's verify
-  commands once and the judge grades that `[HARNESS EVIDENCE]` bundle (its status drives
-  `exerciseStatus`); `inspect` = read-only, nothing executed. `auto` → `exercise` on Claude / a
-  web·ios·computer-use mechanism / a contract with nothing to run, else `evidence` (Codex, agy), per
-  fallback attempt. Evaluator-only per-call override: `--evaluator-mode <m>`, MCP `evaluatorMode`.
+- **`evaluator.mode`** — `auto` (default) | `exercise` (the judge runs the gates) | `evidence` (the
+  harness runs them once; the judge grades the `[HARNESS EVIDENCE]` bundle) | `inspect` (read-only).
+  `auto` → `exercise` on Claude, web/ios/computer-use or nothing to run, else `evidence` (Codex, agy).
+  Per call: `--evaluator-mode <m>` / MCP `evaluatorMode`.
 - **`build.verifyCommands`** — commands the **generator** may self-run (auto-approved) to stop
   "writing blind" (typecheck/test/build). Gated to a worktree boundary; an in-place `run_role` can
   opt in with `allowVerify: true` / `--verify`.
@@ -161,16 +154,10 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   workspace reset, scoring weights/pass threshold.
 - **`measure` / `review` / `evaluator.secondOpinion`** — opt-in post-accept QA diff, code-review
   gate, and cross-model re-grade gate (all off by default; see subskill for semantics).
-- **Removed knobs (2026-11-27)** — `conduct.shadowJudge`, `reflect.shippedCheck`, `reflect.ratchet`,
-  `build.refute`, `build.preflightVerify`, `roles.refuter`: a config still carrying them loads with ONE
-  `removed config keys ignored: …` warning (safe to delete them); the reflect flags `--check-shipped`,
-  `--commits`, `--gold-add`, `--skip-gate` now exit 1 naming the removal.
-- **Removed (2026-11-28)** — the `conduct` section, `roles.conductor` and the conduct hook events
-  (`onRunStart`/`onRunComplete`/`onUnitStart`/`onUnitComplete`/`onDecisionParked`) load with the one
-  removed-config warning; `sparra conduct` exits 1, pointing to `/sparra-loop` or `sparra build`.
-  The TypeSafe Jev blocks `evaluator.envBlockJudge` and `reflect.dedupe` were removed the same day
-  and load the same way (template `enabled: false` silent, `enabled: true` warned); `TYPESAFE_API_KEY`
-  is no longer read.
+- **Removed keys** (2026-11-27/28: `conduct`, `roles.conductor`/`refuter`, `reflect.*`, the Jev
+  blocks, `build.refute`/`preflightVerify`, …) load with ONE `removed config keys ignored: …` warning;
+  safe to delete. `sparra conduct` and the removed reflect flags exit 1 naming the removal. List in
+  the subskill (keys).
 - **`git.autoCommit` / `pullBeforeWork`**, **`build.skills` / `extraReadDirs`**, **`scriptHooks`** —
   per-item conventional commits, pre-build/prototype ff-only sync, agent skills per role, extra read-only
   dirs, and external lifecycle hooks. Harness commits run no repo git hook and never include a

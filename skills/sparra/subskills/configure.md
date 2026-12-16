@@ -43,7 +43,7 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   in-flight item (or, post-accept, leaves it passed with steps pending), keeps untouched items
   `pending`, outranks any interactive pause, prints `BUILD STOPPED — run cap`, writes
   `.sparra/reports/<run>/run.stop.md`; raise the cap and `sparra build` resumes.
-- **`build.maxTurnsPerSession`** — the per-session turn cap (default 80). `role run`/`eval`'s
+- **`build.maxTurnsPerSession`** — the per-session turn cap (default 60). `role run`/`eval`'s
   `--max-turns <n>` and MCP `run_role`'s `maxTurns` both override it per call (positive integer;
   omit/invalid = config default — no `0` = unlimited). So an MCP conductor can pre-size a
   verify-heavy role's turns up front instead of relying on the default plus resume-on-`hitMaxTurns`.

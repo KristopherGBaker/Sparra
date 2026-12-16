@@ -11,7 +11,7 @@ second hand-edited copy of the skills or role worker.
 | `plugin.json` | `.claude-plugin/marketplace.json` | `name: "sparra"`, synced `version` + `description`. |
 | `mcp_config.json` | generated | Registers `sparra-run` with `"timeoutSeconds": -1` (required: `notifications/progress` does not extend `agy`'s 180s tool-call timeout). Runs `./hooks/sparra-run-launcher.mjs`, which resolves the project root via MCP `roots/list` (fallback `PWD`) before spawning `sparra-run-mcp --root <root>` — `agy` runs plugin MCP servers with `cwd` set to the plugin folder. |
 | `agents/sparra-role.md` | `agents/sparra-role.md` | Converts Claude frontmatter to agy YAML (`subagent: true`, `tools: [read_file]`, `mcpServers` with eager `sparra_sparra-run` / `run_role`) and preserves `## Holdout discipline` + `## Return ONLY the canonical decision summary` verbatim. |
-| `skills/sparra`, `skills/sparra-loop` | `skills/` | Verbatim dereferenced copies (`agy plugin install` rejects symlinks escaping the plugin dir). |
+| `skills/sparra`, `skills/sparra-loop`, `skills/sparra-setup` | `skills/` | Verbatim dereferenced copies (`agy plugin install` rejects symlinks escaping the plugin dir). |
 | `hooks.json` + `hooks/guard.mjs` | `conductors/agy/hooks/` | Ported `PreToolUse` / `PostToolUse` safety hooks (holdout wall + live-run git guard). |
 
 ## Install / update / validate

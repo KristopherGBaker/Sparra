@@ -75,6 +75,10 @@ sparra resume                    # continue any phase from disk
 `sparra help` lists everything else, including `reflect`, `trace`, `measure`, `finish`, `gc` and
 `trust`. → [docs/phases.md](docs/phases.md)
 
+To choose the models and settings for a project, run `/sparra-setup` in Claude Code or `agy`. It
+detects the project and the agent CLIs you have, walks each role's backend, model and effort plus
+the evaluator mode and gates with you, then writes and validates `.sparra/config.yaml`.
+
 ## Key ideas
 
 - **The evaluator grades on observed evidence.** By default it builds, launches and exercises the

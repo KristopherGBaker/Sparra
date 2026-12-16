@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Skills for driving and debugging Sparra \u2014 the autonomous build harness.",
-    "version": "2026.12.16.2"
+    "version": "2026.12.17.1"
   },
   "plugins": [
     {
@@ -16,6 +16,7 @@
       "skills": [
         "./skills/sparra",
         "./skills/sparra-loop",
+        "./skills/sparra-setup",
         "./skills/sparra-bridge"
       ],
       "agents": [

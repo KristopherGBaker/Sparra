@@ -88,8 +88,8 @@ describe("sparra-loop skill and plugin manifest integrity", () => {
     }
   });
 
-  it("every relative link in skills/sparra-loop and skills/sparra resolves to an existing file", () => {
-    const files = [skillDir, path.join(root, "skills", "sparra")].flatMap(markdownFiles);
+  it("every relative link in skills/sparra-loop, skills/sparra and skills/sparra-setup resolves to an existing file", () => {
+    const files = [skillDir, path.join(root, "skills", "sparra"), path.join(root, "skills", "sparra-setup")].flatMap(markdownFiles);
     expect(files.length).toBeGreaterThan(0);
     const broken: string[] = [];
     let checked = 0;
@@ -103,5 +103,32 @@ describe("sparra-loop skill and plugin manifest integrity", () => {
     }
     expect(checked).toBeGreaterThan(0);
     expect(broken, `broken relative links:\n${broken.join("\n")}`).toEqual([]);
+  });
+});
+
+describe("sparra-setup skill integrity", () => {
+  const root = process.cwd();
+  const skillFile = path.join(root, "skills", "sparra-setup", "SKILL.md");
+
+  it("has valid frontmatter and is shipped by the Claude Code plugin and the agy bundle", async () => {
+    const skill = fs.readFileSync(skillFile, "utf8");
+    const frontmatter = skill.match(/^---\n([\s\S]*?)\n---\n/);
+    expect(frontmatter).not.toBeNull();
+    const metadata = parseYaml(frontmatter![1]!) as { name?: unknown; description?: unknown };
+    expect(metadata.name).toBe("sparra-setup");
+    expect((metadata.description as string).trim().length).toBeGreaterThan(0);
+
+    const claude = JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "marketplace.json"), "utf8")) as {
+      plugins: Array<{ name: string; skills?: string[] }>;
+    };
+    expect(claude.plugins.find((p) => p.name === "sparra")?.skills).toContain("./skills/sparra-setup");
+    const { AGY_BUNDLED_SKILLS } = await import("../conductors/agy/buildPlugin.ts");
+    expect(AGY_BUNDLED_SKILLS).toContain("sparra-setup");
+  });
+
+  it("names every evaluator.mode value the config accepts", async () => {
+    const skill = fs.readFileSync(skillFile, "utf8");
+    const { EVALUATOR_MODES } = await import("../src/config.ts");
+    for (const mode of EVALUATOR_MODES) expect(skill, mode).toContain(`\`${mode}\``);
   });
 });
