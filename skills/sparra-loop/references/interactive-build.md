@@ -12,7 +12,10 @@ sparra eval . --worktree --contract contract.md --backend codex \
 
 This aliases `sparra role run --kind evaluator` and accepts the evaluator's `--contract`,
 `--holdout`, `--backend`, `--model`, `--out`, and provenance flags. `--worktree` is required when
-the evaluator exercises the artifact. Optional `--baseline-command <cmd>` requires `--eval-base`
+the evaluator exercises the artifact. `--evaluator-mode inspect|evidence|exercise|auto` overrides
+`evaluator.mode` for this run: under the default `auto`, a Codex/agy judge grades a harness-run
+evidence bundle, while `exercise` makes it run the gates itself and `inspect` grades read-only.
+Optional `--baseline-command <cmd>` requires `--eval-base`
 and runs an allowlisted configured verification command at the base SHA; infrastructure failures
 degrade to an unavailable note rather than laundering a generator claim.
 

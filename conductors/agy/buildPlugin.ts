@@ -77,7 +77,7 @@ Call the \`sparra-run\` MCP tool \`${AGY_EAGER_RUN_ROLE_TOOL}\` (or \`call_mcp_t
 \`out\`, \`maxBudgetUsd\`, \`maxTurns\`, \`allowVerify\`, \`worktree\`, \`keepWorktree\`, \`unitWorktree\`,
 \`expectedHead\`, \`evalBaseRef\`, \`priorCritiquePaths\`, \`priorBlockingPaths\`, \`reportPath\`,
 \`resumeSessionId\`, \`resumeBackend\`, \`crossModelBaseline\`, \`baselineCommand\`, \`loop\`,
-\`exerciseMechanism\`. The server enforces the holdout wall and, for the evaluator, returns only
+\`exerciseMechanism\`, \`evaluatorMode\`. The server enforces the holdout wall and, for the evaluator, returns only
 the **redacted verdict**. Do not call \`remove_unit_worktree\` from this worker; teardown belongs
 to the conductor.
 

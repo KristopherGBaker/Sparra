@@ -1,6 +1,6 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
-import { parseExerciseMechanism } from "../config.ts";
-import { runRole, validateEvalProvenance, validateBaselineCommand, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
+import { runRole, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
@@ -177,6 +177,7 @@ export function validateRoleRunFlags(
   validateEvalProvenance(req);
   validateBaselineCommand(req);
   validateReportPath(req);
+  validateEvaluatorMode(req);
   validateLoopRef(req.loop);
   return req;
 }
@@ -278,6 +279,10 @@ export function roleRequestFromFlags(
     // `--exercise-mechanism <m>`: this run's `exercise.mechanism` (an unknown or bare value throws).
     ...(flags["exercise-mechanism"] !== undefined
       ? { exerciseMechanism: parseExerciseMechanism(flags["exercise-mechanism"], "--exercise-mechanism") }
+      : {}),
+    // `--evaluator-mode <m>` (evaluator only): this run's `evaluator.mode` (an unknown or bare value throws).
+    ...(flags["evaluator-mode"] !== undefined
+      ? { evaluatorMode: parseEvaluatorMode(flags["evaluator-mode"], "--evaluator-mode") }
       : {}),
   };
 }

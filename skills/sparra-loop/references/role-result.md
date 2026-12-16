@@ -17,7 +17,8 @@ failedAssertions: object[]?
 resultText: string?
 resultDigest: string?
 verdictPath: string?
-evidencePath: string? # evaluator only, internal opt-in: the runner-run gate bundle (.sparra/evidence/*.json)
+evidencePath: string? # evaluator only, final attempt in `evidence` mode: the runner-run gate bundle (.sparra/evidence/*.json)
+evaluatorMode: object? # evaluator only: { requested, effective, reason? } — how the final attempt got its evidence (inspect|evidence|exercise; auto's reason)
 outPath: string?
 traceDir: string?
 filesChanged: number?

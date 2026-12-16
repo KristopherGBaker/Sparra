@@ -93,6 +93,15 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. A role-run can
   override it for that call (`--exercise-mechanism <m>`, MCP `exerciseMechanism`); the mechanism's
   settings still come from this config, which is left untouched.
+- **`evaluator.mode`** — `auto` (default) | `exercise` | `evidence` | `inspect`: HOW the evaluator
+  obtains its evidence, never what "done" means. `evidence` has the harness run the contract's verify
+  commands (+ the existing-suite command) once and inject the `[HARNESS EVIDENCE]` bundle — the judge
+  doesn't re-run them, and the bundle's status drives `exerciseStatus` and satisfies the observed-run
+  gate. `inspect` is read-only (no execution, no bundle, runtime-only assertions un-run; explicit
+  opt-in). `auto` resolves per attempt: `exercise` on a backend hosting the in-process exercise MCP
+  (Claude), for `web`/`ios`/`computer-use`, or with nothing to run; else `evidence` (Codex, agy). Set
+  `exercise` to keep a Codex judge on its native runner. Per call: `--evaluator-mode <m>` / MCP
+  `evaluatorMode` (evaluator only). Unknown values fail the load; not command-bearing.
 - **`build.verifyCommands`** — verification commands the **generator** may self-run (auto-approved)
   to stop "writing blind" — typecheck/test/build (e.g. `npm test`, `tsc`). A Claude
   contract-evaluator receives the same strict allow-hook on an isolated autonomous or `--worktree`

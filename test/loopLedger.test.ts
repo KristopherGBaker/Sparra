@@ -9,6 +9,7 @@ import { runRole } from "../src/build/roleRun.ts";
 import { cmdRoleRun, validateRoleRunFlags } from "../src/phases/role.ts";
 import { handleRunRole, toRunRoleRequest } from "../src/mcp/runRoleServer.ts";
 import { loopLedgerPath, parseLoopLedger, validateLoopRef, type LoopLedgerRecord } from "../src/loopLedger.ts";
+import { loopLedgerRecord } from "../src/loopLedger.ts";
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
@@ -242,7 +243,7 @@ describe("loop ledger — paths and metadata only (A2)", () => {
     expect(line).not.toContain(reportPath);
     expect(line).toContain(contractPath);
     // Only allowlisted keys.
-    const allowed = new Set(["v", "at", "loop", "unit", "role", "backend", "model", "sessionId", "ok", "costUsd", "verdictPath", "critiquePath", "outPath", "contractPath", "contractHash", "pass", "score", "sameModelGrade"]);
+    const allowed = new Set(["v", "at", "loop", "unit", "role", "backend", "model", "sessionId", "ok", "costUsd", "verdictPath", "critiquePath", "outPath", "contractPath", "contractHash", "pass", "score", "sameModelGrade", "evaluatorMode"]);
     for (const k of Object.keys(JSON.parse(line))) expect(allowed.has(k), k).toBe(true);
   });
 
@@ -376,5 +377,56 @@ describe("loop ledger — MCP and CLI surfaces (A1, A5)", () => {
     }
     const { ctx } = await makeCtx();
     expect(validateRoleRunFlags(ctx, { kind: "evaluator", loop: "l1", "loop-unit": "u1" }).loop).toEqual({ id: "l1", unit: "u1" });
+  });
+});
+
+describe("loop ledger — evaluatorMode metadata", () => {
+  const evidenceDeps = {
+    runCommandFn: async (_w: string, command: string) => ({ ran: true as const, command, exitCode: 0, stdout: `${RESULT_MARK} ok`, stderr: "", timedOut: false }),
+    headFn: () => "abc1234",
+    dirtyFn: () => false,
+    nowFn: () => 0,
+  };
+
+  it("an explicit evidence evaluator run records {requested, effective} and still no text or holdout path", async () => {
+    const { ctx, dir } = await makeCtx();
+    const { contractPath, briefPath, holdoutPath } = plant(dir);
+    fs.appendFileSync(contractPath, "\n## I will verify by\n- `npm test` → exit 0\n");
+    const res = await runRole({
+      ctx, roleKind: "evaluator", briefPath, contractPath, holdoutPath, loop: LOOP, runSessionFn: recorder().fn,
+      evaluatorMode: "evidence", harnessEvidenceDeps: evidenceDeps,
+    });
+    expect(res.evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    const line = fs.readFileSync(loopLedgerPath(dir, "auth-batch"), "utf8");
+    const [rec] = parseLoopLedger(line)!;
+    expect(rec!.evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    for (const mark of [HOLDOUT_MARK, CONTRACT_MARK, BRIEF_MARK, VERDICT_MARK, RESULT_MARK]) expect(line).not.toContain(mark);
+    expect(line).not.toContain(holdoutPath);
+  });
+
+  it("an auto run on Codex records the auto reason; a generator records none", async () => {
+    const { ctx, dir } = await makeCtx();
+    const { contractPath, briefPath } = plant(dir);
+    fs.appendFileSync(contractPath, "\n## I will verify by\n- `npm test` → exit 0\n");
+    await runRole({ ctx, roleKind: "evaluator", backend: "codex", briefPath, contractPath, loop: LOOP, runSessionFn: recorder().fn, harnessEvidenceDeps: evidenceDeps });
+    await runRole({ ctx, roleKind: "generator", brief: "build", loop: LOOP, runSessionFn: recorder().fn });
+    const [ev, gen] = ledger(dir, "auth-batch");
+    expect(ev!.evaluatorMode).toMatchObject({ requested: "auto", effective: "evidence" });
+    expect(ev!.evaluatorMode!.reason).toBeTruthy();
+    expect(gen).not.toHaveProperty("evaluatorMode");
+  });
+
+  it("loopLedgerRecord rebuilds the mode from its three keys only", () => {
+    const rec = loopLedgerRecord(
+      LOOP,
+      {},
+      {
+        ok: true, roleKind: "evaluator", backend: "codex", model: "m", sessionId: "s", costUsd: 0,
+        evaluatorMode: { requested: "auto", effective: "evidence", reason: "r", smuggled: CONTRACT_MARK } as never,
+      },
+      { hash: () => "h" }
+    );
+    expect(rec.evaluatorMode).toEqual({ requested: "auto", effective: "evidence", reason: "r" });
+    expect(JSON.stringify(rec)).not.toContain(CONTRACT_MARK);
   });
 });

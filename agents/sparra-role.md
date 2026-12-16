@@ -48,7 +48,7 @@ Codex role still runs on Codex. You do not move the work onto Claude.
 Copy every decision field supplied by the runner; do not replace control data with prose:
 
 - identity/status: `roleKind`, `ok`, `sessionId`, `backend`, `model`;
-- grade: `verdict`, `weightedTotal`, `passThreshold`, `blocking`, `failedAssertions`;
+- grade: `verdict`, `weightedTotal`, `passThreshold`, `blocking`, `failedAssertions`, `evaluatorMode`;
 - safe role output: `resultText`, with optional worker-written `resultDigest`;
 - recovery: `limitHit`, `hitMaxTurns`, `hitBudget`, `emptyCompletion`, `noProgress`,
   `sameModelGrade`, `fallbackFrom`, `verifyGateWarning`;

@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import { normalizeMemoryConfig, parseExerciseMechanism, type ExerciseMechanism, type RoleConfig } from "../config.ts";
+import { normalizeMemoryConfig, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism, type RoleConfig } from "../config.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
@@ -16,7 +16,14 @@ import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { runVerifyCommand } from "./exec.ts";
-import { prepareHarnessEvidence, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
+import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
+import {
+  evaluatorModeClause,
+  evaluatorModeLine,
+  resolveEvaluatorMode,
+  type EffectiveEvaluatorMode,
+  type EvaluatorModeResolution,
+} from "./evaluatorMode.ts";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 
 // Re-exported for the interactive runner's existing importers (and tests) — the implementation
@@ -477,11 +484,15 @@ export interface RoleRunRequest {
   /** Injectable seams for the baseline computation (tests inject fakes so no real worktree/spawn
    *  is needed). Defaults use the real git/provision/exec seams. */
   baselineCommandDeps?: VerifiedBaselineDeps;
-  /** INTERNAL (evaluator-only; no CLI/MCP surface yet): run the contract's verify commands (+ the
-   *  existing-suite command) ONCE in the graded workspace — the temp WIP worktree on a `useWorktree`
-   *  run — before the session, inject the runner-owned `[HARNESS EVIDENCE]` block into the task and
-   *  persist the bundle under `.sparra/evidence/` (`evidencePath`). Rejected pre-launch for any other
-   *  role. Unset → today's behavior, byte-for-byte. */
+  /** Per-call `evaluator.mode` (evaluator-only): HOW the judge obtains its evidence — `exercise`,
+   *  `evidence` (the harness-run `[HARNESS EVIDENCE]` bundle), `inspect` (read-only) or `auto`
+   *  (resolved per fallback attempt). Unknown values and non-evaluator roles throw pre-launch.
+   *  Absent → the config value (default `auto`). */
+  evaluatorMode?: EvaluatorMode;
+  /** Seam (evaluator-only; no CLI/MCP surface): compute the `[HARNESS EVIDENCE]` bundle EAGERLY and
+   *  show it to every attempt, whatever its mode (the bundle drives the exercise status only on an
+   *  `evidence`-mode final attempt). Ignored for an `inspect` run. Rejected pre-launch for any other
+   *  role. Unset → the mode decides. */
   harnessEvidence?: boolean;
   /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
   harnessEvidenceDeps?: Partial<EvidenceDeps>;
@@ -610,9 +621,12 @@ export interface RoleRunResult {
    *  reflect`, whose bundle rightly excludes the holdout-bearing evaluator traces. Uniquely named,
    *  so runs that reuse item ids never clobber each other. */
   verdictPath?: string;
-  /** Evaluator `harnessEvidence` runs only: the persisted runner-owned evidence bundle (JSON under
-   *  `.sparra/evidence/`). Absent when the opt-in is off or the write failed. */
+  /** Evaluator only, when the FINAL attempt ran in `evidence` mode (or the `harnessEvidence` seam was
+   *  set): the persisted runner-owned evidence bundle (JSON under `.sparra/evidence/`). Absent
+   *  otherwise or when the write failed. */
   evidencePath?: string;
+  /** Evaluator only: the FINAL attempt's requested / effective evaluator mode and the `auto` reason. */
+  evaluatorMode?: EvaluatorModeResolution;
   /** Dir the run streamed its transcript to (`NN-role.md` inside). For a non-evaluator role this
    *  is holdout-free (holdout is dropped from its scope) and the conductor may tail it for live
    *  progress; the EVALUATOR's trace dir is holdout-bearing and is NOT exposed over MCP. */
@@ -857,7 +871,8 @@ async function roleSystemPrompt(
   allowVerify = false,
   inProcessMcp = true,
   onWorktreeBoundary = false,
-  holdoutText?: string
+  holdoutText?: string,
+  evaluatorMode: EffectiveEvaluatorMode = "exercise"
 ): Promise<string> {
   // Every forbid role's template passes the system-prompt wall; only the evaluator may see holdout.
   const template =
@@ -871,6 +886,8 @@ async function roleSystemPrompt(
     // Codex evaluator's STATIC prompt carries no phantom `mcp__exercise__` mandate. Default true keeps
     // the base (non-attempt) assembly and every non-evaluator role byte-identical.
     EXERCISE_RUN_INSTRUCTION: exerciseRunInstruction(inProcessMcp),
+    // Evaluator template only: the per-attempt mode clause ("" for `exercise`, so unchanged there).
+    EVALUATOR_MODE: evaluatorModeClause(evaluatorMode),
     EXISTING_TESTS: existingTestsText(ctx),
     RUBRIC: rubricText(ctx),
     CALIBRATION: calibrationText(ctx),
@@ -1059,7 +1076,8 @@ function renderInteractiveVerdict(
   threshold: number,
   fallbackFrom?: { backend: string; model?: string },
   retired: RetiredHoldout[] = [],
-  evidencePath?: string
+  evidencePath?: string,
+  evaluatorMode?: EvaluatorModeResolution
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   const failed = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
@@ -1067,7 +1085,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1247,6 +1265,16 @@ export function validateHarnessEvidence(req: RoleRunRequest): void {
   if (req.roleKind !== "evaluator") {
     throw new Error(`harnessEvidence is evaluator-only; rejected for "${req.roleKind}". Drop it, or run an evaluator role.`);
   }
+}
+
+/** VALIDATE a per-call `evaluatorMode` pre-launch: evaluator-only, and a known mode. Called by the
+ *  `runRole` choke point and the MCP adapter before any probe, worktree or session. No-op when unset. */
+export function validateEvaluatorMode(req: RoleRunRequest): void {
+  if (req.evaluatorMode === undefined) return;
+  if (req.roleKind !== "evaluator") {
+    throw new Error(`evaluatorMode is evaluator-only; rejected for "${req.roleKind}". Drop it, or run an evaluator role.`);
+  }
+  parseEvaluatorMode(req.evaluatorMode);
 }
 
 /** Neutral marker that replaces `.sparra/…` references in a conductor-authored brief — a short
@@ -1472,6 +1500,8 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateReportPath(req);
   // Pre-launch harness-evidence guard (evaluator-only): before any worktree add or session.
   validateHarnessEvidence(req);
+  // Pre-launch evaluator-mode guard (evaluator-only, known value): same placement.
+  validateEvaluatorMode(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
@@ -1834,18 +1864,27 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // workspace-write (default) or the opt-in danger-full-access for a gate Seatbelt denies outright
   // (iOS/CoreSimulatorService). Other read-only roles (reviewer, contract-generator) never get it.
   // `onLinkedWorktree` was probed once above (git-free for in-place runs).
+  // The evaluator's requested mode: an explicit one holds for every attempt (only `auto` is resolved
+  // per attempt, below), so an `inspect` run is read-only throughout — never the relaxed sandbox, no
+  // exercise tool, no bundle, and none of the exercise-sandbox warnings.
+  const requestedMode: EvaluatorMode | undefined = evaluator ? (req.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto") : undefined;
+  const inspectRun = requestedMode === "inspect";
+  // A pure read of the contract + config (nothing runs): `auto` with nothing to run stays `exercise`.
+  const evidenceCommandCount = evaluator ? assembleEvidenceCommands(ctx, contract).length : 0;
   const exerciseMode = exerciseSandboxMode({
-    judge: isSandboxedJudge(roleKind),
+    judge: isSandboxedJudge(roleKind) && !inspectRun,
     sandbox: ctx.config.exercise.sandbox,
     hasBranch: !!ctx.store.data.build.branch,
     isWorktree: onLinkedWorktree,
   });
   const exerciseScratch = exerciseMode !== "read-only";
-  const refusal = fullAccessRefusalWarning({
-    requested: ctx.config.exercise.sandbox,
-    mode: exerciseMode,
-    roleLabel: `role-run-${roleKind}`,
-  });
+  const refusal = inspectRun
+    ? undefined
+    : fullAccessRefusalWarning({
+        requested: ctx.config.exercise.sandbox,
+        mode: exerciseMode,
+        roleLabel: `role-run-${roleKind}`,
+      });
   if (refusal) warn(refusal);
   const integrityDeps = req.integrityDeps ?? realIntegrityDeps();
 
@@ -1892,22 +1931,23 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // contract text under a generator-report label. Throws on a bad path / wrong role kind before any
   // backend call. "" when no reportPath was supplied.
   const reportBlock = await resolveReportBlock(req, holdoutText);
-  // Harness evidence (evaluator opt-in): the runner runs the gates ONCE in THIS workspace — after dep
-  // provisioning above (so they can run) and the fail-closed input reads (so a rejected request
-  // spends nothing), and before the integrity snapshot and the session below, so its test
-  // caches/writes are part of the baseline the integrity guard compares against and are never
-  // attributed to the evaluator.
+  // Harness evidence: the runner runs the gates ONCE in THIS workspace — after dep provisioning above
+  // (so they can run) and the fail-closed input reads (so a rejected request spends nothing), and
+  // before the integrity snapshot and the session, so its test caches/writes are part of the baseline
+  // the integrity guard compares against and are never attributed to the evaluator. The
+  // `harnessEvidence` seam computes it here, eagerly; otherwise it is computed LAZILY, right before
+  // the first attempt that resolves to `evidence` (see the fallback loop).
   let evidence: HarnessEvidence | undefined;
-  if (req.harnessEvidence && evaluator) {
+  const computeEvidence = async (): Promise<HarnessEvidence> => {
     const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
-    evidence = await prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
-  }
+    return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
+  };
+  if (req.harnessEvidence && evaluator && !inspectRun) evidence = await computeEvidence();
   const contractBlock = contract.trim() ? `\nAGREED CONTRACT (satisfy/grade against THIS):\n---\n${contract.trim()}\n---\n` : "";
   const environment = roleKind === "generator" ? await environmentNotesSection(ctx.paths) : "";
   let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${contractBlock}${conventions}${memory}`;
   if (evaluator) {
-    task += holdoutSection(holdoutText); // injected ONLY here
-    if (evidence) task += `\n${evidence.block}`;
+    task += holdoutSection(holdoutText); // injected ONLY here; the evidence block is added per attempt
   } else {
     // Throws BEFORE any backend call if the brief/contract leak the holdout — but with a
     // SANITIZED message (the raw assertion includes a holdout snippet; don't surface it).
@@ -1985,7 +2025,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
 
   // Snapshot the artifact surface before an exercise that may write (Codex workspace-write); the
   // source-integrity guard reverts + reports any artifact mutation the evaluator makes below.
-  const snap = exerciseScratch ? snapshotArtifact(workspace, integrityDeps) : undefined;
+  // Re-baselined after a LAZY evidence bundle (in the fallback loop), so the bundle's own writes are
+  // never integrity violations; `earlierMutations` keeps what an earlier attempt wrote (reverted).
+  let snap = exerciseScratch ? snapshotArtifact(workspace, integrityDeps) : undefined;
+  const earlierMutations: string[] = [];
 
   // For a WRITER role, snapshot the CONTENT of every file dirty at run start, so we can detect a
   // generator that made no real change (the permission-starved / blocked no-progress case) and
@@ -2078,6 +2121,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   };
   let res!: RunResult;
   let ranRole: RoleConfig = role;
+  let ranMode: EvaluatorModeResolution | undefined; // the evaluator mode the FINAL attempt ran in
   let appleWarned = false; // at most once per role-run, on the first OS-sandboxed judge attempt
   for (let i = 0; i < chain.length; i++) {
     const attempt = chain[i]!;
@@ -2085,7 +2129,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (i > 0 && limitedBackends.has(be)) continue; // a fallback on an already-limited backend can't help
     ranRole = attempt;
     warnIfHoldoutReachable(be);
-    if (isSandboxedJudge(roleKind) && !appleWarned) {
+    if (isSandboxedJudge(roleKind) && !inspectRun && !appleWarned) {
       const appleWarning = appleSandboxWarning({
         hasOsSandbox: getBackend(be).capabilities.sandbox,
         mode: exerciseMode,
@@ -2105,6 +2149,26 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // hand the evaluator native-runner guidance instead. Recomputed per attempt so a Claude→Codex
     // (or Codex→Claude) fallback gets the right tools + guidance, never a statically-chosen one.
     const attemptInProcessMcp = getBackend(be).capabilities.inProcessMcp;
+    // The evaluator mode for THIS attempt (`auto` re-resolves on the attempt's backend).
+    const attemptMode = requestedMode
+      ? resolveEvaluatorMode({
+          requested: requestedMode,
+          inProcessMcp: attemptInProcessMcp,
+          mechanism: ctx.config.exercise.mechanism,
+          evidenceCommandCount,
+        })
+      : undefined;
+    ranMode = attemptMode;
+    if (attemptMode?.effective === "evidence" && !evidence) {
+      // LAZY bundle, at most once, before the first `evidence` attempt. With the integrity guard
+      // armed, an earlier attempt's artifact writes are reverted + kept as violations FIRST, then the
+      // baseline is re-taken after the bundle so its own writes never count against the judge.
+      if (snap) earlierMutations.push(...enforceArtifactIntegrity(workspace, snap, integrityDeps));
+      evidence = await computeEvidence();
+      if (snap) snap = snapshotArtifact(workspace, integrityDeps);
+    }
+    const attemptEvidence =
+      evidence && (attemptMode?.effective === "evidence" || req.harnessEvidence) ? `\n${evidence.block}` : "";
     const attemptSystem = exerciser
       ? await roleSystemPrompt(
           ctx,
@@ -2113,7 +2177,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           req.allowVerify,
           attemptInProcessMcp,
           onLinkedWorktree, // U-2: same boundary signal for per-attempt re-assembly
-          holdoutText
+          holdoutText,
+          attemptMode?.effective
         )
       : system;
     // KNOWN-limits block for a JUDGE on THIS attempt's backend (skipped for non-judge roles). A
@@ -2124,6 +2189,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // scratch TMPDIR → UN-RUN, not FAIL.
     const attemptTask = isSandboxedJudge(roleKind)
       ? task +
+        attemptEvidence +
         judgeCapabilityNotesText({
           backendId: be,
           hasOsSandbox: getBackend(be).capabilities.sandbox,
@@ -2143,7 +2209,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       ...commonReq,
       prompt: attemptTask,
       systemPrompt: attemptSystem,
-      ...(exerciser && attemptInProcessMcp ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers } : {}),
+      ...(exerciser && attemptInProcessMcp && attemptMode?.effective !== "inspect"
+        ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers }
+        : {}),
       backend: attempt.backend,
       model: attempt.model,
       effort: attempt.effort,
@@ -2264,7 +2332,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // F1: informational brief-remap neutralization count — present only when > 0 (a worktree remap
     // that neutralized a .sparra prose reference); absent for an in-place run / no-.sparra brief.
     remapCount: remapCount > 0 ? remapCount : undefined,
-    ...(evidence?.evidencePath ? { evidencePath: evidence.evidencePath } : {}),
+    // The bundle is this result's evidence only when the FINAL attempt graded from it (or the seam).
+    ...(evidence?.evidencePath && (ranMode?.effective === "evidence" || req.harnessEvidence) ? { evidencePath: evidence.evidencePath } : {}),
+    ...(ranMode ? { evaluatorMode: ranMode } : {}),
     // Inputs the guard refused this role (see `degraded`). Only READ tools count: a refused write or
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
@@ -2460,7 +2530,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // under workspace-write): detect + REVERT any write to the tracked artifact surface the judge made
   // during its exercise/verify probe, and report the mutated paths. Computed ONCE here so both the
   // evaluator (verdict-forcing) and the contract-evaluator (error-reporting) branches share it.
-  const mutatedArtifacts = snap ? enforceArtifactIntegrity(workspace, snap, integrityDeps) : [];
+  const mutatedArtifacts = [
+    ...new Set([...earlierMutations, ...(snap ? enforceArtifactIntegrity(workspace, snap, integrityDeps) : [])]),
+  ].sort();
 
   if (evaluator) {
     // Redact any holdout the evaluator quoted, so it can't reach the conductor via
@@ -2470,7 +2542,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // verifications actually ran; override feeds the pass gate above and the pivot/build branches.
     // `result.resultText` (not raw `res.resultText`) so a verdict recovered by the cap-death re-ask
     // above is what gets parsed; identical to `res.resultText` when no re-ask recovered anything.
-    const { verdict: parsedVerdict, modelVerdict } = parseVerdictDecision(ctx, result.resultText, exerciser?.exerciseStatus());
+    // An `evidence`-mode final attempt graded from the harness-run bundle: ITS status overrides both
+    // the model's self-report and anything the exerciser observed.
+    const bundleStatus = ranMode?.effective === "evidence" ? evidence?.bundle.status : undefined;
+    const { verdict: parsedVerdict, modelVerdict } = parseVerdictDecision(ctx, result.resultText, bundleStatus ?? exerciser?.exerciseStatus());
     // U3: build the durable retirement records from the UN-redacted contradictions — holdoutId is a
     // content hash of the ORIGINAL holdout text (must be computed before redaction), while the
     // clause/reason are holdout-redacted for the conductor-facing file/header.
@@ -2511,7 +2586,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     result.ok = res.ok && verdict.verdict === "pass";
     // Pass `ranRole` (the actual grader) — NOT the requested `role` — so the header names who
     // actually graded. When a fallback occurred, append a note naming the requested identity.
-    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath);
+    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode);
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence
     // for `sparra reflect` (whose bundle excludes the holdout-bearing evaluator traces). The token

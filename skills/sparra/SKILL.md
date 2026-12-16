@@ -148,6 +148,12 @@ knob list is also in `docs/configuration.md`. The few that matter most:
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. `role run`/`eval
   --exercise-mechanism <m>` and MCP `run_role`'s `exerciseMechanism` override it for one role-run
   (e.g. `ios` for an iOS unit in a repo configured `cli`); its settings still come from the config.
+- **`evaluator.mode`** — `auto` (default) | `exercise` | `evidence` | `inspect`: how the evaluator gets
+  its evidence. `exercise` = it runs the gates; `evidence` = the harness runs the contract's verify
+  commands once and the judge grades that `[HARNESS EVIDENCE]` bundle (its status drives
+  `exerciseStatus`); `inspect` = read-only, nothing executed. `auto` → `exercise` on Claude / a
+  web·ios·computer-use mechanism / a contract with nothing to run, else `evidence` (Codex, agy), per
+  fallback attempt. Evaluator-only per-call override: `--evaluator-mode <m>`, MCP `evaluatorMode`.
 - **`build.verifyCommands`** — commands the **generator** may self-run (auto-approved) to stop
   "writing blind" (typecheck/test/build). Gated to a worktree boundary; an in-place `run_role` can
   opt in with `allowVerify: true` / `--verify`.

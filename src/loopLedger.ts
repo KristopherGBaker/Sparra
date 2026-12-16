@@ -53,6 +53,15 @@ export interface LoopLedgerRecord {
   pass?: boolean;
   score?: number;
   sameModelGrade?: boolean;
+  /** Evaluator only: the requested / effective evaluator mode and the `auto` reason (metadata). */
+  evaluatorMode?: LoopEvaluatorMode;
+}
+
+/** The evaluator-mode metadata a ledger line carries — mode names + the fixed `auto` reason line. */
+export interface LoopEvaluatorMode {
+  requested: string;
+  effective: string;
+  reason?: string;
 }
 
 /** `<root>/.sparra/loop` — the parent of every loop dir. */
@@ -110,6 +119,7 @@ export interface LoopRunOutcome {
   outPath?: string;
   verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
   sameModelGrade?: boolean;
+  evaluatorMode?: LoopEvaluatorMode;
 }
 
 export interface LoopLedgerDeps {
@@ -149,6 +159,11 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
     if (Number.isFinite(res.verdict.weightedTotal)) rec.score = res.verdict.weightedTotal;
   }
   if (typeof res.sameModelGrade === "boolean") rec.sameModelGrade = res.sameModelGrade;
+  // Rebuilt from its three named string keys, so nothing else on the object rides into the ledger.
+  const m = res.evaluatorMode;
+  if (m && typeof m.requested === "string" && typeof m.effective === "string") {
+    rec.evaluatorMode = { requested: m.requested, effective: m.effective, ...(typeof m.reason === "string" ? { reason: m.reason } : {}) };
+  }
   return rec;
 }
 

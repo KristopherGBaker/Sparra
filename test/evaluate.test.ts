@@ -1713,3 +1713,209 @@ describe("evaluateItem — harness evidence (internal opt-in)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("evaluateItem — evaluator.mode", () => {
+  const CONTRACT = "## Item\nx\n\n## I will verify by\n- `npm test` → exit 0\n- `npm run typecheck`\n\n## Assertions\n1. y\n";
+  const UNOBSERVED = "Unobserved pass";
+  const verdictJson = (exerciseStatus?: string) =>
+    '```json\n{"assertions":[{"id":1,"pass":true,"evidence":"ok"}],' +
+    '"scores":{"design":90,"originality":90,"craft":90,"functionality":90},"verdict":"pass",' +
+    (exerciseStatus ? `"exerciseStatus":"${exerciseStatus}",` : "") +
+    '"blocking":[],"notes":"n"}\n```';
+
+  /** Fake evidence runner: every command exits per `outcome` (`ran` exit 0, `mixed` the 2nd times
+   *  out, `blocked` all time out); `log` records the call order shared with the session. */
+  function evidence(outcome: "ran" | "mixed" | "blocked", log: string[] = []) {
+    const calls: string[] = [];
+    const deps: Partial<EvidenceDeps> = {
+      runCommandFn: async (_w, command) => {
+        calls.push(command);
+        log.push("evidence");
+        const timedOut = outcome === "blocked" || (outcome === "mixed" && calls.length === 2);
+        return { ran: true, command, exitCode: timedOut ? null : 0, stdout: "", stderr: "", timedOut };
+      },
+      headFn: () => "abc1234",
+      dirtyFn: () => false,
+      nowFn: () => 0,
+    };
+    return { calls, deps };
+  }
+  const stub = (status: "none" | "blocked" | "ran") => (): Exerciser => ({
+    mcpServers: { exercise: {} as never },
+    allowedTools: ["mcp__exercise__run_command"],
+    guidance: "",
+    exerciseStatus: () => status,
+  });
+
+  async function evalMode(ctx: Ctx, dir: string, over: Partial<Parameters<typeof evaluateItem>[0]>, resultText = PASS_JSON, log: string[] = []) {
+    const rec = recorder(resultText);
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: CONTRACT, workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: async (p) => {
+        log.push("session");
+        return rec.fn(p);
+      },
+      integrityDeps: cleanIntegrityDeps,
+      ...over,
+    });
+    return { out, rec, verdictText: fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8") };
+  }
+  const evidenceFiles = (ctx: Ctx) => (fs.existsSync(ctx.paths.evidence) ? fs.readdirSync(ctx.paths.evidence, { recursive: true }) : []);
+
+  it("default config + Claude (auto → exercise): no bundle, MCP attached, mode recorded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidence("ran");
+    const { out, rec, verdictText } = await evalMode(ctx, dir, { harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    expect(rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(rec.calls[0]!.prompt).toContain("Exercise the artifact for real");
+    expect(rec.calls[0]!.mcpServers).toBeDefined();
+    expect(rec.calls[0]!.allowedTools).toContain("mcp__exercise__run_command");
+    expect(out.evaluatorMode).toMatchObject({ requested: "auto", effective: "exercise" });
+    expect(verdictText).toMatch(/- evaluator mode: \*\*exercise\*\* \(requested auto — .+\)/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("explicit exercise on Codex: no bundle, native-runner guidance as today", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidence("ran");
+    const { rec, out } = await evalMode(ctx, dir, { role: { backend: "codex", model: "gpt" }, evaluatorMode: "exercise", harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(rec.calls[0]!.mcpServers).toBeUndefined();
+    expect(rec.calls[0]!.systemPrompt).toMatch(/cannot observe or classify exit codes/i);
+    expect(rec.calls[0]!.systemPrompt).not.toContain("EVIDENCE MODE");
+    expect(out.evaluatorMode).toEqual({ requested: "exercise", effective: "exercise" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evidence: the bundle runs before the session, is in the task and the prompt clause, and the mode is recorded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const log: string[] = [];
+    const ev = evidence("ran", log);
+    const { out, rec, verdictText } = await evalMode(ctx, dir, { evaluatorMode: "evidence", harnessEvidenceDeps: ev.deps }, PASS_JSON, log);
+    expect(log).toEqual(["evidence", "evidence", "session"]);
+    expect(rec.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(rec.calls[0]!.prompt).toContain("Judge the artifact from the harness evidence");
+    expect(rec.calls[0]!.systemPrompt).toContain("EVIDENCE MODE");
+    expect(out.evidencePath).toBeDefined();
+    expect(out.evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    expect(verdictText).toContain("- evaluator mode: **evidence** (requested evidence)\n");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evidence: the bundle status overrides the model's self-report (ran over blocked, mixed, blocked → fail)", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ran = await evalMode(ctx, dir, { evaluatorMode: "evidence", harnessEvidenceDeps: evidence("ran").deps }, verdictJson("blocked"));
+    expect(ran.out.verdict.exerciseStatus).toBe("ran");
+    expect(ran.out.verdict.verdict).toBe("pass");
+    const mixed = await evalMode(ctx, dir, { evaluatorMode: "evidence", harnessEvidenceDeps: evidence("mixed").deps }, verdictJson("ran"));
+    expect(mixed.out.verdict.exerciseStatus).toBe("mixed");
+    const blocked = await evalMode(ctx, dir, { evaluatorMode: "evidence", harnessEvidenceDeps: evidence("blocked").deps }, verdictJson("ran"));
+    expect(blocked.out.verdict.exerciseStatus).toBe("blocked");
+    expect(blocked.out.verdict.verdict).toBe("fail");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evidence on a Claude role: the bundle also overrides the exerciser's own observations", async () => {
+    const { ctx, dir } = await makeCtx();
+    const { out } = await evalMode(
+      ctx, dir,
+      { role: { backend: "claude", model: "opus" }, evaluatorMode: "evidence", harnessEvidenceDeps: evidence("ran").deps, buildExerciserFn: stub("blocked") },
+      verdictJson("ran")
+    );
+    expect(out.verdict.exerciseStatus).toBe("ran");
+    expect(out.verdict.verdict).toBe("pass");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("observed-run gate: an observed bundle (ran|mixed) satisfies it; blocked fails; exercise mode still demotes", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.exercise.mechanism = "cli";
+    const claude = { backend: "claude", model: "opus" };
+    const run = (over: Partial<Parameters<typeof evaluateItem>[0]>) => evalMode(ctx, dir, { role: claude, buildExerciserFn: stub("none"), ...over });
+    const ran = await run({ evaluatorMode: "evidence", harnessEvidenceDeps: evidence("ran").deps });
+    expect(ran.out.verdict.verdict).toBe("pass");
+    expect(ran.out.verdict.blocking.join(" ")).not.toContain(UNOBSERVED);
+    const mixed = await run({ evaluatorMode: "evidence", harnessEvidenceDeps: evidence("mixed").deps });
+    expect(mixed.out.verdict.blocking.join(" ")).not.toContain(UNOBSERVED);
+    expect(mixed.out.verdict.verdict).toBe("pass");
+    const blocked = await run({ evaluatorMode: "evidence", harnessEvidenceDeps: evidence("blocked").deps });
+    expect(blocked.out.verdict.verdict).toBe("fail");
+    const exercise = await run({ evaluatorMode: "exercise", harnessEvidenceDeps: evidence("ran").deps });
+    expect(exercise.out.verdict.verdict).toBe("fail");
+    expect(exercise.out.verdict.blocking.join(" ")).toContain(UNOBSERVED);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("inspect: no bundle, no exercise tool, the read-only clause, and no observed-run demotion", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.exercise.mechanism = "cli";
+    const ev = evidence("ran");
+    const { out, rec, verdictText } = await evalMode(ctx, dir, {
+      role: { backend: "claude", model: "opus" }, evaluatorMode: "inspect", harnessEvidenceDeps: ev.deps, buildExerciserFn: stub("none"),
+    });
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    expect(rec.calls[0]!.mcpServers).toBeUndefined();
+    expect(rec.calls[0]!.allowedTools ?? []).not.toContain("mcp__exercise__run_command");
+    expect(rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(rec.calls[0]!.prompt).toContain("Inspect the artifact read-only");
+    expect(rec.calls[0]!.systemPrompt).toContain("INSPECT MODE");
+    expect(out.verdict.verdict).toBe("pass");
+    expect(out.verdict.blocking.join(" ")).not.toContain(UNOBSERVED);
+    expect(out).not.toHaveProperty("evidencePath");
+    expect(verdictText).toContain("- evaluator mode: **inspect** (requested inspect)\n");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("inspect never relaxes the sandbox, where exercise on the same setup does", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x";
+    ctx.config.exercise.sandbox = "danger-full-access";
+    const codex = { backend: "codex", model: "gpt" };
+    const ex = await evalMode(ctx, dir, { role: codex, evaluatorMode: "exercise" });
+    expect(ex.rec.calls[0]!.exerciseScratch).toBe(true);
+    const ins = await evalMode(ctx, dir, { role: codex, evaluatorMode: "inspect" });
+    expect(ins.rec.calls[0]!.exerciseScratch).toBeUndefined();
+    expect(ins.rec.calls[0]!.sandbox).not.toBe("danger-full-access");
+    expect(ins.rec.calls[0]!.readOnly).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("auto on Codex with verify commands → evidence, its reason recorded; with none → exercise", async () => {
+    const { ctx, dir } = await makeCtx();
+    const codex = { backend: "codex", model: "gpt" };
+    const ev = evidence("ran");
+    const { out, rec, verdictText } = await evalMode(ctx, dir, { role: codex, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls.length).toBeGreaterThan(0);
+    expect(rec.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(out.evaluatorMode?.effective).toBe("evidence");
+    expect(verdictText).toContain(`- evaluator mode: **evidence** (requested auto — ${out.evaluatorMode!.reason})\n`);
+
+    const none = evidence("ran");
+    const empty = await evaluateItem({
+      ctx, item: ITEM, contractText: "contract", workspaceDir: dir, round: 2, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: recorder().fn, integrityDeps: cleanIntegrityDeps, role: codex, harnessEvidenceDeps: none.deps,
+    });
+    expect(none.calls).toHaveLength(0);
+    expect(empty.evaluatorMode?.effective).toBe("exercise");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the build loop honors config evaluator.mode; an explicit arg overrides it", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.evaluator.mode = "evidence";
+    const viaConfig = evidence("ran");
+    const a = await evalMode(ctx, dir, { harnessEvidenceDeps: viaConfig.deps });
+    expect(viaConfig.calls.length).toBeGreaterThan(0);
+    expect(a.rec.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(a.out.evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    const overridden = evidence("ran");
+    const b = await evalMode(ctx, dir, { evaluatorMode: "exercise", harnessEvidenceDeps: overridden.deps });
+    expect(overridden.calls).toHaveLength(0);
+    expect(b.rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

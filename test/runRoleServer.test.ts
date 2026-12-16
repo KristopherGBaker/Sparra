@@ -79,7 +79,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       fallbackFrom: true, sameModelGrade: true, verifyGateWarning: true, remapCount: true,
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true, endReason: true,
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
-      evidencePath: true,
+      evidencePath: true, evaluatorMode: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -97,6 +97,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       authFailure: { backend: "codex", model: "gpt-complete", hint: "run `codex logout && codex login`" },
       sessionCostUsd: 15.06, sessionTokens: 4321, budgetExceeded: true,
       evidencePath: "/p/.sparra/evidence/role-run-evaluator-x.evidence.json",
+      evaluatorMode: { requested: "auto", effective: "evidence", reason: "r" },
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -109,7 +110,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
-      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath",
+      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "evaluatorMode",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -687,5 +688,60 @@ describe("run_role handler — stale-only promptDrift once per server instance",
     expect(g.pass(conflict)).toBe(conflict);
     expect(g.pass(conflict)).toBe(conflict);
     expect(g.pass({ stale: ["z"], conflict: [], note: "other" })).toBeNull(); // at most once per process
+  });
+});
+
+describe("run_role evaluatorMode — validated before the probe, forwarded, and on the evaluator payload", () => {
+  const fakeCtx = (dir: string): Ctx => ({ root: dir, paths: new Paths(dir), config: defaultConfig() }) as unknown as Ctx;
+  function harness() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evmode-"));
+    const ctx = fakeCtx(dir);
+    const autoProbeFn = vi.fn(async () => {});
+    const runRoleFn = vi.fn(async () =>
+      baseResult({
+        roleKind: "evaluator",
+        verdict: { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any,
+        evaluatorMode: { requested: "evidence", effective: "evidence" },
+      })
+    );
+    const deps = { loadCtxFn: (async () => ctx) as never, autoProbeFn: autoProbeFn as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never };
+    return { dir, deps, autoProbeFn, runRoleFn };
+  }
+
+  it("an unknown value is a tool error with neither the probe nor the runner called", async () => {
+    const h = harness();
+    const res = await handleRunRole(h.dir, { roleKind: "evaluator", evaluatorMode: "bogus" as never }, undefined, h.deps);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toMatch(/evaluatorMode must be one of/);
+    expect(h.autoProbeFn).not.toHaveBeenCalled();
+    expect(h.runRoleFn).not.toHaveBeenCalled();
+    fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("a non-evaluator role is a tool error with neither the probe nor the runner called", async () => {
+    const h = harness();
+    const res = await handleRunRole(h.dir, { roleKind: "reviewer", brief: "review", evaluatorMode: "evidence" }, undefined, h.deps);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toMatch(/evaluatorMode is evaluator-only/);
+    expect(h.autoProbeFn).not.toHaveBeenCalled();
+    expect(h.runRoleFn).not.toHaveBeenCalled();
+    fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("an evaluator's mode reaches runRole and comes back on the payload", async () => {
+    const h = harness();
+    const res = await handleRunRole(h.dir, { roleKind: "evaluator", evaluatorMode: "evidence" }, undefined, h.deps);
+    expect(res.isError).toBeUndefined();
+    expect((h.runRoleFn.mock.calls[0] as unknown[])[0]).toMatchObject({ roleKind: "evaluator", evaluatorMode: "evidence" });
+    expect(JSON.parse(res.content[0]!.text).evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    expect("evaluatorMode" in toRunRoleRequest(fakeCtx(h.dir), { roleKind: "evaluator" })).toBe(false);
+    fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("buildRunRolePayload carries evaluatorMode on the evaluator branch only", () => {
+    const evaluatorMode = { requested: "auto" as const, effective: "evidence" as const, reason: "r" };
+    const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
+    expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, evaluatorMode }), 75).evaluatorMode).toEqual(evaluatorMode);
+    expect(buildRunRolePayload(baseResult({ roleKind: "generator" }), 75)).not.toHaveProperty("evaluatorMode");
   });
 });

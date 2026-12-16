@@ -101,7 +101,7 @@ output). Wire it into Claude Code pointed at your project:
 
 Then the model calls `run_role({ roleKind, brief|briefPath, contractPath, workspace,
 holdoutPath, backend, model, effort, out, maxBudgetUsd, maxTurns, allowVerify, worktree, keepWorktree,
-unitWorktree, expectedHead, evalBaseRef, crossModelBaseline, loop, exerciseMechanism })`. `loop: { id, unit }` records
+unitWorktree, expectedHead, evalBaseRef, crossModelBaseline, loop, exerciseMechanism, evaluatorMode })`. `loop: { id, unit }` records
 the role-run in that loop's ledger (see [Loop ledger](#loop-ledger)).
 `worktree` (read-only judge roles — `evaluator`, `reviewer`, **and `contract-evaluator`**) runs the
 eval/review/critique in a **temporary, throwaway linked git worktree** snapshotted from `workspace`'s
@@ -234,6 +234,14 @@ adversarial pass (e.g. `xhigh`) without editing config. `maxBudgetUsd` overrides
 instead of falling back to the config cap. **Unlike `maxBudgetUsd`, a `0` here is NOT an unlimited
 sentinel:** only a positive integer is honored; `0`/negative/fractional (an unbounded turn cap is a
 footgun) falls back to the config default, as does omitting it.
+`evaluatorMode` (`inspect|evidence|exercise|auto`; CLI `--evaluator-mode <m>` on `role run --kind
+evaluator` and `eval`; **evaluator only**) sets `evaluator.mode` for that one call — how the judge
+obtains its evidence: `exercise` (it runs the gates), `evidence` (the runner runs the contract's verify
+commands once and the judge grades that `[HARNESS EVIDENCE]` bundle, whose status drives
+`exerciseStatus`), `inspect` (read-only, nothing executed, runtime-only assertions un-run) or `auto`
+(re-resolved per fallback attempt: `exercise` on Claude / a web·ios·computer-use mechanism / a contract
+with nothing to run, else `evidence`). An unknown value, or any other role, is rejected before the
+auto-probe and any backend call. See [build loop — evaluator modes](build-loop.md#evaluator-modes).
 `exerciseMechanism` (`cli|web|ios|computer-use|custom`; CLI `--exercise-mechanism <m>` on `role run`
 and `eval`) sets `exercise.mechanism` for that one role-run — a loop whose units touch both a CLI and
 an iOS app can say "exercise this unit via `ios`" without editing `.sparra/config.yaml`. Everything in
@@ -374,12 +382,16 @@ the run ended**, and every writer result carries:
   contract NAMES** such a path (matched on the repo-relative path, never a bare basename, so the
   warning stays worth reading). Advisory, not a failure: commit the file in the source, or drop it
   from the contract, before the round.
-- **`evidencePath`** (evaluator only; **internal**, not yet user-exposed) — the runner-owned
-  **harness evidence** bundle: the contract's verify commands (+ the existing-suite command) the
-  runner ran ONCE in the graded workspace before the session, as JSON under `.sparra/evidence/`
-  (see [build-loop](build-loop.md)). Present only when the evaluator ran with the internal
-  `harnessEvidence` request option — there is no CLI flag or MCP input for it yet — and the write
-  succeeded. Holdout-safe (a path; commands come from the contract/config only).
+- **`evidencePath`** (evaluator only) — the runner-owned **harness evidence** bundle: the
+  contract's verify commands (+ the existing-suite command) the runner ran ONCE in the graded
+  workspace before the session, as JSON under `.sparra/evidence/` (see
+  [build-loop](build-loop.md#evaluator-modes)). Present only when the FINAL attempt ran in `evidence`
+  mode (`evaluatorMode`, or `auto` on Codex/agy) and the write succeeded. Holdout-safe (a path;
+  commands come from the contract/config only).
+- **`evaluatorMode`** (evaluator only) — `{ requested, effective, reason? }`: the mode asked for
+  (`evaluatorMode` / `evaluator.mode`), the one the final attempt ran in, and — for `auto` — why it
+  resolved that way. Kept in the parent summary; also on the verdict's `- evaluator mode:` line and
+  the loop ledger.
 - **`critiquePath`** (`contract-evaluator` only) — where the runner **auto-persisted** the critique,
   set whenever the role produced one, independent of `out`. The critique exists nowhere else: the
   trace records the inlined prompt and short progress notes, not the critique body, so before this
@@ -557,11 +569,12 @@ work, and a non-evaluator role or a missing path is rejected before any backend 
 `--loop <loop-id> --loop-unit <unit-id>` (together — the CLI form of the `loop` MCP arg: records the
 role-run in the [loop ledger](#loop-ledger)), and `--exercise-mechanism <m>` (the CLI form of the
 `exerciseMechanism` MCP arg: this run's `exercise.mechanism`; an unknown value exits 1 before any
-backend call).
+backend call), and `--evaluator-mode <m>` (evaluator only — the CLI form of the `evaluatorMode` MCP
+arg; another role or an unknown value exits 1 before any backend call).
 
 **Standalone WIP eval** has a shortcut — `sparra eval [dir] --contract contract.md
 [--backend codex] [--holdout .sparra/HOLDOUT.md] [--out v.md] [--budget <usd>] [--max-turns <n>]
-[--loop <loop-id> --loop-unit <unit-id>] [--exercise-mechanism <m>] [--json]` (alias for `role run --kind
+[--loop <loop-id> --loop-unit <unit-id>] [--exercise-mechanism <m>] [--evaluator-mode <m>] [--json]` (alias for `role run --kind
 evaluator`, with the brief defaulted) — to grade whatever you've been building, no full
 plan→freeze→build.
 

@@ -5,8 +5,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
-import { EXERCISE_MECHANISMS, parseExerciseMechanism, type ExerciseMechanism } from "../config.ts";
-import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { EVALUATOR_MODES, EXERCISE_MECHANISMS, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism } from "../config.ts";
+import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
@@ -67,6 +67,8 @@ export interface RunRoleToolArgs {
   loop?: { id: string; unit: string };
   /** This run's `exercise.mechanism` (overrides the config value for this call only). */
   exerciseMechanism?: ExerciseMechanism;
+  /** Evaluator only: HOW the judge obtains its evidence (overrides `evaluator.mode` for this call). */
+  evaluatorMode?: EvaluatorMode;
 }
 
 /**
@@ -113,6 +115,7 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     ...(args.loop !== undefined ? { loop: args.loop } : {}),
     // Validated here too (the zod enum guards the wire): an unknown value throws before any call.
     ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
+    ...(args.evaluatorMode !== undefined ? { evaluatorMode: parseEvaluatorMode(args.evaluatorMode) } : {}),
   };
 }
 
@@ -164,6 +167,8 @@ export function buildRunRolePayload(
         verdictPath: r.verdictPath,
         // The runner-owned evidence bundle, only when the evaluator ran with harness evidence.
         ...(r.evidencePath ? { evidencePath: r.evidencePath } : {}),
+        // The final attempt's requested / effective evaluator mode (+ the `auto` reason). Metadata only.
+        ...(r.evaluatorMode ? { evaluatorMode: r.evaluatorMode } : {}),
         outPath: r.outPath,
         tokens: r.tokens,
         costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)
@@ -271,7 +276,7 @@ export function buildRunRolePayload(
 
 const RUN_ROLE_DESC =
   "Run ONE Sparra role once on a chosen backend (claude/codex/…), with the holdout wall enforced " +
-  "server-side. Roles: generator (writes), evaluator (grades + exercises, read-only), " +
+  "server-side. Roles: generator (writes), evaluator (grades, read-only; `evaluatorMode` picks whether it exercises, grades a harness-run evidence bundle, or only inspects), " +
   "contract-generator/contract-evaluator (negotiate 'done', read-only), reviewer (code review, read-only). " +
   "Pass the holdout by PATH only — its contents are never returned, and only the evaluator ever sees them. " +
   "For the evaluator the result is the normalized verdict; the conductor reads verdicts, not holdout. " +
@@ -355,6 +360,7 @@ export async function handleRunRole(
     validateEvalProvenance(req);
     validateBaselineCommand(req);
     validateReportPath(req);
+    validateEvaluatorMode(req);
     validateLoopRef(req.loop);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
@@ -519,6 +525,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           "This run's exercise.mechanism, overriding the config value for THIS call only (e.g. `ios` for an iOS unit in a repo configured `cli`): the evaluator's exerciser + guidance and the generator/reviewer Swift conventions follow it. What the mechanism needs (exercise.web.startCommand, customRecipe, exercise.ios.*) still comes from the trusted config. Omit to use the config value."
+        ),
+      evaluatorMode: z
+        .enum(EVALUATOR_MODES)
+        .optional()
+        .describe(
+          "Evaluator ONLY: HOW the judge obtains its evidence, overriding evaluator.mode for THIS call. `exercise` = it runs the gates itself; `evidence` = the runner runs the contract's verify commands once and injects a [HARNESS EVIDENCE] bundle the judge grades from (the bundle's status drives exerciseStatus; `evidencePath` on the result); `inspect` = read-only, nothing executed, runtime-only assertions come back un-run; `auto` (default) = `exercise` on a backend hosting the in-process exercise MCP (Claude), a web/ios/computer-use mechanism or an empty bundle, else `evidence` — re-resolved per fallback attempt. The result's `evaluatorMode` records {requested, effective, reason}. Rejected before any backend call for another role or an unknown value."
         ),
     },
     async (args, extra) => runRoleHandler(args as RunRoleToolArgs, extra)

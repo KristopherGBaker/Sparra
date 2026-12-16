@@ -56,6 +56,13 @@ contract clause be satisfied through the deviations report (the evaluator otherw
 report JSON). It is evaluator-only; a non-evaluator role or a missing path is rejected before any
 backend call, and its contents are never returned.
 
+`evaluatorMode` (`inspect | evidence | exercise | auto`, evaluator-only) picks how the judge gets
+its evidence; the default comes from `evaluator.mode` (`auto`). Under `auto` a Codex/agy evaluator
+grades a harness-run `[HARNESS EVIDENCE]` bundle (`evidence`), and a Claude one exercises
+(`exercise`). Pass `evidence` to force the bundle, `exercise` to make a sandboxed judge run the gates
+itself, or `inspect` for a read-only judgment whose runtime-only assertions come back un-run. The
+result's `evaluatorMode` `{ requested, effective, reason }` says which mode the final attempt ran in.
+
 ## Decide
 
 - PASS with an independent grade: accept; optionally review with `roleKind: "reviewer"`.

@@ -209,3 +209,24 @@ describe("--exercise-mechanism — accepted by the real parser + validation, an 
     expect(bare.reason).toMatch(/--exercise-mechanism must be one of/);
   });
 });
+
+describe("--evaluator-mode — accepted by the real parser + validation for an evaluator only", () => {
+  it("eval and role run --kind evaluator accept a mode; a bogus, bare or non-evaluator use is rejected pre-model", () => {
+    const ev = acceptArgv(["eval", "--evaluator-mode", "evidence"], { root: tmp });
+    expect(ev.accepted, ev.reason).toBe(true);
+    expect(ev.kind).toBe("evaluator");
+    const rr = acceptArgv(["role", "run", "--kind", "evaluator", "--evaluator-mode", "inspect"], { root: tmp });
+    expect(rr.accepted, rr.reason).toBe(true);
+    for (const m of ["inspect", "evidence", "exercise", "auto"]) expectAccepted(["eval", tmp, "--evaluator-mode", m], `eval ${m}`);
+
+    const bogus = acceptArgv(["eval", tmp, "--evaluator-mode", "bogus"], { root: tmp });
+    expect(bogus.accepted).toBe(false);
+    expect(bogus.reason).toMatch(/--evaluator-mode must be one of: inspect, evidence, exercise, auto/);
+    const bare = acceptArgv(["role", "run", "--kind", "evaluator", "--evaluator-mode"], { root: tmp });
+    expect(bare.accepted).toBe(false);
+    expect(bare.reason).toMatch(/--evaluator-mode must be one of/);
+    const reviewer = acceptArgv(["role", "run", "--kind", "reviewer", "--brief-text", "x", "--evaluator-mode", "evidence"], { root: tmp });
+    expect(reviewer.accepted).toBe(false);
+    expect(reviewer.reason).toMatch(/evaluatorMode is evaluator-only/);
+  });
+});

@@ -224,7 +224,7 @@ naming one loads, drops it, and names it in the one removed-config warning.
 |---|---|---|
 | Phase 0 | skipped | full repo map → `CODEBASE_MAP.md` |
 | Contracts | assertions define "done" | **+ mandatory** no-regression & conforms-to-conventions clauses |
-| Evaluator | exercises the artifact | **+ runs the repo's existing test suite**; new failures = hard fail |
+| Evaluator | exercises the artifact (or grades the harness-run evidence bundle — [`evaluator.mode`](build-loop.md#evaluator-modes)) | **+ runs the repo's existing test suite** (in `evidence` mode the harness runs it in the bundle); new failures = hard fail |
 | Deviation | **free** to depart from the plan when it improves the product | **constrained**: improve only *within the item's scope*; bigger ideas become **proposals** in `.sparra/proposals/` |
 | Git safety | builds in place | builds on a **worktree/branch**; never commits to your main branch |
 

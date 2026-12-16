@@ -358,7 +358,10 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // closing llm-drive paragraph went with it. One existing prompt edited; no new prompt.
     // Regenerated 2026-11-28 (simp-h1): `sparra conduct` was removed, so the CONDUCTOR prompt went
     // with it — 14 → 13 roles. No remaining prompt was edited.
-    expect(h.digest("hex")).toBe("742d9917ca6065b5946b52f6bc41990c7a29cb5a9d0a9c969925a8a67ef0f7d9");
+    // Regenerated 2026-12-16 (em-mode): the EVALUATOR prompt's PROCESS step 1 gained the
+    // `{{EVALUATOR_MODE}}` placeholder (filled "" in `exercise` mode, so the rendered exercise prompt is
+    // byte-identical). One existing prompt edited; no new prompt.
+    expect(h.digest("hex")).toBe("867d9fe04f525e17726c56affb8e1a216aa684cfc82a20b56ed634932867fef0");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

@@ -18,7 +18,8 @@ import { warn } from "../util/log.ts";
  * spawned. Degrade-don't-throw, like `computeVerifiedBaseline`: an infra failure becomes a not-run
  * entry or a note, never an exception that would abort the eval.
  *
- * INTERNAL for now: reachable only through the `harnessEvidence` request/eval option.
+ * Run in `evaluator.mode: evidence` (`src/build/evaluatorMode.ts`; `auto` on a backend without the
+ * in-process exercise MCP), and through the `harnessEvidence` request/eval seam.
  */
 
 /** Per-command output tail cap (chars) — the failing-test summary sits at the END of runner output. */

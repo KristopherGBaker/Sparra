@@ -14,6 +14,39 @@ import { warn } from "../src/util/log.ts";
 import { deepMerge, defaultConfig, loadConfig, normalizeMemoryConfig, writeDefaultConfig, type SparraConfig } from "../src/config.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 import { Paths } from "../src/paths.ts";
+import { configFromParsed, parseEvaluatorMode } from "../src/config.ts";
+import { commandBearingSubset, configTrustHash, evaluateConfigTrust } from "../src/trust.ts";
+
+describe("evaluator.mode knob", () => {
+  it("defaults to auto; a written mode is honored", () => {
+    expect(defaultConfig().evaluator.mode).toBe("auto");
+    expect(configFromParsed({ evaluator: { mode: "evidence" } }, "/p/config.yaml").evaluator.mode).toBe("evidence");
+    expect(configFromParsed({ evaluator: { mode: "inspect" } }, "/p/config.yaml").evaluator.mode).toBe("inspect");
+    // Untouched siblings survive the merge.
+    expect(configFromParsed({ evaluator: { mode: "exercise" } }, "/p/config.yaml").evaluator.secondOpinion.enabled).toBe(false);
+    expect(configFromParsed({}, "/p/config.yaml").evaluator.mode).toBe("auto");
+  });
+
+  it.each([["bogus"], [true], [null], [""]])("an unknown value (%j) throws on load, naming the knob and the allowed set", (mode) => {
+    expect(() => configFromParsed({ evaluator: { mode } }, "/p/config.yaml")).toThrow(/evaluator\.mode must be one of: inspect, evidence, exercise, auto/);
+  });
+
+  it("parseEvaluatorMode accepts the four modes and throws on anything else", () => {
+    for (const m of ["inspect", "evidence", "exercise", "auto"]) expect(parseEvaluatorMode(m)).toBe(m);
+    expect(() => parseEvaluatorMode(undefined, "--evaluator-mode")).toThrow(/--evaluator-mode must be one of/);
+  });
+
+  it("is not command-bearing: the trust hash is identical with and without it", () => {
+    const without = { build: { verifyCommands: ["npm test"] } };
+    const withMode = { build: { verifyCommands: ["npm test"] }, evaluator: { mode: "evidence" } };
+    const a = configTrustHash(commandBearingSubset(without));
+    const b = configTrustHash(commandBearingSubset(withMode));
+    expect(a).toMatch(/^sha256:/);
+    expect(b).toBe(a);
+    const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-trust-")), "trust.json");
+    expect(evaluateConfigTrust(withMode, "/p/config.yaml", store).hash).toBe(evaluateConfigTrust(without, "/p/config.yaml", store).hash);
+  });
+});
 
 describe("deepMerge", () => {
   it("scalar override: {a:1} + {a:2} → {a:2}", () => {

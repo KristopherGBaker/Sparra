@@ -91,10 +91,14 @@ export interface RunRolePayload {
   resultText?: string;
   resultDigest?: string;
   verdictPath?: string;
-  /** Evaluator only, when the internal `harnessEvidence` opt-in ran: the runner-owned evidence bundle
+  /** Evaluator only, when the final attempt ran in `evidence` mode: the runner-owned evidence bundle
    *  (the gates the harness ran once in the graded workspace) persisted as JSON under
    *  `.sparra/evidence/`. Holdout-safe (a path; commands come from the contract/config only). */
   evidencePath?: string;
+  /** Evaluator only: HOW the final attempt obtained its evidence — the `requested` mode (`evaluator.mode`
+   *  or the per-call override), the `effective` one it ran in, and why `auto` chose it (`reason`).
+   *  Holdout-safe (mode names + a fixed reason line). */
+  evaluatorMode?: RoleRunResult["evaluatorMode"];
   /** `contract-evaluator` only: where the runner auto-persisted this critique. The loop threads a
    *  prior round's critique into the next by PATH (`priorCritiquePaths`), so a conductor can pass
    *  this straight back without having asked for `out`. Holdout-safe (a path). */

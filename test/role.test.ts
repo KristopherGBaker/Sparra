@@ -8,6 +8,8 @@ import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import { cmdRoleRun, cmdRoleRemoveWorktree, roleRequestFromFlags, evalAliasFlags, parseMaxTurns } from "../src/phases/role.ts";
+import { validateRoleRunFlags } from "../src/phases/role.ts";
+import { parse } from "../src/util/args.ts";
 import { buildRunRolePayload } from "../src/mcp/runRoleServer.ts";
 import { runRole, type RoleRunResult } from "../src/build/roleRun.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
@@ -548,5 +550,41 @@ describe("cmdRoleRun — --json uses the shared payload builder", () => {
     expect(payload.resultText).toBeUndefined();
     expect(payload.traceDir).toBeUndefined();
     expect(builder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("--evaluator-mode (CLI → RoleRunRequest)", () => {
+  it("role run --kind evaluator and the eval alias carry the parsed mode; absent → no field", async () => {
+    const { ctx, dir } = await makeCtx();
+    const a = parse(["eval", "--evaluator-mode", "evidence"]);
+    expect(validateRoleRunFlags(ctx, evalAliasFlags(a.positionals, a.flags)).evaluatorMode).toBe("evidence");
+    const b = parse(["role", "run", "--kind", "evaluator", "--evaluator-mode", "inspect"]);
+    expect(validateRoleRunFlags(ctx, b.flags).evaluatorMode).toBe("inspect");
+    expect(roleRequestFromFlags(ctx, "evaluator", { "evaluator-mode": "auto" }, {}).evaluatorMode).toBe("auto");
+    expect("evaluatorMode" in validateRoleRunFlags(ctx, { kind: "evaluator" })).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a bogus or bare value, or a non-evaluator role, throws in validateRoleRunFlags", async () => {
+    const { ctx, dir } = await makeCtx();
+    expect(() => validateRoleRunFlags(ctx, { kind: "evaluator", "evaluator-mode": "bogus" })).toThrow(/--evaluator-mode must be one of/);
+    expect(() => validateRoleRunFlags(ctx, { kind: "evaluator", "evaluator-mode": true })).toThrow(/--evaluator-mode must be one of/);
+    expect(() => validateRoleRunFlags(ctx, { kind: "reviewer", "brief-text": "x", "evaluator-mode": "evidence" })).toThrow(
+      /evaluatorMode is evaluator-only/
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("cmdRoleRun with a reviewer --evaluator-mode exits 1 and never calls the runner or the probe", async () => {
+    const { ctx, dir } = await makeCtx();
+    const runRoleFn = vi.fn();
+    const probe = vi.fn(async () => {});
+    const prior = process.exitCode;
+    await cmdRoleRun(ctx, { kind: "reviewer", "brief-text": "x", "evaluator-mode": "evidence" }, runRoleFn as never, probe);
+    expect(process.exitCode).toBe(1);
+    expect(runRoleFn).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    process.exitCode = prior;
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

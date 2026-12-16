@@ -69,6 +69,18 @@ export function parseExerciseMechanism(raw: unknown, label = "exerciseMechanism"
   throw new Error(`${label} must be one of: ${EXERCISE_MECHANISMS.join(", ")} (got ${JSON.stringify(raw)})`);
 }
 
+/** HOW the evaluator obtains its evidence (`evaluator.mode`); `auto` resolves per attempt
+ *  (`resolveEvaluatorMode`, `src/build/evaluatorMode.ts`). The mode never changes what "done" means. */
+export const EVALUATOR_MODES = ["inspect", "evidence", "exercise", "auto"] as const;
+export type EvaluatorMode = (typeof EVALUATOR_MODES)[number];
+
+/** Validate `evaluator.mode` / a per-call `evaluatorMode` / `--evaluator-mode` value. THROWS on anything
+ *  else (a bare flag, null, "", an unknown name), so a bad value fails before any backend call. */
+export function parseEvaluatorMode(raw: unknown, label = "evaluatorMode"): EvaluatorMode {
+  if (typeof raw === "string" && (EVALUATOR_MODES as readonly string[]).includes(raw)) return raw as EvaluatorMode;
+  throw new Error(`${label} must be one of: ${EVALUATOR_MODES.join(", ")} (got ${JSON.stringify(raw)})`);
+}
+
 export type DeviationStrictness = "strict" | "moderate" | "free";
 export type GitStrategy = "worktree" | "branch" | "inplace";
 export type PermissionPreset = "auto" | "acceptEdits" | "plan" | "safe-auto" | "default" | "bypass";
@@ -490,6 +502,15 @@ export interface SparraConfig {
     secondOpinion: {
       enabled: boolean;
     };
+    /**
+     * HOW the evaluator obtains its evidence: `exercise` (it runs the gates itself — the classic
+     * path), `evidence` (the harness runs the contract's verify commands once and injects the
+     * `[HARNESS EVIDENCE]` bundle; the judge doesn't re-run them), `inspect` (read-only: no execution,
+     * runtime-only assertions go un-run) or `auto` (default: `exercise` on a backend hosting the
+     * in-process exercise MCP, for a web/ios/computer-use mechanism, or when there is nothing for the
+     * harness to run; else `evidence`). Not command-bearing.
+     */
+    mode: EvaluatorMode;
   };
 
   batch: { K: number };
@@ -654,6 +675,7 @@ export function defaultConfig(): SparraConfig {
     // Off by default: opting in re-grades a PASS with a second evaluator on a different backend/model.
     evaluator: {
       secondOpinion: { enabled: false },
+      mode: "auto",
     },
     batch: { K: 3 },
     docsDir: "",
@@ -710,7 +732,15 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   const current = withoutRemovedConfig(parsed, configPath);
   validateBuildEnv(current, configPath);
   validateScriptHooks(current, configPath);
+  validateEvaluatorModeKnob(current);
   return deepMerge(def, current);
+}
+
+/** `evaluator.mode`, when written, must be a known mode — checked on the raw value, so `null`/`""`
+ *  throw instead of silently falling back to the default in the merge. */
+function validateEvaluatorModeKnob(parsed: unknown): void {
+  if (!isMap(parsed) || !isMap(parsed.evaluator) || !("mode" in parsed.evaluator)) return;
+  parseEvaluatorMode(parsed.evaluator.mode, "evaluator.mode");
 }
 
 /** A removed key, addressed by a dotted path of any depth (`build.refute`). */

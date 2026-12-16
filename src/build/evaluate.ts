@@ -35,7 +35,9 @@ import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutCon
 import type { RoleConfig, SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
-import { prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
+import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
+import { evaluatorModeClause, evaluatorModeLine, evaluatorTaskInstruction, resolveEvaluatorMode, type EvaluatorModeResolution } from "./evaluatorMode.ts";
+import type { EvaluatorMode } from "../config.ts";
 
 export interface EvalOutput {
   verdict: Verdict;
@@ -45,9 +47,12 @@ export interface EvalOutput {
   limitHit?: LimitHit;
   costUsd: number;
   tokens: number;
-  /** `harnessEvidence` rounds only: the persisted runner-owned evidence bundle (JSON under
-   *  `.sparra/evidence/`). Absent when the opt-in is off or the write failed. */
+  /** Bundle rounds only (`evidence` mode, or the `harnessEvidence` seam): the persisted runner-owned
+   *  evidence bundle (JSON under `.sparra/evidence/`). Absent otherwise or when the write failed. */
   evidencePath?: string;
+  /** The requested / effective evaluator mode and the `auto` reason (`src/build/evaluatorMode.ts`).
+   *  Always set by `evaluateItem`; optional so injected build-loop fakes needn't carry it. */
+  evaluatorMode?: EvaluatorModeResolution;
 }
 
 /** Normalize the rubric weights and compute the weighted total ourselves (don't trust model arithmetic). */
@@ -201,9 +206,11 @@ export async function evaluateItem(args: {
    *  Normally supplied by the build loop from the durable verdict channel; when omitted, evaluateItem
    *  reads them itself from disk (`readPriorRetirements`, resume-safe). */
   priorRetirements?: RetiredHoldout[];
-  /** INTERNAL opt-in (no config knob yet): the runner runs the contract's verify commands (+ the
-   *  existing-suite command) ONCE in `workspaceDir` before the session and injects the runner-owned
-   *  `[HARNESS EVIDENCE]` block. Unset → today's behavior, byte-for-byte. */
+  /** HOW this evaluator obtains its evidence; overrides `evaluator.mode` (default `auto`, resolved on
+   *  THIS call's role, so the build loop's fallback pick re-resolves every round). */
+  evaluatorMode?: EvaluatorMode;
+  /** Seam: compute the `[HARNESS EVIDENCE]` bundle whatever the mode (it drives the exercise status
+   *  only in `evidence` mode). Ignored in `inspect`. Unset → the mode decides. */
   harnessEvidence?: boolean;
   /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
   harnessEvidenceDeps?: Partial<EvidenceDeps>;
@@ -216,26 +223,40 @@ export async function evaluateItem(args: {
   // inProcessMcp (Codex) the server is silently dropped, so we degrade to native-runner guidance and
   // never attach the phantom tool. Resolve via the SAME registry `runSession` uses (no hardcoded id).
   const inProcessMcp = getBackend(role.backend).capabilities.inProcessMcp;
+  // HOW the judge gets its evidence — resolved for THIS role's backend. Counting the bundle's commands
+  // is a pure read of the contract + config (nothing runs).
+  const modeRes = resolveEvaluatorMode({
+    requested: args.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto",
+    inProcessMcp,
+    mechanism: ctx.config.exercise.mechanism,
+    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText).length,
+  });
+  const mode = modeRes.effective;
+  const inspect = mode === "inspect";
   const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, { inProcessMcp });
   // Only relax the Codex exercise sandbox on an isolated-checkout boundary — a Sparra build branch
   // OR a linked git worktree (the integrity guard needs git to revert). The relaxed mode is the one
   // `exercise.sandbox` requests: workspace-write (default) or the opt-in danger-full-access for a
   // gate Seatbelt denies outright (iOS/CoreSimulatorService). Either way the request carries
   // `exerciseScratch` + arms the source-integrity guard. `isLinkedWorktree` is computed lazily.
+  // An `inspect` judge executes nothing, so it never gets the relaxed sandbox (read-only, no scratch)
+  // and none of the exercise-sandbox warnings apply to it.
   const exerciseMode = exerciseSandboxMode({
-    judge: true,
+    judge: !inspect,
     sandbox: ctx.config.exercise.sandbox,
     hasBranch: !!ctx.store.data.build.branch,
     isWorktree: () => isLinkedWorktree(workspaceDir),
   });
   const exerciseScratch = exerciseMode !== "read-only";
-  const refusal = fullAccessRefusalWarning({
-    requested: ctx.config.exercise.sandbox,
-    mode: exerciseMode,
-    roleLabel: `evaluator-${item.id}`,
-  });
+  const refusal = inspect
+    ? undefined
+    : fullAccessRefusalWarning({
+        requested: ctx.config.exercise.sandbox,
+        mode: exerciseMode,
+        roleLabel: `evaluator-${item.id}`,
+      });
   if (refusal) warn(refusal);
-  const appleWarning = appleSandboxWarning({
+  const appleWarning = !inspect && appleSandboxWarning({
     hasOsSandbox: getBackend(role.backend).capabilities.sandbox,
     mode: exerciseMode,
     apple: detectJudgeStack(workspaceDir).apple,
@@ -251,6 +272,7 @@ export async function evaluateItem(args: {
     // Backend-aware PROCESS-step run-instruction: a no-inProcessMcp evaluator's STATIC template must
     // carry NO `mcp__exercise__` mandate (it has no such tool) — same `inProcessMcp` flag threaded above.
     EXERCISE_RUN_INSTRUCTION: exerciseRunInstruction(inProcessMcp),
+    EVALUATOR_MODE: evaluatorModeClause(mode),
     EXISTING_TESTS: existingTestsText(ctx),
     RUBRIC: rubricText(ctx),
     CALIBRATION: calibrationText(ctx),
@@ -275,9 +297,10 @@ export async function evaluateItem(args: {
     workspaceDir,
   });
 
-  // Harness evidence (opt-in): run the gates ONCE before the integrity snapshot and the session, so
-  // their caches/writes are part of the snapshot baseline and never attributed to the evaluator.
-  const evidence = args.harnessEvidence
+  // Harness evidence (`evidence` mode, or the seam — never `inspect`): run the gates ONCE before the
+  // integrity snapshot and the session, so their caches/writes are part of the snapshot baseline and
+  // never attributed to the evaluator.
+  const evidence = !inspect && (mode === "evidence" || args.harnessEvidence)
     ? await prepareHarnessEvidence(ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps)
     : undefined;
   const evidenceBlock = evidence ? `${evidence.block}\n` : "";
@@ -291,9 +314,11 @@ AGREED CONTRACT (grade against THIS, not the plan prose):
 ---
 ${contractText}
 ---
-${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the artifact for real, check every assertion with evidence, score the rubric, and emit the JSON verdict exactly as specified in your instructions.`;
+${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTaskInstruction(mode)}`;
 
-  info(`Evaluating ${item.id} (round ${round}) with ${role.model} — exercising via ${ctx.config.exercise.mechanism}…`);
+  info(
+    `Evaluating ${item.id} (round ${round}) with ${role.model} — ${mode === "exercise" ? `exercising via ${ctx.config.exercise.mechanism}` : `${mode} mode`}…`
+  );
   // Snapshot the artifact surface before an exercise that may write (Codex workspace-write); the
   // source-integrity guard reverts + reports any artifact mutation the evaluator makes below.
   const snap = exerciseScratch ? snapshotArtifact(workspaceDir, integrityDeps) : undefined;
@@ -319,8 +344,9 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the a
     env: withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspaceDir)),
     skills: skillsForRole(ctx, "evaluator"),
     // Attach the in-process exercise server ONLY to a backend that can host it; a Codex evaluator
-    // would silently drop it, so it exercises via its native runner (see guidance) instead.
-    ...(inProcessMcp ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers } : {}),
+    // would silently drop it, so it exercises via its native runner (see guidance) instead. An
+    // `inspect` judge executes nothing, so it gets no exercise tool at all.
+    ...(inProcessMcp && !inspect ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers } : {}),
     readOnly: true,
     ...(exerciseScratch ? { exerciseScratch: true } : {}),
     // Picks WHICH relaxed mode the scratch carve-out grants (see `codexSandboxMode`); omitted for
@@ -414,14 +440,19 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the a
       costUsd,
       tokens,
       ...(evidencePath ? { evidencePath } : {}),
+      evaluatorMode: modeRes,
     };
   }
 
   // The harness — not the model's self-report — decides whether run_command/http_request
   // verifications actually ran (from real exit codes); when it's not "none" it OVERRIDES the
   // model's `exerciseStatus`, on both the parsed and the no-parseable-verdict paths below.
+  // In `evidence` mode the harness-run bundle IS the exercise: its status overrides both the model's
+  // self-report and any probe the exerciser observed.
   const harnessStatus = exerciser.exerciseStatus();
-  const decideStatus = (modelStatus: ExerciseStatus): ExerciseStatus => (harnessStatus !== "none" ? harnessStatus : modelStatus);
+  const bundleStatus = mode === "evidence" ? evidence?.bundle.status : undefined;
+  const decideStatus = (modelStatus: ExerciseStatus): ExerciseStatus =>
+    bundleStatus ?? (harnessStatus !== "none" ? harnessStatus : modelStatus);
 
   let verdict: Verdict;
   // The model's own pass/fail (undefined = unparseable), for the harness-computed fail reason.
@@ -565,10 +596,13 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the a
   // Backend-aware: the gate can only fire when an observed run was actually POSSIBLE — i.e. the
   // eval backend hosts the in-process MCP server. On a no-inProcessMcp backend (Codex) the server
   // was never attached, so `harnessStatus === "none"` is EXPECTED and must NOT falsely-fail an
-  // otherwise-honest pass.
+  // otherwise-honest pass. Mode-aware: an `evidence` bundle that observed runs (ran|mixed) IS the
+  // observed run (a blocked one already failed the pass above), and an `inspect` judge executes
+  // nothing by design, so the gate does not apply to it.
   const mech = ctx.config.exercise.mechanism;
-  const observedRunGateApplies = inProcessMcp && (mech === "cli" || mech === "web");
-  const unobservedPass = verdict.verdict === "pass" && harnessStatus === "none" && observedRunGateApplies;
+  const observedRunGateApplies = inProcessMcp && !inspect && (mech === "cli" || mech === "web");
+  const observedByBundle = bundleStatus === "ran" || bundleStatus === "mixed";
+  const unobservedPass = verdict.verdict === "pass" && harnessStatus === "none" && !observedByBundle && observedRunGateApplies;
   if (unobservedPass) {
     verdict.verdict = "fail";
     verdict.blocking.push(
@@ -648,11 +682,20 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}Exercise the a
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
   await writeText(
     ctx.paths.verdictFile(item.id, round, args.runId),
-    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
   );
 
   if (verdict.verdict === "pass") ok(`${item.id} PASSED round ${round} (${verdict.weightedTotal}).`);
   else warn(`${item.id} FAILED round ${round} (${verdict.weightedTotal}); ${verdict.blocking.length} blocking issue(s).`);
 
-  return { verdict, raw: safeRaw, sessionId: res.sessionId, limitHit: res.limitHit, costUsd, tokens, ...(evidencePath ? { evidencePath } : {}) };
+  return {
+    verdict,
+    raw: safeRaw,
+    sessionId: res.sessionId,
+    limitHit: res.limitHit,
+    costUsd,
+    tokens,
+    ...(evidencePath ? { evidencePath } : {}),
+    evaluatorMode: modeRes,
+  };
 }

@@ -6,7 +6,8 @@ Sparra is an **adversarial build harness**. It builds software one work item at 
 
 1. Agree on a checkable "done" **contract**.
 2. A **generator** implements it.
-3. An adversarial **evaluator** actually runs the result and grades it against the contract.
+3. An adversarial **evaluator** grades the result against the contract on observed evidence: it
+   runs the result itself, or grades the gates the harness ran for it (`evaluator.mode`).
 
 The builder and the judge can be different model families (Claude builds, Codex judges, or the
 other way round). An optional **holdout** file holds checks only the evaluator sees, so the builder
@@ -76,8 +77,10 @@ sparra resume                    # continue any phase from disk
 
 ## Key ideas
 
-- **The evaluator runs your code.** It builds, launches and exercises the artifact (CLI, web, or the
-  iOS Simulator with screenshots) and grades on evidence. → [build loop](docs/build-loop.md)
+- **The evaluator grades on observed evidence.** By default it builds, launches and exercises the
+  artifact (CLI, web, or the iOS Simulator with screenshots). A sandboxed evaluator (Codex, agy)
+  instead grades the contract's gates the harness ran for it. `evaluator.mode` picks `exercise`,
+  `evidence`, read-only `inspect`, or `auto`. → [build loop](docs/build-loop.md#evaluator-modes)
 - **Cross-model judging.** Pick the backend (Claude, Codex, or Antigravity `agy` for Gemini models)
   and model per role, so one model family builds while another judges. → [backends](docs/backends.md)
 - **Holdout wall.** Evaluator-only checks are passed by path and redacted from everything the

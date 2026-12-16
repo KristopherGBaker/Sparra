@@ -114,6 +114,22 @@ generation load can move off Claude's session limits onto Codex's quota. Mapping
 roles ignore the knob) — **except** the exercising evaluator (see below); otherwise the requested
 sandbox, defaulting to `workspace-write`.
 
+### Evaluator mode: why Codex/agy evaluators grade a harness evidence bundle
+The richest exercise path is the in-process exercise MCP server (`mcp__exercise__run_command`): the
+harness sees every exit code and sets `exerciseStatus` itself. Only a backend with
+`inProcessMcp` (Claude) can host it. A **Codex** or **`agy`** evaluator has no such tool and runs under
+an OS sandbox that often can't run the gates at all (no unix-socket `listen`, no CoreSimulator XPC),
+so it used to come back `blocked`/`mixed` on gates that were fine. Under the default
+`evaluator.mode: auto` such an evaluator therefore resolves to **`evidence`**: before the session the
+**harness** (unsandboxed, no model) runs the contract's verify commands once in the graded workspace
+and hands the judge a `[HARNESS EVIDENCE]` bundle. The judge grades from it plus the code, the bundle's
+status sets `exerciseStatus`, and an observed bundle satisfies the observed-run gate. `auto` keeps
+`exercise` for a `web`/`ios`/`computer-use` mechanism (only the judge can drive a browser, simulator
+or desktop) and when the contract has no commands to run. It re-resolves per fallback attempt, so a
+Claude→Codex fallback switches to `evidence` for the Codex attempt. Set `evaluator.mode: exercise` to
+keep a Codex judge on its native runner (below), or `inspect` for a read-only judgment. See
+[build loop — evaluator modes](build-loop.md#evaluator-modes).
+
 ### Codex evaluator: exercising under `workspace-write` (source-integrity-guarded)
 The evaluator is supposed to **exercise** the artifact (run its tests/build), but Codex's
 `read-only` sandbox permits **zero** writes, so `npm test`/`tsc` abort with `EPERM` writing

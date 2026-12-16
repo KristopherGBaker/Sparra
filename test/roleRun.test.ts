@@ -7,6 +7,7 @@ import { unitWorktreeWipGap, unitWorktreeWipWarning } from "../src/build/unitWor
 import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind } from "../src/build/roleRun.ts";
 import { runRoleInTempWorktree } from "../src/build/roleRun.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
+import { AUTO_REASON_NO_EVIDENCE_COMMANDS, AUTO_REASON_NO_IN_PROCESS_MCP } from "../src/build/evaluatorMode.ts";
 import { branchExists, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
 import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
@@ -4781,6 +4782,320 @@ describe("runRole — harness evidence (internal opt-in)", () => {
     });
     expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(true);
     fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — evaluator.mode", () => {
+  const CONTRACT = "## Item\nx\n\n## I will verify by\n- `npm test` → exit 0\n- `npm run typecheck`\n\n## Assertions\n1. y\n";
+  const NO_VERIFY_CONTRACT = "## Item\nx\n\n## Assertions\n1. y\n";
+  const LIMITED = { ok: false, resultText: "", limitHit: { kind: "usage" as const, raw: "limited" }, errors: ["limited"] };
+  const verdictJson = (exerciseStatus: string) =>
+    '```json\n{"assertions":[{"id":1,"pass":true,"evidence":"ok"}],' +
+    '"scores":{"design":90,"originality":90,"craft":90,"functionality":90},"verdict":"pass",' +
+    `"exerciseStatus":"${exerciseStatus}","blocking":[],"notes":"n"}\n\`\`\``;
+  const noProvision = () => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] });
+
+  /** Fake evidence runner (`ran`: all exit 0; `mixed`: the 2nd times out; `blocked`: all time out). */
+  function evidence(outcome: "ran" | "mixed" | "blocked", log: string[] = [], onRun?: () => void) {
+    const calls: string[] = [];
+    const deps: Partial<EvidenceDeps> = {
+      runCommandFn: async (_w, command) => {
+        calls.push(command);
+        log.push("evidence");
+        onRun?.();
+        const timedOut = outcome === "blocked" || (outcome === "mixed" && calls.length === 2);
+        return { ran: true, command, exitCode: timedOut ? null : 0, stdout: "", stderr: "", timedOut };
+      },
+      headFn: () => "abc1234",
+      dirtyFn: () => false,
+      nowFn: () => 0,
+    };
+    return { calls, deps };
+  }
+
+  /** A session that logs `session:<backend>`, answers per backend, and records every request. */
+  function session(log: string[], perBackend: Record<string, Partial<RunResult>> = {}, resultText = EVAL_JSON, onCall?: (p: RunSessionParams) => void) {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      log.push(`session:${p.backend ?? "claude"}`);
+      onCall?.(p);
+      return {
+        ok: true, subtype: "success", resultText, sessionId: "s", costUsd: 0, tokens: 7, numTurns: 1,
+        hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+        ...(perBackend[p.backend ?? "claude"] ?? {}),
+      };
+    };
+    return { calls, fn };
+  }
+  const evidenceFiles = (ctx: Ctx) => (fs.existsSync(ctx.paths.evidence) ? fs.readdirSync(ctx.paths.evidence) : []);
+  const blockedStub = (): Exerciser => ({ mcpServers: { exercise: {} as never }, allowedTools: ["mcp__exercise__run_command"], guidance: "", exerciseStatus: () => "blocked" });
+
+  // ── A4: pre-launch rejection in the core ──
+  it.each([
+    { roleKind: "reviewer" as RoleKind, evaluatorMode: "evidence", error: /evaluatorMode is evaluator-only/ },
+    { roleKind: "evaluator" as RoleKind, evaluatorMode: "bogus", error: /evaluatorMode must be one of/ },
+  ])("$roleKind + evaluatorMode $evaluatorMode throws pre-launch: no worktree, no session, no evidence runner", async ({ roleKind, evaluatorMode, error }) => {
+    const { ctx, dir } = await makeCtx(false);
+    const src = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-modrej-"));
+    const g = (...a: string[]) => execFileSync("git", ["-C", src, ...a], { stdio: "pipe" });
+    g("init", "-q");
+    fs.writeFileSync(path.join(src, "a.txt"), "a\n");
+    g("add", ".");
+    g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+    const log: string[] = [];
+    const ev = evidence("ran", log);
+    const s = session(log);
+    await expect(
+      runRole({
+        ctx, roleKind, brief: "judge it", contract: CONTRACT, workspace: src, useWorktree: true,
+        runSessionFn: s.fn, evaluatorMode: evaluatorMode as never, harnessEvidenceDeps: ev.deps,
+      })
+    ).rejects.toThrow(error);
+    expect(s.calls).toHaveLength(0);
+    expect(ev.calls).toHaveLength(0);
+    expect(listWorktrees(src)).toHaveLength(1);
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── A7: the default Claude path is unchanged ──
+  it("default config + Claude (auto → exercise): no bundle, no block, MCP attached, mode recorded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidence("ran");
+    const s = session([]);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, runSessionFn: s.fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    expect(s.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(s.calls[0]!.mcpServers).toBeDefined();
+    expect(s.calls[0]!.systemPrompt).not.toContain("EVIDENCE MODE");
+    expect(r.evaluatorMode).toMatchObject({ requested: "auto", effective: "exercise" });
+    expect(r).not.toHaveProperty("evidencePath");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("explicit exercise on Codex: no bundle, native-runner guidance", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidence("ran");
+    const s = session([]);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", backend: "codex", contract: CONTRACT, evaluatorMode: "exercise", runSessionFn: s.fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(s.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(s.calls[0]!.systemPrompt).toMatch(/cannot observe or classify exit codes/i);
+    expect(r.evaluatorMode).toEqual({ requested: "exercise", effective: "exercise" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── A8: evidence mode injects the bundle and its status drives the verdict ──
+  it("evidence: the runner runs before the session, the block + clause are injected, and the bundle status wins", async () => {
+    const { ctx, dir } = await makeCtx();
+    const log: string[] = [];
+    const s = session(log, {}, verdictJson("blocked"));
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "evidence", runSessionFn: s.fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidence("ran", log).deps });
+    expect(log).toEqual(["evidence", "evidence", "session:claude"]);
+    expect(s.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(s.calls[0]!.systemPrompt).toContain("EVIDENCE MODE");
+    expect(r.verdict!.exerciseStatus).toBe("ran");
+    expect(r.verdict!.verdict).toBe("pass");
+    expect(r.evidencePath).toBeDefined();
+
+    const mixed = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "evidence", runSessionFn: session([], {}, verdictJson("ran")).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidence("mixed").deps });
+    expect(mixed.verdict!.exerciseStatus).toBe("mixed");
+    const blocked = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "evidence", runSessionFn: session([], {}, verdictJson("ran")).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidence("blocked").deps });
+    expect(blocked.verdict!.exerciseStatus).toBe("blocked");
+    expect(blocked.verdict!.verdict).toBe("fail");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evidence on a Claude role: the bundle overrides the exerciser's blocked observation", async () => {
+    const { ctx, dir } = await makeCtx();
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "evidence", backend: "claude",
+      runSessionFn: session([], {}, verdictJson("ran")).fn, integrityDeps: cleanIntegrityDeps,
+      harnessEvidenceDeps: evidence("ran").deps, buildExerciserFn: blockedStub,
+    });
+    expect(r.verdict!.exerciseStatus).toBe("ran");
+    expect(r.verdict!.verdict).toBe("pass");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── A10: inspect never runs commands or relaxes the sandbox ──
+  it("inspect: no runner, no evidence file, no exercise tool, no block — and the read-only clause", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidence("ran");
+    const s = session([]);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "inspect", runSessionFn: s.fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(evidenceFiles(ctx)).toEqual([]);
+    expect(s.calls[0]!.mcpServers).toBeUndefined();
+    expect(s.calls[0]!.allowedTools ?? []).not.toContain("mcp__exercise__run_command");
+    expect(s.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(s.calls[0]!.systemPrompt).toContain("INSPECT MODE");
+    expect(r.evaluatorMode).toEqual({ requested: "inspect", effective: "inspect" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("inspect via config never relaxes the sandbox on a setup where exercise does", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.exercise.sandbox = "danger-full-access";
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-modews-"));
+    const base = {
+      ctx, roleKind: "evaluator" as RoleKind, brief: "grade", contract: CONTRACT, backend: "codex", workspace: ws,
+      isLinkedWorktreeFn: () => true, provisionFn: noProvision as any, prewarmSwiftFn: (() => undefined) as any,
+      integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidence("ran").deps,
+    };
+    const ex = session([]);
+    await runRole({ ...base, evaluatorMode: "exercise", runSessionFn: ex.fn });
+    expect(ex.calls[0]!.exerciseScratch).toBe(true);
+    expect(ex.calls[0]!.sandbox).toBe("danger-full-access");
+    ctx.config.evaluator.mode = "inspect";
+    const ins = session([]);
+    const r = await runRole({ ...base, runSessionFn: ins.fn });
+    expect(ins.calls[0]!.exerciseScratch).toBeUndefined();
+    expect(ins.calls[0]!.sandbox).not.toBe("danger-full-access");
+    expect(ins.calls[0]!.readOnly).toBe(true);
+    expect(r.evaluatorMode).toEqual({ requested: "inspect", effective: "inspect" });
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── A11: per-attempt re-resolve + the lazy bundle ──
+  /** In-memory artifact surface the integrity guard snapshots; the bundle or a session may write it. */
+  function memoryIntegrity(ws: string) {
+    const files = new Map<string, string>([[path.join(ws, "src/App.ts"), "app"]]);
+    const deps: IntegrityDeps = {
+      listArtifactFiles: () => [...files.keys()].map((abs) => path.relative(ws, abs)),
+      readFile: (abs) => (files.has(abs) ? Buffer.from(files.get(abs)!) : null),
+      writeFile: (abs, c) => {
+        files.set(abs, c.toString());
+      },
+      removeFile: (abs) => {
+        files.delete(abs);
+      },
+    };
+    return { files, deps };
+  }
+
+  it("Claude→Codex after a limit: only the Codex attempt gets the bundle, computed once just before it; its writes are no violation", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.exercise.sandbox = "workspace-write";
+    ctx.config.roles.evaluator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-modews-"));
+    const mem = memoryIntegrity(ws);
+    const log: string[] = [];
+    const ev = evidence("ran", log, () => mem.files.set(path.join(ws, "src/gate-cache.ts"), "written by the gate"));
+    const s = session(log, { claude: LIMITED });
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, workspace: ws, runSessionFn: s.fn,
+      isLinkedWorktreeFn: () => true, provisionFn: noProvision as any, prewarmSwiftFn: (() => undefined) as any,
+      integrityDeps: mem.deps, harnessEvidenceDeps: ev.deps,
+    });
+    expect(log).toEqual(["session:claude", "evidence", "evidence", "session:codex"]);
+    expect(s.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(s.calls[0]!.systemPrompt).not.toContain("EVIDENCE MODE");
+    expect(s.calls[1]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(s.calls[1]!.systemPrompt).toContain("EVIDENCE MODE");
+    expect(r.evaluatorMode).toEqual({ requested: "auto", effective: "evidence", reason: AUTO_REASON_NO_IN_PROCESS_MCP });
+    expect(r.evidencePath).toBeDefined();
+    expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    expect(mem.files.get(path.join(ws, "src/gate-cache.ts"))).toBe("written by the gate");
+    const verdictFile = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(verdictFile).toContain(`- evaluator mode: **evidence** (requested auto — ${AUTO_REASON_NO_IN_PROCESS_MCP})\n`);
+    expect(verdictFile).toContain(`- evidence: ${r.evidencePath}`);
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("(sensitivity) an EARLIER attempt's artifact write is still reverted and flagged after the lazy re-baseline", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.exercise.sandbox = "workspace-write";
+    ctx.config.roles.evaluator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-modews-"));
+    const mem = memoryIntegrity(ws);
+    const app = path.join(ws, "src/App.ts");
+    const s = session([], { claude: LIMITED }, EVAL_JSON, (p) => {
+      if ((p.backend ?? "claude") === "claude") mem.files.set(app, "edited by the claude attempt");
+    });
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, workspace: ws, runSessionFn: s.fn,
+      isLinkedWorktreeFn: () => true, provisionFn: noProvision as any, prewarmSwiftFn: (() => undefined) as any,
+      integrityDeps: mem.deps, harnessEvidenceDeps: evidence("ran").deps,
+    });
+    expect(r.evaluatorMode?.effective).toBe("evidence");
+    expect(mem.files.get(app)).toBe("app"); // reverted
+    expect(r.verdict!.verdict).toBe("fail");
+    expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b) && b.includes("src/App.ts"))).toBe(true);
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("Claude→Codex where Claude succeeds: no bundle at all, effective exercise", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.evaluator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    const ev = evidence("ran");
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, runSessionFn: session([]).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    expect(r).not.toHaveProperty("evidencePath");
+    expect(r.evaluatorMode?.effective).toBe("exercise");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("Codex→Claude after a limit: the final Claude attempt is exercise — no block, no evidencePath, status not overridden", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.evaluator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
+    const log: string[] = [];
+    const ev = evidence("blocked", log);
+    const s = session(log, { codex: LIMITED }, verdictJson("ran"));
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, runSessionFn: s.fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(log).toEqual(["evidence", "evidence", "session:codex", "session:claude"]);
+    expect(s.calls[0]!.prompt).toContain("[HARNESS EVIDENCE @");
+    expect(s.calls[1]!.prompt).not.toContain("HARNESS EVIDENCE");
+    expect(s.calls[1]!.systemPrompt).not.toContain("EVIDENCE MODE");
+    expect(r.evaluatorMode).toMatchObject({ requested: "auto", effective: "exercise" });
+    expect(r).not.toHaveProperty("evidencePath");
+    expect(r.verdict!.exerciseStatus).toBe("ran"); // the blocked bundle did not override the Claude grade
+    expect(r.verdict!.verdict).toBe("pass");
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).not.toContain("- evidence:");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a Claude-only chain never runs the bundle", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.evaluator = { backend: "claude", model: "opus", fallback: { backend: "claude", model: "sonnet" } };
+    const ev = evidence("ran");
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, runSessionFn: session([], { claude: LIMITED }).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ev.deps });
+    expect(ev.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("auto on Codex resolves exercise for a per-call ios mechanism, and for a contract with no verify commands", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ios = evidence("ran");
+    const a = await runRole({ ctx, roleKind: "evaluator", brief: "grade", backend: "codex", contract: CONTRACT, exerciseMechanism: "ios", runSessionFn: session([]).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: ios.deps });
+    expect(ios.calls).toHaveLength(0);
+    expect(a.evaluatorMode).toMatchObject({ requested: "auto", effective: "exercise" });
+    expect(a.evaluatorMode!.reason).toContain("ios");
+    const empty = evidence("ran");
+    const b = await runRole({ ctx, roleKind: "evaluator", brief: "grade", backend: "codex", contract: NO_VERIFY_CONTRACT, runSessionFn: session([]).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: empty.deps });
+    expect(empty.calls).toHaveLength(0);
+    expect(b.evaluatorMode).toEqual({ requested: "auto", effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS });
+    expect(b).not.toHaveProperty("evidencePath");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── A12: recorded everywhere ──
+  it("explicit evidence: verdict md, payload and parent summary carry the mode; a non-evaluator payload does not", async () => {
+    const { ctx, dir } = await makeCtx();
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, evaluatorMode: "evidence", runSessionFn: session([]).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidence("ran").deps });
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).toContain("- evaluator mode: **evidence** (requested evidence)\n");
+    const payload = buildRunRolePayload(r, 75);
+    expect(payload.evaluatorMode).toEqual(r.evaluatorMode);
+    expect(toParentSummary(payload).evaluatorMode).toEqual({ requested: "evidence", effective: "evidence" });
+    const gen = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: session([]).fn });
+    expect(gen).not.toHaveProperty("evaluatorMode");
+    expect(buildRunRolePayload(gen, 75)).not.toHaveProperty("evaluatorMode");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

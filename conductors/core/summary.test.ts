@@ -98,3 +98,13 @@ describe("toParentSummary (the holdout wall)", () => {
     expect(JSON.stringify(env.failedAssertions)).toContain(CANARY);
   });
 });
+
+describe("toParentSummary — evaluatorMode", () => {
+  it("keeps the evaluator mode metadata (decision-relevant: how the verdict's evidence was obtained)", () => {
+    const evaluatorMode = { requested: "auto" as const, effective: "evidence" as const, reason: "no in-process MCP" };
+    const s = toParentSummary({ ...fullEnvelope(), evaluatorMode });
+    expect(s.evaluatorMode).toEqual(evaluatorMode);
+    expect(PARENT_SAFE_FIELDS).toContain("evaluatorMode");
+    expect(toParentSummary(fullEnvelope())).not.toHaveProperty("evaluatorMode");
+  });
+});
