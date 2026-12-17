@@ -298,6 +298,8 @@ export async function cmdBuild(
     // Provision the repo's deps into the isolated worktree so the generator's verify commands and
     // the evaluator's `npm test` can run there. Gated to the worktree boundary (NOT `b.build.branch`,
     // which a workspace override never sets) — an in-place run already has the deps. Non-fatal.
+    // Deliberately NOT gated on `provisionDeps.enabled`: that knob gates only the dep-dir copy
+    // inside, while submodule init (`provisionDeps.submodules`) still runs on the worktree.
     if (b.build.workspaceDir !== ctx.root) {
       d.provisionWorkspaceDeps(ctx.root, b.build.workspaceDir!, ctx.config.git.provisionDeps);
       // SwiftPM dep-prewarm (network available NOW): resolve a Swift package's deps into the durable

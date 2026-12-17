@@ -38,7 +38,9 @@ and whether it was created.
 
 Call `run_role` with `roleKind: "evaluator"`, `contractPath`, the optional `holdoutPath`, and a
 backend different from the generator. Whenever tests/builds run, pass `worktree: true` for a
-writable throwaway WIP snapshot with provisioned dependencies.
+writable throwaway WIP snapshot with provisioned dependencies (dep dirs copied, git submodules
+initialized offline from the source checkout — `git.provisionDeps`); a unit worktree gets the same
+provisioning.
 
 Always pass `crossModelBaseline: { backend, model }` from the generator result. If the actual
 fallback grader matches it, `sameModelGrade: true` means the independence gate collapsed;

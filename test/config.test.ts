@@ -13,6 +13,7 @@ vi.mock("../src/util/log.ts", async (importOriginal) => ({
 import { warn } from "../src/util/log.ts";
 import { deepMerge, defaultConfig, loadConfig, normalizeMemoryConfig, writeDefaultConfig, type SparraConfig } from "../src/config.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
+import { COMMAND_BEARING_FIELDS } from "../src/trust.ts";
 import { Paths } from "../src/paths.ts";
 import { configFromParsed, parseEvaluatorMode } from "../src/config.ts";
 import { commandBearingSubset, configTrustHash, evaluateConfigTrust } from "../src/trust.ts";
@@ -192,7 +193,24 @@ describe("minimal sparra init config (simp-g1)", () => {
 
 describe("git.provisionDeps knob", () => {
   it("defaults to { enabled: true, dirs: ['node_modules'], swiftPackages: true }", () => {
-    expect(defaultConfig().git.provisionDeps).toEqual({ enabled: true, dirs: ["node_modules"], swiftPackages: true });
+    expect(defaultConfig().git.provisionDeps).toEqual({ enabled: true, dirs: ["node_modules"], submodules: true, swiftPackages: true });
+  });
+
+  it("submodules defaults to true; a partial YAML `submodules: false` keeps enabled/dirs/swiftPackages; not command-bearing", async () => {
+    expect(defaultConfig().git.provisionDeps.submodules).toBe(true);
+    const merged = deepMerge<SparraConfig>(defaultConfig(), { git: { provisionDeps: { submodules: false } } });
+    expect(merged.git.provisionDeps).toEqual({ enabled: true, dirs: ["node_modules"], submodules: false, swiftPackages: true });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-config-"));
+    try {
+      const paths = new Paths(dir);
+      await paths.ensureScaffold();
+      fs.writeFileSync(paths.config, "git:\n  provisionDeps:\n    submodules: false\n");
+      const cfg = await loadConfig(paths);
+      expect(cfg.git.provisionDeps).toEqual({ enabled: true, dirs: ["node_modules"], submodules: false, swiftPackages: true });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    expect((COMMAND_BEARING_FIELDS as readonly string[]).some((f) => f.includes("submodules") || f.includes("provisionDeps"))).toBe(false);
   });
 
   it("a partial YAML override of enabled keeps dirs, swiftPackages AND sibling git knobs", () => {

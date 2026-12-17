@@ -47,7 +47,7 @@ import { extractJsonWhere } from "../util/extract.ts";
 import { exists, readText, writeText, stampFromDate } from "../util/io.ts";
 import { addDetachedWorktreeAt, addWipWorktree, changedFiles, diffNames, fileContentHash, isLinkedWorktree, removeWipWorktree, revParse } from "../util/git.ts";
 import { ensureUnitWorktree, unitWorktreeWipGap, unitWorktreeWipWarning, type UnitWorktreeDeps } from "./unitWorktree.ts";
-import { provisionWorkspaceDeps, prewarmSwiftPackages } from "../util/provision.ts";
+import { provisionWorkspaceDeps, provisionSubmodules, prewarmSwiftPackages } from "../util/provision.ts";
 import { appleSandboxWarning, exerciseSandboxMode, fullAccessRefusalWarning } from "./exerciseScratch.ts";
 import { budgetExceeded, costUsdOrZero } from "./budget.ts";
 import { readSessionTotals, recordSessionTotals, sessionCostLedgerPath, splitResumedSpend, type UsageTotals } from "./sessionCost.ts";
@@ -198,7 +198,8 @@ export async function computeVerifiedBaseline(
   }
 
   try {
-    // Provision deps so the command (e.g. `npm test`) can run offline.
+    // Provision deps (and initialize submodules — the worktree's are empty) so the command
+    // (e.g. `npm test`) can run offline.
     try {
       deps.provisionFn(sourceDir, wtDir, ctx.config.git.provisionDeps);
     } catch (e) {
@@ -524,6 +525,9 @@ export interface RoleRunRequest {
   /** Injectable for tests; defaults to the real COW dep provisioner. Lets a test assert the
    *  worktree-workspace gets node_modules provisioned without a real `cp`. */
   provisionFn?: typeof provisionWorkspaceDeps;
+  /** Injectable for tests; defaults to the real submodule init. Called (instead of `provisionFn`,
+   *  which already includes it) on a linked worktree when `git.provisionDeps.enabled` is false. */
+  provisionSubmodulesFn?: typeof provisionSubmodules;
   /** Injectable for tests; defaults to the real SwiftPM dep-prewarm. Lets a test assert a Swift
    *  worktree gets `swift package resolve` prewarmed into its durable cache without a real toolchain. */
   prewarmSwiftFn?: typeof prewarmSwiftPackages;
@@ -1780,15 +1784,20 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // already present); worktree-gated so an arbitrary --workspace dir is never clobbered.
   const provision = req.provisionFn ?? provisionWorkspaceDeps;
   const prewarmSwift = req.prewarmSwiftFn ?? prewarmSwiftPackages;
+  // Source = the dir the worktree came from: `depSourceDir` when the temp-worktree wrapper cut
+  // it from a non-default workspace, else ctx.root (the build loop's own worktrees).
+  const depSource = req.depSourceDir ?? ctx.root;
   if (onLinkedWorktree && ctx.config.git.provisionDeps.enabled) {
-    // Source = the dir the worktree came from: `depSourceDir` when the temp-worktree wrapper cut
-    // it from a non-default workspace, else ctx.root (the build loop's own worktrees).
-    const depSource = req.depSourceDir ?? ctx.root;
+    // Dep copy AND submodule init (`provisionWorkspaceDeps` runs the submodule step itself).
     provision(depSource, workspace, ctx.config.git.provisionDeps);
     // SwiftPM dep-prewarm: while the network is available at provisioning time, resolve the
     // package's deps into the durable worktree-local SwiftPM cache the session env below points at,
     // so an OFFLINE `swift build` in this throwaway worktree reuses them. No-op off-knob / non-Swift.
     prewarmSwift(depSource, workspace, ctx.config.git.provisionDeps);
+  } else if (onLinkedWorktree) {
+    // `enabled: false` turns off the dep COPY only — a worktree's empty submodule folders still
+    // need initializing (`git.provisionDeps.submodules`; a no-op without a `.gitmodules`).
+    (req.provisionSubmodulesFn ?? provisionSubmodules)(depSource, workspace, ctx.config.git.provisionDeps);
   }
 
   // Optional session resume (e.g. iterating the generator) — only honored when the attempt's

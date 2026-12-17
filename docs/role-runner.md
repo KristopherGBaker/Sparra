@@ -153,7 +153,13 @@ instead of failing — no manual `--workspace` resume needed to recover a droppe
 evaluator will **exercise** the tree (run `npm test`/builds), or a **contract-evaluator** will run
 the contract's verify commands to prove they're runnable: it gives the exercise/probe writable
 scratch + provisioned deps, whereas an in-place `run_role` eval stays read-only and false-blocks on
-scratch writes (EPERM on `node_modules/.vite-temp` etc.). **Judge-env skip flag + capability notes:** every
+scratch writes (EPERM on `node_modules/.vite-temp` etc.). **Submodules:** both worktree kinds (and
+the verified-baseline worktree below) get their **git submodules initialized** during provisioning —
+`git worktree add` leaves every submodule folder empty — at the pinned commits, recursively, offline
+first from the source checkout's own module repos (network fallback only when the pinned commit isn't
+local). This follows `git.provisionDeps.submodules` (default on) and runs even with
+`provisionDeps.enabled: false`, which gates only the dep-dir copy; see
+[configuration](configuration.md). **Judge-env skip flag + capability notes:** every
 judge role env — `evaluator` or `contract-evaluator` — sets **`SPARRA_JUDGE_SANDBOX=1`** (never the
 generator), so every suite that spawns the real CLI / a `--import tsx` subprocess **vitest-SKIPS
 visibly** via the shared `test/helpers/judgeEnv.ts` instead of a socket-`listen` EPERM; the full suite
@@ -214,6 +220,9 @@ alone is not a verified baseline.
 - Requires `evalBaseRef` (the base to compare against).
 - `baselineCommand` must match a `build.verifyCommands` allowlist entry — chained/piped/subshell
   forms and non-allowlisted commands are **rejected pre-launch without spawning**.
+- The baseline worktree is provisioned like an eval worktree — dep dirs copied and git submodules
+  initialized at the base commit's pins (`git.provisionDeps`) — so the command runs against a
+  complete tree; a submodule that fails to initialize is warned, not fatal.
 - An infra failure AFTER the base SHA resolves (worktree creation, dep provisioning, or spawn)
   yields a `[VERIFIED BASELINE: UNAVAILABLE — <reason>]` note; the eval **proceeds** (degrade-safe)
   but the note explicitly states prose alone is not a verified manifest.

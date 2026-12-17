@@ -292,6 +292,8 @@ UN-RUN/no-signal ids; anything deeper → the role transcripts in `traces/<run>/
   problem to fix (worktree, sandbox, simulator), not a bounce to feed the generator.
 - **Never commits to your main branch.** Existing repos build on a worktree/branch; opt into
   per-item conventional commits *on that branch* with `git.autoCommit` (never main/in-place).
+  Worktrees are provisioned: dep dirs copied, git submodules initialized offline from your
+  checkout (`git.provisionDeps.submodules`, independent of `enabled`).
 - **Skills are declared, not ambient.** List them in `build.skills` / `roles.*.skills`;
   Claude loads natively (settingSources stays []), Codex inlines the SKILL.md.
 - **When building Sparra itself, keep docs in sync in the same change.** Per the Sparra

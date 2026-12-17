@@ -160,6 +160,9 @@ export interface ProvisionDeps {
   pruneFs?: PruneFs;
   /** Post-copy Node-package scan seam (see `unprovisionedNodePackages`); defaults to the real fs. */
   nodeScanFs?: NodeScanFs;
+  /** Whether `<dir>/.gitmodules` exists (the submodule step's cheap gate); defaults to the real fs.
+   *  Separate from `exists` so fake-fs copy tests never see a phantom `.gitmodules`. */
+  gitmodulesExists?: (dir: string) => boolean;
 }
 
 export interface ProvisionSummary {
@@ -172,6 +175,22 @@ export interface ProvisionSummary {
   /** Node package dirs (worktree-relative, `.` for the root) that declare dependencies but still have
    *  no `node_modules` after provisioning — see `unprovisionedNodePackages`. */
   unprovisioned: string[];
+  /** Submodule initialization (see `provisionSubmodules`). PRESENT only when the worktree has a
+   *  `.gitmodules` — a project without submodules gets exactly the pre-submodule summary shape. */
+  submodules?: SubmoduleSummary;
+}
+
+/** What `provisionSubmodules` did. Paths are superproject-relative (`vendor/Lib/inner` for a nested one). */
+export interface SubmoduleSummary {
+  /** Submodules this call checked out, and where the objects came from: the source checkout's own
+   *  module repo (`local`, no network) or the `.gitmodules` URL (`network`). */
+  initialized: { path: string; source: "local" | "network" }[];
+  /** Submodules that were already populated — left untouched. */
+  alreadyInitialized: string[];
+  /** Submodules whose init failed (warned; non-fatal). */
+  failed: string[];
+  /** Why the step did nothing at all. */
+  skipped?: "disabled" | "in-place" | "no-gitmodules";
 }
 
 /** Filesystem probes for `unprovisionedNodePackages` — injected so tests can fake a tree. */
@@ -269,29 +288,41 @@ function copyRun(argv: string[]): { ok: boolean; out: string } {
 
 /**
  * Provision the repo's dependency dirs (default `node_modules`) into the build/eval worktree so the
- * generator's verify commands and the evaluator's `npm test` can actually run there.
+ * generator's verify commands and the evaluator's `npm test` can actually run there, then initialize
+ * its git submodules (`provisionSubmodules`).
  *
- * NO-OP when `workspaceDir === root` (an in-place run already has the deps) or `!cfg.enabled`. Else
- * COPY each eligible dir via `pickCopyCmd` (copy-on-write clone where supported) — never a symlink,
- * so nothing points outside the worktree. A symlinked `root/<dir>` is warned + SKIPPED. A copy
- * failure is NON-FATAL: it is warned + recorded in `failed`, and provisioning continues — this never
- * throws, so a provisioning hiccup can't abort the build.
+ * NO-OP when `workspaceDir === root` (an in-place run already has the deps). `cfg.enabled` gates the
+ * dep-dir COPY (and the Node-package scan) only: when on, COPY each eligible dir via `pickCopyCmd`
+ * (copy-on-write clone where supported) — never a symlink, so nothing points outside the worktree. A
+ * symlinked `root/<dir>` is warned + SKIPPED. A copy failure is NON-FATAL: it is warned + recorded in
+ * `failed`, and provisioning continues. The submodule step is gated separately by `cfg.submodules`
+ * (default on) and runs only when the worktree has a `.gitmodules` — so `summary.submodules` is
+ * absent for a project without submodules. This never throws, so a provisioning hiccup can't abort
+ * the build.
  */
 export function provisionWorkspaceDeps(
   root: string,
   workspaceDir: string,
-  cfg: { enabled: boolean; dirs: string[] },
+  cfg: { enabled: boolean; dirs: string[]; submodules?: boolean },
   deps: ProvisionDeps = {}
 ): ProvisionSummary {
   const summary: ProvisionSummary = { copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] };
-  if (workspaceDir === root || !cfg.enabled) return summary;
+  if (workspaceDir === root) return summary;
+  if (cfg.enabled) copyDepDirs(root, workspaceDir, cfg.dirs, deps, summary);
+  if ((deps.gitmodulesExists ?? hasGitmodules)(workspaceDir)) {
+    summary.submodules = provisionSubmodules(root, workspaceDir, { submodules: cfg.submodules ?? true }, deps);
+  }
+  return summary;
+}
 
+/** The dep-dir COPY half of `provisionWorkspaceDeps` (copy, prune path-bound caches, Node scan). */
+function copyDepDirs(root: string, workspaceDir: string, dirs: string[], deps: ProvisionDeps, summary: ProvisionSummary): void {
   const fsd: ProvisionFs = { exists: deps.exists ?? exists, isSymlink: deps.isSymlink ?? isSymlink };
   const run = deps.run ?? copyRun;
   const platform = deps.platform ?? os.platform();
   const pruneFs = deps.pruneFs ?? realPruneFs();
 
-  const { copy, skipped } = depsToProvision(root, workspaceDir, cfg.dirs, fsd);
+  const { copy, skipped } = depsToProvision(root, workspaceDir, dirs, fsd);
   for (const dir of skipped) {
     warn(`provision: ${dir} in ${root} is a symlink — skipping (won't link outside the worktree).`);
     summary.skipped.push(dir);
@@ -325,7 +356,258 @@ export function provisionWorkspaceDeps(
   summary.unprovisioned = unprovisionedNodePackages(workspaceDir, deps.nodeScanFs);
   const missingWarning = unprovisionedWarning(summary.unprovisioned, root, fsd.exists);
   if (missingWarning) warn(missingWarning);
+}
+
+// ── Git submodules ───────────────────────────────────────────────────────────────────────────────
+//
+// `git worktree add` never initializes submodules: the gitlink's folder exists but is EMPTY, so a
+// project that vendors a dependency as a submodule doesn't build in a Sparra worktree. Provisioning
+// therefore does the equivalent of `git submodule update --init --recursive` — OFFLINE FIRST, from
+// the source checkout's own module repos, with the normal fetch as a fallback (provisioning runs
+// before the sandboxed judge, while the network is still up).
+//
+// `.gitmodules` is repo content, not operator input, so it can't widen what Sparra does:
+//   - `protocol.file.allow=always` is passed ONLY on an invocation whose clone source is a local
+//     module repo Sparra derived itself — never for a `.gitmodules` URL;
+//   - every update forces `submodule.<name>.update=checkout`, so an `update = !command` never runs;
+//   - each update is a single-path, NON-recursive invocation (Sparra recurses itself, so a nested
+//     submodule gets the same treatment instead of inheriting the parent's `-c` flags);
+//   - all overrides are per-invocation `-c` flags: nothing lands in the shared `.git/config` beyond
+//     what `submodule init` itself records, and the source checkout's module repo is only read.
+
+/** Nesting bound for the recursion — far deeper than any real project, but finite. */
+const SUBMODULE_MAX_DEPTH = 8;
+
+/** One `git submodule status` line: state flag, pinned/checked-out sha, path. */
+const SUBMODULE_STATUS_LINE = /^([ +\-U])([0-9a-f]{40,64}) (.+?)(?: \(.*\))?$/;
+
+/** A submodule name (repo content) safe to splice into a `-c submodule.<name>.<key>=<value>` argv —
+ *  no `=` (which would end the key early), no control characters — and into the
+ *  `<git dir>/modules/<name>` lookup: no `..` segment (git itself calls those names suspicious). */
+function isSafeSubmoduleName(name: string): boolean {
+  return /^[^=\x00-\x1f\x7f]+$/.test(name) && !name.split(/[/\\]/).includes("..");
+}
+
+function hasGitmodules(dir: string): boolean {
+  return exists(path.join(dir, ".gitmodules"));
+}
+
+/** Default git runner for the submodule step: no shell, never prompts for credentials (a network
+ *  fallback must fail, not hang, when it needs auth), bounded so a stalled fetch can't wedge the build. */
+function gitRun(argv: string[]): { ok: boolean; out: string } {
+  const [cmd, ...args] = argv;
+  const r = spawnSync(cmd!, args, {
+    encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 10 * 60_000,
+  });
+  return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };
+}
+
+/** realpath when it resolves, else the plain resolved path (the dir may not exist, e.g. under a fake run). */
+function realOrResolved(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Initialize the git submodules of a linked worktree at the commits its superproject pins —
+ * recursively, like `git submodule update --init --recursive`, but OFFLINE FIRST: each submodule is
+ * cloned from the SOURCE checkout's already-initialized module repo when that repo has the pinned
+ * commit, and only otherwise fetched from its `.gitmodules` URL (recorded as `source: "network"`).
+ *
+ * An EMPTY / uninitialized submodule folder (`-` in `git submodule status`) counts as NOT provisioned;
+ * an already-populated one is left alone (idempotent — a second call clones nothing). A NO-OP that
+ * spawns nothing when the run is in place, the worktree has no `.gitmodules`, or the
+ * `git.provisionDeps.submodules` knob is off. Every git call goes through `deps.run` as a
+ * `git -C <dir> …` argv. NON-FATAL: a failed submodule is warned + recorded in `failed`, and the
+ * rest continue — this never throws.
+ */
+export function provisionSubmodules(
+  root: string,
+  workspaceDir: string,
+  cfg: { submodules: boolean },
+  deps: ProvisionDeps = {}
+): SubmoduleSummary {
+  const summary: SubmoduleSummary = { initialized: [], alreadyInitialized: [], failed: [] };
+  if (workspaceDir === root) return { ...summary, skipped: "in-place" };
+  const gitmodulesExists = deps.gitmodulesExists ?? hasGitmodules;
+  if (!gitmodulesExists(workspaceDir)) return { ...summary, skipped: "no-gitmodules" };
+  if (!cfg.submodules) {
+    detail("provision: submodules not initialized (git.provisionDeps.submodules is off).");
+    return { ...summary, skipped: "disabled" };
+  }
+  const run = deps.run ?? gitRun;
+  const safeRun = (argv: string[]): { ok: boolean; out: string } => {
+    try {
+      return run(argv);
+    } catch (e) {
+      return { ok: false, out: (e as Error).message };
+    }
+  };
+  try {
+    initSubmodulesIn(root, workspaceDir, "", 0, safeRun, gitmodulesExists, summary);
+  } catch (e) {
+    // Defense in depth — every spawn is already caught; a parse surprise must not abort the build.
+    warn(`provision: submodule init failed (non-fatal): ${(e as Error).message}`);
+  }
   return summary;
+}
+
+/** Initialize the submodules of one (super)project level, then recurse into each populated one. */
+function initSubmodulesIn(
+  sourceDir: string,
+  wtDir: string,
+  prefix: string,
+  depth: number,
+  run: (argv: string[]) => { ok: boolean; out: string },
+  gitmodulesExists: (dir: string) => boolean,
+  summary: SubmoduleSummary
+): void {
+  const status = run(["git", "-C", wtDir, "submodule", "status"]);
+  if (!status.ok) {
+    // e.g. git refuses a `.gitmodules` carrying `update = !command` outright. Report the paths it
+    // declares (`config -f` doesn't validate them), so the summary still names what's missing.
+    const declared = [...submoduleNames(wtDir, run).keys()].map((p) => prefix + p);
+    warn(`provision: submodule status failed in ${wtDir} (non-fatal): ${status.out.trim()}`);
+    summary.failed.push(...(declared.length ? declared : [prefix ? prefix.slice(0, -1) : "."]));
+    return;
+  }
+  const entries: { flag: string; sha: string; path: string }[] = [];
+  for (const line of status.out.split("\n")) {
+    const m = SUBMODULE_STATUS_LINE.exec(line);
+    if (m) entries.push({ flag: m[1]!, sha: m[2]!, path: m[3]! });
+  }
+  if (!entries.length) return;
+  const names = submoduleNames(wtDir, run);
+
+  for (const e of entries) {
+    const rel = prefix + e.path;
+    if (e.flag !== "-") {
+      summary.alreadyInitialized.push(rel);
+    } else {
+      const name = names.get(e.path) ?? e.path; // git's default name is the path
+      if (!isSafeSubmoduleName(name)) {
+        // The name is repo content spliced into `-c submodule.<name>.…=` — `git -c` splits at the
+        // first `=`, so such a name could re-key Sparra's override (e.g. into another submodule's
+        // `update`, which command-line config would honor). Refuse it rather than quote around it.
+        warn(`provision: submodule ${rel} has an unsupported name ${JSON.stringify(name)} — not initialized (non-fatal).`);
+        summary.failed.push(rel);
+        continue;
+      }
+      const source = initOneSubmodule(sourceDir, wtDir, e.path, name, e.sha, run);
+      if (source === "failed") {
+        summary.failed.push(rel);
+        continue; // nothing checked out — no nested submodules to look for
+      }
+      detail(`provision: initialized submodule ${rel} from ${source === "local" ? "the local checkout (offline)" : "the network"}.`);
+      summary.initialized.push({ path: rel, source });
+    }
+    const nestedWt = path.join(wtDir, e.path);
+    if (depth + 1 < SUBMODULE_MAX_DEPTH && gitmodulesExists(nestedWt)) {
+      initSubmodulesIn(path.join(sourceDir, e.path), nestedWt, rel + "/", depth + 1, run, gitmodulesExists, summary);
+    }
+  }
+}
+
+/** `.gitmodules` path → submodule NAME (the key every `submodule.<name>.*` setting uses). Read with
+ *  `config -f`, which follows no `include.*` directives. Empty on failure (callers fall back to the path). */
+function submoduleNames(wtDir: string, run: (argv: string[]) => { ok: boolean; out: string }): Map<string, string> {
+  const names = new Map<string, string>();
+  const r = run(["git", "-C", wtDir, "config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]);
+  if (!r.ok) return names;
+  for (const line of r.out.split("\n")) {
+    const m = /^submodule\.(.+)\.path (.+)$/.exec(line);
+    if (m) names.set(m[2]!, m[1]!);
+  }
+  return names;
+}
+
+/**
+ * The source checkout's module repo for `sub` (absolute git dir), when it exists AND holds `sha` —
+ * the submodule's own checkout (`<source>/<path>`) first, then `<common git dir>/modules/<name>`
+ * (a module repo that was absorbed but isn't checked out). `undefined` → no offline source.
+ */
+function localModuleRepo(
+  sourceDir: string,
+  subPath: string,
+  name: string,
+  sha: string,
+  run: (argv: string[]) => { ok: boolean; out: string }
+): string | undefined {
+  const candidates: string[] = [];
+  const checkout = path.join(sourceDir, subPath);
+  const top = run(["git", "-C", checkout, "rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+  if (top.ok) {
+    const [toplevel, gitDir] = top.out.trim().split("\n");
+    // An EMPTY source folder resolves to the SUPERPROJECT — only a repo rooted at the path counts.
+    if (toplevel && gitDir && realOrResolved(toplevel) === realOrResolved(checkout)) candidates.push(gitDir.trim());
+  }
+  const common = run(["git", "-C", sourceDir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (common.ok && common.out.trim()) {
+    const absorbed = run(["git", "-C", path.join(common.out.trim(), "modules", name), "rev-parse", "--absolute-git-dir"]);
+    if (absorbed.ok && absorbed.out.trim()) candidates.push(absorbed.out.trim());
+  }
+  for (const gitDir of new Set(candidates)) {
+    if (run(["git", "-C", gitDir, "cat-file", "-e", `${sha}^{commit}`]).ok) return gitDir;
+  }
+  return undefined;
+}
+
+/** Clone + check out ONE uninitialized submodule (single path, non-recursive). */
+function initOneSubmodule(
+  sourceDir: string,
+  wtDir: string,
+  subPath: string,
+  name: string,
+  sha: string,
+  run: (argv: string[]) => { ok: boolean; out: string }
+): "local" | "network" | "failed" {
+  const forceCheckout = ["-c", `submodule.${name}.update=checkout`];
+  const update = ["submodule", "update", "--init", "--", subPath];
+  const checkout = path.join(wtDir, subPath);
+  // `update` exiting 0 isn't proof (a strategy like `none` "succeeds" by skipping) — the submodule
+  // must actually sit at the pinned commit.
+  const landed = () => run(["git", "-C", checkout, "rev-parse", "HEAD"]).out.trim() === sha;
+  const local = localModuleRepo(sourceDir, subPath, name, sha, run);
+  let localOut = "";
+  if (local) {
+    // Register the submodule first (the url `submodule init` records), so git treats the populated
+    // folder as initialized afterwards — the `-c …url` override below would otherwise stop init from
+    // recording it. Forcing `update=checkout` here keeps init from copying a `.gitmodules` strategy.
+    run(["git", "-C", wtDir, ...forceCheckout, "submodule", "init", "--", subPath]);
+    // The clone source is a module repo Sparra derived itself, so ONLY here is the local file
+    // transport allowed (git ≥ 2.38.1 refuses it for submodules by default).
+    const r = run([
+      "git", "-C", wtDir,
+      "-c", "protocol.file.allow=always",
+      "-c", `submodule.${name}.url=${local}`,
+      ...forceCheckout,
+      ...update,
+    ]);
+    if (r.ok && landed()) {
+      restoreOriginUrl(local, checkout, run);
+      return "local";
+    }
+    localOut = r.out.trim() || "the submodule was not checked out at the pinned commit";
+  }
+  const r = run(["git", "-C", wtDir, ...forceCheckout, ...update]);
+  if (r.ok && landed()) return "network";
+  const networkOut = r.out.trim() || "the submodule was not checked out at the pinned commit";
+  const why = [localOut && `local: ${localOut}`, `network: ${networkOut}`].filter(Boolean).join(" · ");
+  warn(`provision: submodule ${subPath} failed to initialize (non-fatal): ${why}`);
+  return "failed";
+}
+
+/** After an offline clone, point the new submodule's `origin` back at the URL the SOURCE module repo
+ *  fetches from (the clone recorded the local repo) — so a later fetch in the worktree goes where the
+ *  user's own checkout's does. Writes only the fresh submodule's own config. Best-effort. */
+function restoreOriginUrl(localGitDir: string, subCheckout: string, run: (argv: string[]) => { ok: boolean; out: string }): void {
+  const url = run(["git", "-C", localGitDir, "config", "--get", "remote.origin.url"]);
+  if (url.ok && url.out.trim()) run(["git", "-C", subCheckout, "remote", "set-url", "origin", url.out.trim()]);
 }
 
 // ── Durable, WORKTREE-LOCAL SwiftPM dependency cache ─────────────────────────────────────────────
