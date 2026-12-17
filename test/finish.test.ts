@@ -393,3 +393,61 @@ describe("cmdFinish", () => {
     fs.rmSync(real, { recursive: true, force: true });
   });
 });
+
+describe("cmdFinish teardown — submodule safety (fake seams)", () => {
+  it("submodule check fails → the worktree is not removed (no force) and the branch is not deleted", async () => {
+    const { ctx, dir } = await project();
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-wt-"));
+    const checkSubmodules = vi.fn(() => ({ problems: ["submodule vendor/Lib has uncommitted changes"], hasInitialized: true }));
+    const deps = fakeDeps({ worktreeForBranch: vi.fn(() => real), checkSubmodules });
+    const r = await cmdFinish(ctx, { teardown: true }, deps);
+
+    expect(checkSubmodules).toHaveBeenCalledWith(real);
+    expect(deps.removeWorktree).not.toHaveBeenCalled();
+    expect(deps.deleteBranch).not.toHaveBeenCalled();
+    expect(r.tornDown).toBeFalsy();
+    expect(ctx.store.data.build.branch).toBe("sparra/build-x");
+    process.exitCode = 0;
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(real, { recursive: true, force: true });
+  });
+
+  it("clean initialized submodules force-remove only when the build worktree itself is clean", async () => {
+    for (const worktreeDirty of [false, true]) {
+      const { ctx, dir } = await project();
+      const real = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-wt-"));
+      const deps = fakeDeps({
+        worktreeForBranch: vi.fn(() => real),
+        // Only the build worktree is dirty — the up-front dirty check (on the workspace dir) passes.
+        isDirty: vi.fn((p: string) => worktreeDirty && p === real),
+        checkSubmodules: vi.fn(() => ({ problems: [], hasInitialized: true })),
+      });
+      const r = await cmdFinish(ctx, { teardown: true }, deps);
+      if (worktreeDirty) {
+        expect(deps.removeWorktree).not.toHaveBeenCalled();
+        expect(deps.deleteBranch).not.toHaveBeenCalled();
+        expect(r.tornDown).toBeFalsy();
+      } else {
+        expect(deps.removeWorktree).toHaveBeenCalledWith(dir, real, true);
+        expect(deps.deleteBranch).toHaveBeenCalledWith(dir, "sparra/build-x", false);
+        expect(r.tornDown).toBe(true);
+      }
+      process.exitCode = 0;
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(real, { recursive: true, force: true });
+    }
+  });
+
+  it("no .gitmodules (no submodules) → removeWorktree is called exactly as before (no force arg)", async () => {
+    const { ctx, dir } = await project();
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-wt-"));
+    const deps = fakeDeps({ worktreeForBranch: vi.fn(() => real) });
+    const r = await cmdFinish(ctx, { teardown: true }, deps);
+
+    expect(deps.removeWorktree).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deps.removeWorktree).mock.calls[0]).toEqual([dir, real]);
+    expect(r.tornDown).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(real, { recursive: true, force: true });
+  });
+});

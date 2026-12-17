@@ -381,6 +381,60 @@ export function removeWorktree(root: string, dir: string, force = false): { ok: 
   return git(root, ["worktree", "remove", ...(force ? ["--force"] : []), dir]);
 }
 
+/** What {@link checkSubmodulesForRemoval} found: why removal would lose work (empty = nothing), and
+ *  whether any submodule is initialized (the only case `git worktree remove` refuses without force). */
+export interface SubmoduleRemovalCheck {
+  problems: string[];
+  hasInitialized: boolean;
+}
+
+/**
+ * Prove a worktree's submodules hold no work that a `git worktree remove --force` would destroy.
+ *
+ * `git worktree remove` (no `--force`) refuses ANY worktree with an initialized submodule — clean or
+ * not — so a clean, merged unit worktree in a project with submodules could never be torn down. The
+ * only way through is `--force`, which also skips git's own dirty check. So the force has to be
+ * EARNED up front, never inferred from git's error text: every submodule (recursively) must be at
+ * its pinned commit (`git submodule status --recursive` shows no `+`, `-` or `U` marker) and clean
+ * by its OWN `git status`, run inside it so a `.gitmodules` `ignore = …` setting cannot hide changes
+ * the superproject's status would skip. Fails closed: any git error is a problem, never a pass.
+ *
+ * Gated on `<dir>/.gitmodules`: without it there is nothing to check and NO git is spawned, so a
+ * project without submodules behaves exactly as before. A worktree whose submodules are all
+ * uninitialized (`-` only) reports `hasInitialized: false` and no problem — git removes it without
+ * force, as today. `run` is an injectable git runner (default = real `git`).
+ */
+export function checkSubmodulesForRemoval(
+  dir: string,
+  run: (root: string, args: string[]) => { ok: boolean; out: string } = git
+): SubmoduleRemovalCheck {
+  if (!exists(path.join(dir, ".gitmodules"))) return { problems: [], hasInitialized: false };
+  const st = run(dir, ["submodule", "status", "--recursive"]);
+  if (!st.ok) {
+    return { problems: [`git submodule status --recursive failed (${st.out.trim() || "no output"})`], hasInitialized: true };
+  }
+  // Each line: `<marker><sha> <path>[ (<describe>)]`; marker ' ' clean, '+' moved, '-' not initialized, 'U' conflict.
+  const subs: Array<{ marker: string; path: string }> = [];
+  for (const line of st.out.split("\n")) {
+    const m = /^([ +\-U])[0-9a-f]+ (.+?)(?: \([^()]*\))?$/.exec(line);
+    if (m) subs.push({ marker: m[1]!, path: m[2]! });
+  }
+  const hasInitialized = subs.some((s) => s.marker !== "-");
+  const problems: string[] = [];
+  for (const s of subs) {
+    if (s.marker === "-") {
+      if (hasInitialized) problems.push(`submodule ${s.path} is not initialized`);
+      continue;
+    }
+    if (s.marker === "+") problems.push(`submodule ${s.path} is not at its pinned commit`);
+    if (s.marker === "U") problems.push(`submodule ${s.path} has a merge conflict`);
+    const status = run(path.join(dir, s.path), ["status", "--porcelain", "--untracked-files=all"]);
+    if (!status.ok) problems.push(`submodule ${s.path}: git status failed (${status.out.trim() || "no output"})`);
+    else if (status.out.trim() !== "") problems.push(`submodule ${s.path} has uncommitted changes`);
+  }
+  return { problems, hasInitialized };
+}
+
 /**
  * Create a THROWAWAY DETACHED linked worktree at `wtDir` checked out at the exact commit `ref`
  * resolves to (`git worktree add --detach <wtDir> <ref>`). Unlike `addWipWorktree` (which creates a

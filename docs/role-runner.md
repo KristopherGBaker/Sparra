@@ -133,7 +133,9 @@ than silent — see `wipGapWarning` below. The result surfaces `unitWorktree: { 
 so the conductor knows where the WIP lives; tear it down explicitly on accept/abandon with the
 `remove_unit_worktree` MCP tool or `sparra role rm-worktree --name <name> [--force]` (WIP-safe —
 refuses a dirty tree / unmerged branch unless forced; "merged" means into the default branch, the
-source checkout's HEAD, or the `into` / `--into` branch; and it removes nothing — even with `force` —
+source checkout's HEAD, or the `into` / `--into` branch; a tree with initialized submodules is removed
+only when each submodule is clean and at its pinned commit, otherwise refused naming the submodule and
+why; a failed removal keeps the registration and branch; and it removes nothing — even with `force` —
 unless the registry record re-derives from the name and git: branch exactly `sparra/<name>`, source a
 real git repo's top level (the project root or the `workspace` override), dir that source's
 name-derived sibling, listed by that source's git as a linked worktree on that branch —

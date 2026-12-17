@@ -69,7 +69,8 @@ result's `evaluatorMode` `{ requested, effective, reason }` says which mode the 
 - After an accepted unit is MERGED, remove its unit worktree straight away — each one holds a full
   build (10–14 GB with `.build`): `remove_unit_worktree(name=…, into=<branch it merged into>)`, or
   for all of them `sparra worktree prune --merged [--into <branch>] --yes`. Both refuse a dirty
-  tree or an unmerged branch.
+  tree or an unmerged branch, and a tree whose submodule is dirty or off its pinned commit (the
+  message names the submodule; a clean, pinned submodule tree is removed normally).
 - FAIL: give the generator only concise blocking issues and each failed assertion's
   `#<id>: <evidence>` line. Pivot after repeated failure on the same point.
 - `sameModelGrade: true`: change evaluator backend/model or wait, then obtain an independent grade.

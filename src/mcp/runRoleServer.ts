@@ -541,12 +541,14 @@ export async function startRunRoleServer(root: string): Promise<void> {
     "Tear down a PERSISTENT per-unit generator worktree created via run_role's `unitWorktree` (on accept/abandon). " +
       "Call it right after a unit is accepted and merged — each unit worktree holds a full build (10+ GB). " +
       "By DEFAULT refuses a dirty tree (uncommitted WIP) and a branch not merged into the default branch, the source checkout's HEAD, or `into` — pass `force: true` to override each. " +
+      "A tree with initialized git submodules is removed only when every submodule (recursively) is clean by its own `git status` and at its pinned commit; otherwise it refuses, naming the submodule and why (uncommitted changes / not at its pinned commit / not initialized / merge conflict). " +
+      "If git still fails to remove the tree, its registry entry and branch are kept. " +
       "An unknown name lists the known ones. Always refuses (even with `force`, touching nothing) a registry record that does not re-derive from its name and git: " +
       "branch exactly `sparra/<name>`, a source that is a real git repo's top level, the dir that source's name-derived sibling, and that source's git listing the dir as a linked worktree on that branch. " +
       "Removes the worktree, deletes its `sparra/<name>` branch, and drops the registry entry.",
     {
       name: z.string().describe("The unitWorktree name to dispose of."),
-      force: z.boolean().optional().describe("Override the dirty-tree and unmerged-branch refusals (force-remove + `branch -D`)."),
+      force: z.boolean().optional().describe("Override the dirty-tree, unmerged-branch and submodule refusals (force-remove + `branch -D`) — discards uncommitted work, including inside submodules."),
       into: z
         .string()
         .optional()

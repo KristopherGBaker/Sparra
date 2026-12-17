@@ -17,6 +17,7 @@ import {
   ghPrCreate,
   branchExists,
   currentBranch,
+  checkSubmodulesForRemoval,
 } from "../util/git.ts";
 import { pruneSnapshotRefs, type PruneResult } from "../build/snapshot.ts";
 
@@ -40,6 +41,8 @@ export interface FinishDeps {
   confirm: () => boolean;
   /** Delete every best-round ratchet snapshot ref (`refs/sparra/snapshots/**` only) on teardown. */
   pruneSnapshotRefs: (dir: string) => PruneResult;
+  /** Whether the build worktree's submodules are safe to force-remove (default `checkSubmodulesForRemoval`). */
+  checkSubmodules?: typeof checkSubmodulesForRemoval;
 }
 
 const defaultDeps: FinishDeps = {
@@ -57,6 +60,7 @@ const defaultDeps: FinishDeps = {
   currentBranch,
   confirm: () => false,
   pruneSnapshotRefs: (dir) => pruneSnapshotRefs(dir),
+  checkSubmodules: checkSubmodulesForRemoval,
 };
 
 export interface FinishOpts {
@@ -225,12 +229,29 @@ export async function cmdFinish(
     const separateWorktree = worktreeDir && worktreeDir !== ctx.root ? worktreeDir : null;
     let worktreeRemoved = true;
     if (separateWorktree && exists(separateWorktree)) {
-      const rm = d.removeWorktree(ctx.root, separateWorktree);
-      if (rm.ok) {
-        ok(`Removed worktree ${path.relative(ctx.root, separateWorktree)}.`);
-      } else {
+      // git refuses a worktree with an initialized submodule unless `--force`d, and `--force` skips its
+      // dirty check — so force only after proving nothing is lost: every submodule clean and pinned,
+      // AND the worktree itself clean (the dirty check above may have looked at ctx.root instead).
+      const subs = (d.checkSubmodules ?? checkSubmodulesForRemoval)(separateWorktree);
+      const blocked = subs.problems.length
+        ? `its submodules hold work removal would lose: ${subs.problems.join("; ")}`
+        : subs.hasInitialized && d.isDirty(separateWorktree)
+          ? `it has uncommitted changes (${separateWorktree})`
+          : null;
+      if (blocked) {
         worktreeRemoved = false;
-        warn(`Could not remove worktree ${separateWorktree} (${rm.out.trim()}).`);
+        warn(
+          `Not removing worktree ${separateWorktree}: ${blocked}. Commit or discard that work (and check submodules out at ` +
+            `their pinned commit with \`git submodule update --recursive\`), then retry.`
+        );
+      } else {
+        const rm = subs.hasInitialized ? d.removeWorktree(ctx.root, separateWorktree, true) : d.removeWorktree(ctx.root, separateWorktree);
+        if (rm.ok) {
+          ok(`Removed worktree ${path.relative(ctx.root, separateWorktree)}.`);
+        } else {
+          worktreeRemoved = false;
+          warn(`Could not remove worktree ${separateWorktree} (${rm.out.trim()}).`);
+        }
       }
     }
     // Only attempt the branch delete once any separate worktree is gone (it pins the branch).

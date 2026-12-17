@@ -6,6 +6,7 @@ import {
   addExistingBranchWorktree,
   addNamedWorktree,
   branchExists,
+  checkSubmodulesForRemoval,
   defaultBranch,
   deleteBranch,
   isBranchMerged,
@@ -284,6 +285,17 @@ export interface RemoveUnitWorktreeDeps {
   gitToplevelFn?: (dir: string) => string | null;
   /** Existence probe for the stale-registration case (default `exists`). */
   existsFn?: (p: string) => boolean;
+  /** The submodule safety check run before a non-force removal (default `checkSubmodulesForRemoval`). */
+  checkSubmodulesFn?: typeof checkSubmodulesForRemoval;
+}
+
+/** The refusal message when a unit worktree's submodules would lose work on removal. */
+function submoduleRefusal(name: string, dir: string, problems: string[]): string {
+  return (
+    `unit worktree ${JSON.stringify(name)} (${dir}) has submodule work that removal would lose: ${problems.join("; ")}. ` +
+    `Refusing to remove. Commit or discard the work inside the submodule and check it out at its pinned commit ` +
+    `(\`git submodule update --recursive\`), or pass force.`
+  );
 }
 
 /** Realpath `p`; a missing leaf resolves through its parent (a vanished tree dir still compares). */
@@ -390,8 +402,18 @@ export interface RemoveUnitWorktreeResult {
  * listing the known names (nothing is removed, the registry is untouched). A record that fails the
  * ownership check ({@link verifyUnitWorktreeRecord}) is refused the same way — even with `force`,
  * which overrides only the dirty/unmerged safeties, never ownership. On `force` the worktree
- * is force-removed and the branch `-D`-deleted. The registry entry is dropped whenever a removal was
- * attempted, so a partially-failed teardown doesn't leave a dangling registration.
+ * is force-removed and the branch `-D`-deleted.
+ *
+ * SUBMODULES: git refuses to remove a worktree with an initialized submodule unless `--force`d, so
+ * the non-force path first runs {@link checkSubmodulesForRemoval}. Any problem (a submodule dirty,
+ * off its pinned commit, uninitialized next to an initialized one, conflicted, or a git error) is
+ * refused, naming the submodule and the reason. Only when every check passes (submodules, dirty
+ * tree, merged branch) is a tree with initialized submodules removed with `--force`; without
+ * submodules the removal is exactly as before.
+ *
+ * If git fails to remove the tree, the registry entry and the branch are KEPT (the tree is still
+ * there) and git's output is returned. Once the tree is gone the entry is dropped, even if the branch
+ * delete then fails (that is reported with `ok: false`).
  */
 export async function removeUnitWorktree(
   ctx: Ctx,
@@ -435,6 +457,12 @@ export async function removeUnitWorktree(
   const removeWorktreeFn = deps.removeWorktreeFn ?? removeWorktree;
   const deleteBranchFn = deps.deleteBranchFn ?? deleteBranch;
 
+  // Submodules first: they decide whether the removal needs `--force`, which is only earned when no
+  // submodule holds work (see checkSubmodulesForRemoval). Skipped under user force (today's semantics).
+  const subs = force ? null : (deps.checkSubmodulesFn ?? checkSubmodulesForRemoval)(rec.dir);
+  if (subs && subs.problems.length) {
+    return { ok: false, message: submoduleRefusal(name, rec.dir, subs.problems) };
+  }
   // Refuse a dirty tree unless forced — never silently discard uncommitted WIP.
   if (!force && isDirtyFn(rec.dir)) {
     return {
@@ -456,23 +484,31 @@ export async function removeUnitWorktree(
     };
   }
 
-  const rmWt = removeWorktreeFn(rec.src, rec.dir, force);
+  // `--force` for user force, or for initialized submodules once every check above has passed (git
+  // refuses those trees otherwise). One call, never retried with force on a different refusal.
+  const rmWt = removeWorktreeFn(rec.src, rec.dir, force || !!subs?.hasInitialized);
+  if (!rmWt.ok) {
+    // The tree is still there: keep its registration and its branch so the human (or a retry) sees it.
+    return {
+      ok: false,
+      message:
+        `could not remove unit worktree ${JSON.stringify(name)} (${rec.dir}): ${rmWt.out.trim() || "git worktree remove failed"}. ` +
+        `Its registration and branch ${rec.branch} were kept — fix the cause and retry.`,
+    };
+  }
   const delBr = deleteBranchFn(rec.src, rec.branch, force);
-  // Drop the registration regardless — a lingering entry for a removed tree is worse than a
-  // best-effort git failure the message surfaces.
+  // The tree is gone, so drop the registration even if the branch delete failed — a lingering entry
+  // for a removed tree is worse than a best-effort git failure the message surfaces.
   const next = { ...registry };
   delete next[name];
   ctx.store.data.build.unitWorktrees = next;
   await ctx.store.save();
 
-  const problems: string[] = [];
-  if (!rmWt.ok) problems.push(`worktree remove: ${rmWt.out.trim()}`);
-  if (!delBr.ok) problems.push(`branch delete: ${delBr.out.trim()}`);
   return {
-    ok: rmWt.ok && delBr.ok,
-    message: problems.length
-      ? `unit worktree ${JSON.stringify(name)} removed with warnings (registration dropped): ${problems.join("; ")}.`
-      : `removed unit worktree ${JSON.stringify(name)} (${rec.dir}) and its branch ${rec.branch}.`,
+    ok: delBr.ok,
+    message: delBr.ok
+      ? `removed unit worktree ${JSON.stringify(name)} (${rec.dir}) and its branch ${rec.branch}.`
+      : `removed unit worktree ${JSON.stringify(name)} (${rec.dir}) and dropped its registration, but could not delete branch ${rec.branch}: ${delBr.out.trim()}.`,
     removedDir: rec.dir,
     removedBranch: rec.branch,
   };
@@ -482,7 +518,7 @@ export interface PruneUnitWorktreesResult {
   dryRun: boolean;
   /** Registered unit worktrees that are clean and merged — removed with `yes`. */
   candidates: string[];
-  /** Kept, with why (dirty / unmerged). */
+  /** Kept, with why (submodule work / dirty / unmerged). */
   kept: Array<{ name: string; reason: string }>;
   removed: string[];
   failed: Array<{ name: string; message: string }>;
@@ -491,8 +527,10 @@ export interface PruneUnitWorktreesResult {
 /**
  * `sparra worktree prune --merged [--into <ref>] [--yes]` — remove every registered unit worktree
  * whose tree is clean and whose branch is merged (see `removeUnitWorktree`). Dry-run by default.
- * Never forces: a dirty tree or unmerged branch is always kept, and a record that fails the
- * ownership check is reported in `failed` without being touched.
+ * Never forces on the user's behalf: a dirty tree, an unmerged branch, or a submodule that fails
+ * {@link checkSubmodulesForRemoval} is always kept (with the reason, dry run included), and a record
+ * that fails the ownership check is reported in `failed` without being touched. A clean, merged tree
+ * with initialized submodules is removed the way `removeUnitWorktree` removes it.
  */
 export async function pruneMergedUnitWorktrees(
   ctx: Ctx,
@@ -503,6 +541,7 @@ export async function pruneMergedUnitWorktrees(
   const isDirtyFn = deps.isDirtyFn ?? isDirty;
   const defaultBranchFn = deps.defaultBranchFn ?? defaultBranch;
   const isBranchMergedFn = deps.isBranchMergedFn ?? isBranchMerged;
+  const checkSubmodulesFn = deps.checkSubmodulesFn ?? checkSubmodulesForRemoval;
   const res: PruneUnitWorktreesResult = { dryRun: !opts.yes, candidates: [], kept: [], removed: [], failed: [] };
   for (const [name, rec] of Object.entries(registry)) {
     // A record that fails the ownership check is never a candidate; it is reported as failed (the
@@ -514,6 +553,12 @@ export async function pruneMergedUnitWorktrees(
       } else {
         res.failed.push({ name, message: ownershipRefusal(name, check.problem) });
       }
+      continue;
+    }
+    // The same submodule check removeUnitWorktree runs, so a dry run already shows why it is kept.
+    const subs = checkSubmodulesFn(rec.dir);
+    if (subs.problems.length) {
+      res.kept.push({ name, reason: subs.problems.join("; ") });
       continue;
     }
     if (isDirtyFn(rec.dir)) {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { mergeFfOnly, defaultBranch, isLinkedWorktree, revParse, diffNames, pullUpstream } from "../src/util/git.ts";
+import { mergeFfOnly, defaultBranch, isLinkedWorktree, revParse, diffNames, pullUpstream, checkSubmodulesForRemoval } from "../src/util/git.ts";
 
 /** A fake git runner that records the argv of every invocation and answers from a map. */
 function fakeRunner(answers: (args: string[]) => { ok: boolean; out: string }) {
@@ -299,6 +299,92 @@ describe("pullUpstream (git.pullBeforeWork helper, offline / local-path remotes 
       expect(g(clone, ["rev-parse", "HEAD"]).trim()).toBe(cloneHeadBefore);
     } finally {
       fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("checkSubmodulesForRemoval (real helper, fake git runner)", () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  let dir: string;
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-submod-check-"));
+    fs.writeFileSync(path.join(dir, ".gitmodules"), '[submodule "vendor/Lib"]\n\tpath = vendor/Lib\n');
+  });
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  /** `submodule status` answers `statusOut`; `git status` inside a submodule answers per (relative) path. */
+  function runner(statusOut: { ok: boolean; out: string }, inside: Record<string, { ok: boolean; out: string }> = {}) {
+    return vi.fn((root: string, args: string[]) =>
+      args[0] === "submodule" ? statusOut : inside[path.relative(dir, root)] ?? { ok: true, out: "" }
+    );
+  }
+
+  it("clean pinned submodule → no problems, hasInitialized, status run INSIDE the submodule", () => {
+    const run = runner({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` });
+    expect(checkSubmodulesForRemoval(dir, run)).toEqual({ problems: [], hasInitialized: true });
+    expect(run.mock.calls[0]).toEqual([dir, ["submodule", "status", "--recursive"]]);
+    expect(run.mock.calls[1]).toEqual([path.join(dir, "vendor/Lib"), ["status", "--porcelain", "--untracked-files=all"]]);
+  });
+
+  it("dirty submodule (its own git status non-empty) → has uncommitted changes", () => {
+    const run = runner({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` }, { "vendor/Lib": { ok: true, out: "?? new.txt\n" } });
+    expect(checkSubmodulesForRemoval(dir, run).problems).toEqual(["submodule vendor/Lib has uncommitted changes"]);
+  });
+
+  it("'-' submodule next to an initialized one → is not initialized", () => {
+    const run = runner({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n-${SHA} vendor/Other\n` });
+    const r = checkSubmodulesForRemoval(dir, run);
+    expect(r.hasInitialized).toBe(true);
+    expect(r.problems).toEqual(["submodule vendor/Other is not initialized"]);
+  });
+
+  it("'-' only (no submodule initialized) → no problems, hasInitialized false, no git status spawned", () => {
+    const run = runner({ ok: true, out: `-${SHA} vendor/Lib\n` });
+    expect(checkSubmodulesForRemoval(dir, run)).toEqual({ problems: [], hasInitialized: false });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("'U' submodule → has a merge conflict", () => {
+    const run = runner({ ok: true, out: `U${"0".repeat(40)} vendor/Lib\n` });
+    expect(checkSubmodulesForRemoval(dir, run).problems).toContain("submodule vendor/Lib has a merge conflict");
+  });
+
+  it("nested '+' submodule → names the nested path and is not at its pinned commit", () => {
+    const run = runner({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n+${SHA} vendor/Lib/deps/X (v1-1-gabc)\n` });
+    const r = checkSubmodulesForRemoval(dir, run);
+    expect(r.problems).toEqual(["submodule vendor/Lib/deps/X is not at its pinned commit"]);
+    // The nested submodule's own status runs inside it too.
+    expect(run.mock.calls.map((c) => c[0])).toContain(path.join(dir, "vendor/Lib/deps/X"));
+  });
+
+  it("a submodule path with spaces and a describe suffix parses to the path alone", () => {
+    const run = runner({ ok: true, out: `+${SHA} vendor/My Lib (heads/main)\n` });
+    expect(checkSubmodulesForRemoval(dir, run).problems).toEqual(["submodule vendor/My Lib is not at its pinned commit"]);
+  });
+
+  it("fails closed: submodule status exits non-zero → a problem naming the failure", () => {
+    const run = runner({ ok: false, out: "fatal: no submodule mapping found" });
+    const r = checkSubmodulesForRemoval(dir, run);
+    expect(r.problems).toHaveLength(1);
+    expect(r.problems[0]).toMatch(/git submodule status --recursive failed .*no submodule mapping/);
+  });
+
+  it("fails closed: one submodule's git status exits non-zero → a problem naming that submodule", () => {
+    const run = runner(
+      { ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n ${SHA} vendor/Two (heads/main)\n` },
+      { "vendor/Two": { ok: false, out: "fatal: not a git repository" } }
+    );
+    expect(checkSubmodulesForRemoval(dir, run).problems).toEqual(["submodule vendor/Two: git status failed (fatal: not a git repository)"]);
+  });
+
+  it("no .gitmodules (no submodules) → no problems and git is never spawned", () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-nosubmod-"));
+    try {
+      const run = runner({ ok: true, out: ` ${SHA} vendor/Lib\n` });
+      expect(checkSubmodulesForRemoval(bare, run)).toEqual({ problems: [], hasInitialized: false });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(bare, { recursive: true, force: true });
     }
   });
 });

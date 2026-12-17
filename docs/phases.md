@@ -129,6 +129,11 @@ sparra finish [--pr | --merge --yes] [--teardown] [--force] [--branch <name>] [-
   before the branch. Teardown is **all-or-nothing**: only when both the worktree removal and the
   branch delete succeed does finish clear `build.branch`/`workspaceDir`; if either is refused or
   fails it leaves that state intact so you can safely retry (e.g. with `--force`).
+  **Submodules:** git refuses to remove a worktree with an initialized submodule unless forced, so
+  when the build worktree has one, finish first checks that every submodule (recursively) is clean
+  by its own `git status` and at its pinned commit, and that the worktree itself is clean; only then
+  does it remove it with `--force`. Otherwise it warns, naming the submodule and the reason (or the
+  dirty worktree), and keeps the worktree and the branch. Without a `.gitmodules` nothing changes.
 - **Archive** — calls the same `archiveCycle()` as `new`, moving the working set **including the
   live `HOLDOUT.md`** into `.sparra/cycles/<NNNN>-<slug>/`. With `--new "<title>"` it chains
   straight into a fresh cycle (`cmdNew`) instead of just closing.
@@ -185,7 +190,14 @@ sparra worktree prune --merged [--into <ref>] [--yes]
   normally deleted when its session ends; `gc` catches what a `kill -9` left.
 - **`worktree prune --merged`** removes every registered unit worktree whose tree is clean and whose
   branch is merged into `--into`, else the default branch or the HEAD of the checkout it was cut from.
-  It never forces; a dirty or unmerged unit is listed as kept. The `state.json` registry is never
+  It never forces past a refusal; a dirty or unmerged unit is listed as kept. **Submodules:** a
+  unit whose tree has initialized submodules is removed (git needs `--force` for that) only when
+  every submodule, recursively, is clean by its own `git status` (run inside it, so a `.gitmodules`
+  `ignore =` setting can't hide changes) and at its pinned commit. Otherwise it is kept with the
+  reason, in the dry run too: `submodule <path> has uncommitted changes` / `is not at its pinned
+  commit` / `is not initialized` / `has a merge conflict`. `role rm-worktree` and
+  `remove_unit_worktree` refuse the same way (unless `force`). If git still fails to remove a tree,
+  its registration and branch are kept. The `state.json` registry is never
   trusted as a deletion target: before any removal (here, `role rm-worktree` and the
   `remove_unit_worktree` MCP tool alike) Sparra re-derives the record from its name and git — the
   branch must be exactly `sparra/<name>`, the source checkout must be the top level of a real git

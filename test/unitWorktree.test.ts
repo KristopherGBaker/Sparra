@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,10 @@ import {
   pruneMergedUnitWorktrees,
 } from "../src/build/unitWorktree.ts";
 import { branchExists, isDirty, isLinkedWorktree, listWorktrees } from "../src/util/git.ts";
+import { addWipWorktree, checkSubmodulesForRemoval, removeWipWorktree } from "../src/util/git.ts";
+import { cmdFinish } from "../src/phases/finish.ts";
+import { cmdWorktreePrune } from "../src/phases/worktree.ts";
+import { makeSubmoduleFixture, isolatedGitEnv, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -667,6 +671,474 @@ describe("sec-c: removal re-derives ownership — a tampered state.json registry
       expect(fs.existsSync(f.victimWt)).toBe(true);
       expect(branchExists(f.repo, "victim-merged")).toBe(true);
       expect(branchExists(f.repo, "sparra/other")).toBe(true);
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+// ── sm-remove: removing worktrees that contain initialized submodules ──
+
+/** git with the fixture's isolated env (no global/system config). */
+function sg(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", env: isolatedGitEnv() });
+}
+
+/** Initialize a worktree's submodules (the `file://` clone needs `protocol.file.allow`). */
+function initSubmodules(dir: string): void {
+  sg(dir, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--quiet"]);
+}
+
+/** Capture the (normally silenced) phase log while `fn` runs. */
+async function captureLog<T>(fn: () => Promise<T>): Promise<{ out: string; result: T }> {
+  const prior = process.env.SPARRA_LOG_IN_TESTS;
+  process.env.SPARRA_LOG_IN_TESTS = "1";
+  let out = "";
+  const write = (chunk: string | Uint8Array) => ((out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString()), true);
+  const so = vi.spyOn(process.stdout, "write").mockImplementation(write);
+  const se = vi.spyOn(process.stderr, "write").mockImplementation(write);
+  try {
+    return { result: await fn(), out };
+  } finally {
+    so.mockRestore();
+    se.mockRestore();
+    if (prior === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+    else process.env.SPARRA_LOG_IN_TESTS = prior;
+  }
+}
+
+describe("sm-remove: unit worktrees with initialized submodules (real git)", () => {
+  /** The fixture superproject as ctx.root (Sparra scaffold excluded so the superproject stays clean). */
+  async function setup(opts: { ignoreAll?: boolean } = {}): Promise<{ fx: SubmoduleFixture; ctx: Ctx }> {
+    const fx = makeSubmoduleFixture();
+    fs.appendFileSync(path.join(fx.superRepo, ".git", "info", "exclude"), ".sparra/\n");
+    if (opts.ignoreAll) {
+      sg(fx.superRepo, ["config", "-f", ".gitmodules", "submodule.vendor/Lib.ignore", "all"]);
+      sg(fx.superRepo, ["commit", "-qam", "ignore = all"]);
+    }
+    return { fx, ctx: await makeCtx(fx.superRepo) };
+  }
+
+  /** A unit worktree with its submodule initialized; by default with a commit merged into super `main`. */
+  async function unit(fx: SubmoduleFixture, ctx: Ctx, name: string, opts: { merge?: boolean } = {}) {
+    const wt = await ensureUnitWorktree(ctx, name, fx.superRepo);
+    initSubmodules(wt.dir);
+    fs.writeFileSync(path.join(wt.dir, `${name}.txt`), `${name}\n`);
+    sg(wt.dir, ["add", `${name}.txt`]);
+    sg(wt.dir, ["commit", "-qm", `${name} work`]);
+    if (opts.merge !== false) sg(fx.superRepo, ["merge", "-q", "--ff-only", wt.branch]);
+    return wt;
+  }
+
+  /** Dir, branch and registry entry (in memory AND on disk) all still there. */
+  async function expectKept(fx: SubmoduleFixture, ctx: Ctx, name: string, dir: string) {
+    expect(fs.existsSync(dir)).toBe(true);
+    expect(branchExists(fx.superRepo, `sparra/${name}`)).toBe(true);
+    expect(ctx.store.data.build.unitWorktrees![name]).toBeDefined();
+    const reloaded = (await StateStore.load(new Paths(fx.superRepo)))!;
+    expect(reloaded.data.build.unitWorktrees![name]).toBeDefined();
+  }
+
+  it("clean, pinned, merged submodule worktree: removeUnitWorktree removes dir, branch and registration (A1)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      expect(checkSubmodulesForRemoval(wt.dir)).toEqual({ problems: [], hasInitialized: true });
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.message).toMatch(/removed unit worktree "u1"/);
+      expect(r.ok).toBe(true);
+      expect(fs.existsSync(wt.dir)).toBe(false);
+      expect(branchExists(fx.superRepo, "sparra/u1")).toBe(false);
+      expect(ctx.store.data.build.unitWorktrees!.u1).toBeUndefined();
+      expect(listWorktrees(fx.superRepo).map((w) => real(w.path))).toEqual([real(fx.superRepo)]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("clean, merged submodule worktree: prune --merged --yes removes it (A2)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      const r = await pruneMergedUnitWorktrees(ctx, { yes: true });
+      expect(r.failed).toEqual([]);
+      expect(r.removed).toEqual(["u1"]);
+      expect(fs.existsSync(wt.dir)).toBe(false);
+      expect(branchExists(fx.superRepo, "sparra/u1")).toBe(false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("modified tracked file inside the submodule → refused, names the submodule, keeps everything (A3)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      fs.writeFileSync(path.join(wt.dir, fx.subPath, "lib.txt"), "edited\n");
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("submodule vendor/Lib has uncommitted changes");
+      await expectKept(fx, ctx, "u1", wt.dir);
+      expect(fs.readFileSync(path.join(wt.dir, fx.subPath, "lib.txt"), "utf8")).toBe("edited\n");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("new untracked file inside the submodule → refused, keeps everything (A4)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      fs.writeFileSync(path.join(wt.dir, fx.subPath, "new.txt"), "new\n");
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("submodule vendor/Lib has uncommitted changes");
+      await expectKept(fx, ctx, "u1", wt.dir);
+      expect(fs.existsSync(path.join(wt.dir, fx.subPath, "new.txt"))).toBe(true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("submodule checked out off its pinned commit → refused as not at its pinned commit (A5)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      sg(path.join(wt.dir, fx.subPath), ["checkout", "-q", fx.other]);
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("submodule vendor/Lib is not at its pinned commit");
+      await expectKept(fx, ctx, "u1", wt.dir);
+      expect(sg(path.join(wt.dir, fx.subPath), ["rev-parse", "HEAD"]).trim()).toBe(fx.other);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("`.gitmodules` ignore = all cannot hide a dirty submodule from the check (A6)", GIT_IT, async () => {
+    const { fx, ctx } = await setup({ ignoreAll: true });
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      fs.writeFileSync(path.join(wt.dir, fx.subPath, "lib.txt"), "edited\n");
+      expect(isDirty(wt.dir)).toBe(false); // the superproject's own status is blind here
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("submodule vendor/Lib has uncommitted changes");
+      await expectKept(fx, ctx, "u1", wt.dir);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("`.gitmodules` ignore = all cannot hide a submodule moved off its pinned commit", GIT_IT, async () => {
+    const { fx, ctx } = await setup({ ignoreAll: true });
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      sg(path.join(wt.dir, fx.subPath), ["checkout", "-q", fx.other]);
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("submodule vendor/Lib is not at its pinned commit");
+      await expectKept(fx, ctx, "u1", wt.dir);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("unmerged branch with a clean submodule → today's not-merged refusal, keeps everything (A7)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1", { merge: false });
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("is not merged into");
+      await expectKept(fx, ctx, "u1", wt.dir);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("dry-run prune lists a dirty-submodule worktree under kept with the reason (A8)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const u1 = await unit(fx, ctx, "u1");
+      const u2 = await unit(fx, ctx, "u2");
+      fs.writeFileSync(path.join(u2.dir, fx.subPath, "lib.txt"), "edited\n");
+      const dry = await pruneMergedUnitWorktrees(ctx, {});
+      expect(dry.dryRun).toBe(true);
+      expect(dry.candidates).toEqual(["u1"]);
+      expect(dry.kept).toHaveLength(1);
+      expect(dry.kept[0]!.name).toBe("u2");
+      expect(dry.kept[0]!.reason).toContain("submodule vendor/Lib has uncommitted changes");
+      expect(dry.removed).toEqual([]);
+      expect(fs.existsSync(u1.dir)).toBe(true);
+      expect(fs.existsSync(u2.dir)).toBe(true);
+
+      const { out } = await captureLog(() => cmdWorktreePrune(ctx, {}));
+      expect(out).toMatch(/keep u2:.*submodule vendor\/Lib has uncommitted changes/);
+      expect(out).toContain("would remove u1");
+
+      // --yes removes only the clean one; the dirty-submodule tree is never a candidate.
+      const done = await pruneMergedUnitWorktrees(ctx, { yes: true });
+      expect(done.removed).toEqual(["u1"]);
+      expect(done.failed).toEqual([]);
+      expect(fs.existsSync(u1.dir)).toBe(false);
+      await expectKept(fx, ctx, "u2", u2.dir);
+    } finally {
+      process.exitCode = 0;
+      fx.cleanup();
+    }
+  });
+
+  it("a locked clean submodule worktree is NOT escalated past git's refusal; nothing dropped (A9a)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1");
+      sg(fx.superRepo, ["worktree", "lock", "--reason", "held-by-test", wt.dir]);
+      const r = await removeUnitWorktree(ctx, "u1");
+      expect(r.ok).toBe(false);
+      expect(r.message).toMatch(/locked/i);
+      await expectKept(fx, ctx, "u1", wt.dir);
+      sg(fx.superRepo, ["worktree", "unlock", wt.dir]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("user force removes a dirty-submodule, unmerged worktree (today's force semantics) (A11)", GIT_IT, async () => {
+    const { fx, ctx } = await setup();
+    try {
+      const wt = await unit(fx, ctx, "u1", { merge: false });
+      fs.writeFileSync(path.join(wt.dir, fx.subPath, "lib.txt"), "edited\n");
+      const r = await removeUnitWorktree(ctx, "u1", { force: true });
+      expect(r.ok).toBe(true);
+      expect(fs.existsSync(wt.dir)).toBe(false);
+      expect(branchExists(fx.superRepo, "sparra/u1")).toBe(false);
+      expect(ctx.store.data.build.unitWorktrees!.u1).toBeUndefined();
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  describe("sparra finish teardown of a build worktree with a submodule (A12)", () => {
+    /** A build worktree on `sparra/x` cut from the fixture's `main`, submodule initialized. */
+    async function buildWorktree(fx: SubmoduleFixture): Promise<string> {
+      const dir = path.join(fx.base, "super-x");
+      sg(fx.superRepo, ["worktree", "add", "-q", "-b", "sparra/x", dir]);
+      initSubmodules(dir);
+      return dir;
+    }
+
+    it("clean submodule: teardown removes the worktree and deletes the branch", GIT_IT, async () => {
+      const { fx, ctx } = await setup();
+      try {
+        const dir = await buildWorktree(fx);
+        const { result, out } = await captureLog(() => cmdFinish(ctx, { teardown: true, branch: "sparra/x" }));
+        expect(result.refused).toBeUndefined();
+        expect(out).toContain("Removed worktree");
+        expect(result.tornDown).toBe(true);
+        expect(fs.existsSync(dir)).toBe(false);
+        expect(branchExists(fx.superRepo, "sparra/x")).toBe(false);
+      } finally {
+        process.exitCode = 0;
+        fx.cleanup();
+      }
+    });
+
+    it("modified file inside the submodule: teardown refuses, keeps dir + branch, warning names vendor/Lib", GIT_IT, async () => {
+      const { fx, ctx } = await setup();
+      try {
+        const dir = await buildWorktree(fx);
+        fs.writeFileSync(path.join(dir, fx.subPath, "lib.txt"), "edited\n");
+        const { result, out } = await captureLog(() => cmdFinish(ctx, { teardown: true, branch: "sparra/x" }));
+        expect(result.refused).toBeUndefined(); // ctx.root is clean — the early dirty refusal did not fire
+        expect(result.tornDown).toBeFalsy();
+        expect(out).toContain("submodule vendor/Lib has uncommitted changes");
+        expect(fs.existsSync(dir)).toBe(true);
+        expect(fs.readFileSync(path.join(dir, fx.subPath, "lib.txt"), "utf8")).toBe("edited\n");
+        expect(branchExists(fx.superRepo, "sparra/x")).toBe(true);
+      } finally {
+        process.exitCode = 0;
+        fx.cleanup();
+      }
+    });
+
+    it("clean submodule but a modified superproject file in the worktree: nothing force-removed", GIT_IT, async () => {
+      const { fx, ctx } = await setup();
+      try {
+        const dir = await buildWorktree(fx);
+        fs.writeFileSync(path.join(dir, "app.txt"), "uncommitted app change\n");
+        const { result, out } = await captureLog(() => cmdFinish(ctx, { teardown: true, branch: "sparra/x" }));
+        expect(result.tornDown).toBeFalsy();
+        expect(out).toMatch(/Not removing worktree .*uncommitted changes/);
+        expect(fs.existsSync(dir)).toBe(true);
+        expect(fs.readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("uncommitted app change\n");
+        expect(branchExists(fx.superRepo, "sparra/x")).toBe(true);
+      } finally {
+        process.exitCode = 0;
+        fx.cleanup();
+      }
+    });
+  });
+
+  it("removeWipWorktree removes a WIP worktree with an initialized submodule (A13)", GIT_IT, async () => {
+    const { fx } = await setup();
+    try {
+      const wtDir = path.join(fx.base, "super-wip");
+      expect(addWipWorktree(fx.superRepo, wtDir).ok).toBe(true);
+      initSubmodules(wtDir);
+      expect(fs.existsSync(path.join(wtDir, fx.subPath, "lib.txt"))).toBe(true);
+      const r = removeWipWorktree(fx.superRepo, wtDir);
+      expect(r.ok).toBe(true);
+      expect(fs.existsSync(wtDir)).toBe(false);
+      expect(listWorktrees(fx.superRepo).map((w) => real(w.path))).toEqual([real(fx.superRepo)]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe("sm-remove: removeUnitWorktree submodule wiring (fake seams, no real git)", () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+  /** A genuine-looking registry record whose dir is a real temp dir (optionally holding a `.gitmodules`),
+   *  with git ground truth and the other git seams faked. */
+  async function fakeUnit(opts: { gitmodules?: boolean } = {}) {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-unitwt-subfake-")));
+    const src = path.join(base, "w");
+    fs.mkdirSync(src);
+    const dir = `${src}-unit-u`;
+    fs.mkdirSync(dir);
+    if (opts.gitmodules) fs.writeFileSync(path.join(dir, ".gitmodules"), '[submodule "vendor/Lib"]\n');
+    const ctx = await makeCtx(src);
+    ctx.store.data.build.unitWorktrees = { u: { dir, branch: "sparra/u", src } };
+    const removeWorktreeFn = vi.fn((_s: string, _d: string, _f?: boolean) => ({ ok: true, out: "" }));
+    const deleteBranchFn = vi.fn(() => ({ ok: true, out: "" }));
+    const deps = {
+      realpathFn: (p: string) => p,
+      gitToplevelFn: (p: string) => p,
+      listWorktreesFn: () => [{ path: src, branch: "main" }, { path: dir, branch: "sparra/u" }],
+      isDirtyFn: () => false,
+      defaultBranchFn: () => "main",
+      isBranchMergedFn: () => true,
+      removeWorktreeFn,
+      deleteBranchFn,
+    };
+    return { ctx, src, dir, deps, removeWorktreeFn, deleteBranchFn, cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
+  }
+
+  /** The REAL helper with a fake git runner answering `submodule status` with `statusOut`. */
+  const realCheck = (statusOut: { ok: boolean; out: string }, inside: { ok: boolean; out: string } = { ok: true, out: "" }) =>
+    (d: string) => checkSubmodulesForRemoval(d, (_root, args) => (args[0] === "submodule" ? statusOut : inside));
+
+  it("no initialized submodules + a non-submodule git refusal → one force=false call, branch and entry kept (A9b)", async () => {
+    const f = await fakeUnit();
+    try {
+      f.removeWorktreeFn.mockImplementation(() => ({ ok: false, out: "fatal: other error" }));
+      const r = await removeUnitWorktree(f.ctx, "u", {}, f.deps);
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("fatal: other error");
+      expect(f.removeWorktreeFn).toHaveBeenCalledTimes(1);
+      expect(f.removeWorktreeFn.mock.calls[0]![2]).toBe(false);
+      expect(f.deleteBranchFn).not.toHaveBeenCalled();
+      expect(f.ctx.store.data.build.unitWorktrees!.u).toBeDefined();
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("no .gitmodules (no submodules) → removeWorktreeFn gets force=false, as before (A14)", async () => {
+    const f = await fakeUnit();
+    try {
+      const r = await removeUnitWorktree(f.ctx, "u", {}, f.deps);
+      expect(r.ok).toBe(true);
+      expect(f.removeWorktreeFn).toHaveBeenCalledWith(f.src, f.dir, false);
+      expect(f.deleteBranchFn).toHaveBeenCalledWith(f.src, "sparra/u", false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("only uninitialized ('-') submodules → plain removal with force=false (A10)", async () => {
+    const f = await fakeUnit({ gitmodules: true });
+    try {
+      const r = await removeUnitWorktree(f.ctx, "u", {}, { ...f.deps, checkSubmodulesFn: realCheck({ ok: true, out: `-${SHA} vendor/Lib\n` }) });
+      expect(r.ok).toBe(true);
+      expect(f.removeWorktreeFn).toHaveBeenCalledTimes(1);
+      expect(f.removeWorktreeFn.mock.calls[0]![2]).toBe(false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("clean initialized submodule → removeWorktreeFn gets force=true once every check passed", async () => {
+    const f = await fakeUnit({ gitmodules: true });
+    try {
+      const r = await removeUnitWorktree(f.ctx, "u", {}, { ...f.deps, checkSubmodulesFn: realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` }) });
+      expect(r.ok).toBe(true);
+      expect(f.removeWorktreeFn).toHaveBeenCalledTimes(1);
+      expect(f.removeWorktreeFn.mock.calls[0]![2]).toBe(true);
+      expect(f.deleteBranchFn).toHaveBeenCalledWith(expect.any(String), "sparra/u", false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("clean initialized submodule but a dirty or unmerged tree → refused, force never passed", async () => {
+    for (const over of [{ isDirtyFn: () => true }, { isBranchMergedFn: () => false }]) {
+      const f = await fakeUnit({ gitmodules: true });
+      try {
+        const checkSubmodulesFn = realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` });
+        const r = await removeUnitWorktree(f.ctx, "u", {}, { ...f.deps, ...over, checkSubmodulesFn });
+        expect(r.ok).toBe(false);
+        expect(f.removeWorktreeFn).not.toHaveBeenCalled();
+        expect(f.deleteBranchFn).not.toHaveBeenCalled();
+        expect(f.ctx.store.data.build.unitWorktrees!.u).toBeDefined();
+      } finally {
+        f.cleanup();
+      }
+    }
+  });
+
+  const problemCases: Array<[string, (d: string) => ReturnType<typeof checkSubmodulesForRemoval>, string]> = [
+    ["'-' alongside an initialized submodule", realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n-${SHA} vendor/Other\n` }), "submodule vendor/Other is not initialized"],
+    ["'U' conflicted submodule", realCheck({ ok: true, out: `U${"0".repeat(40)} vendor/Lib\n` }), "submodule vendor/Lib has a merge conflict"],
+    ["nested '+' submodule", realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n+${SHA} vendor/Lib/deps/X (v1)\n` }), "submodule vendor/Lib/deps/X is not at its pinned commit"],
+    ["dirty submodule", realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` }, { ok: true, out: " M lib.txt\n" }), "submodule vendor/Lib has uncommitted changes"],
+    ["submodule status exits non-zero", realCheck({ ok: false, out: "fatal: broken" }), "git submodule status --recursive failed (fatal: broken)"],
+    ["a submodule's git status exits non-zero", realCheck({ ok: true, out: ` ${SHA} vendor/Lib (heads/main)\n` }, { ok: false, out: "fatal: nope" }), "submodule vendor/Lib: git status failed (fatal: nope)"],
+  ];
+  for (const [label, checkSubmodulesFn, fragment] of problemCases) {
+    it(`submodule problem refuses before any removal: ${label} (A10)`, async () => {
+      const f = await fakeUnit({ gitmodules: true });
+      try {
+        const r = await removeUnitWorktree(f.ctx, "u", {}, { ...f.deps, checkSubmodulesFn });
+        expect(r.ok).toBe(false);
+        expect(r.message).toContain(fragment);
+        expect(f.removeWorktreeFn).not.toHaveBeenCalled();
+        expect(f.deleteBranchFn).not.toHaveBeenCalled();
+        expect(f.ctx.store.data.build.unitWorktrees!.u).toBeDefined();
+        // prune keeps it with the same reason, dry run and --yes alike.
+        for (const yes of [false, true]) {
+          const pr = await pruneMergedUnitWorktrees(f.ctx, { yes }, { ...f.deps, checkSubmodulesFn });
+          expect(pr.candidates).toEqual([]);
+          expect(pr.kept).toEqual([{ name: "u", reason: expect.stringContaining(fragment) }]);
+        }
+        expect(f.removeWorktreeFn).not.toHaveBeenCalled();
+      } finally {
+        f.cleanup();
+      }
+    });
+  }
+
+  it("branch delete failing after the tree is gone: submodule-free path drops the entry, reports ok:false", async () => {
+    const f = await fakeUnit();
+    try {
+      f.deleteBranchFn.mockImplementation(() => ({ ok: false, out: "error: branch not found" }));
+      const r = await removeUnitWorktree(f.ctx, "u", {}, f.deps);
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("could not delete branch sparra/u");
+      expect(r.message).not.toMatch(/removed with warnings/);
+      expect(f.ctx.store.data.build.unitWorktrees!.u).toBeUndefined();
     } finally {
       f.cleanup();
     }
