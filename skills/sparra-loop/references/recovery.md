@@ -29,6 +29,21 @@ Classify from the canonical summary before changing the artifact:
   brief. Do not pivot. A recovered report does not clear `hitMaxTurns`. To avoid the cap up front on
   a known verify-heavy role, pre-size its turn budget with MCP `run_role`'s `maxTurns` (see its
   description for the override semantics) or the CLI/JSON path `sparra role run … --max-turns <n>`.
+- An `Integrity violation` that names a submodule (`<path> (submodule moved from … to …)`,
+  `… has modified files`, `… has new files`) is a real write: the judge moved or edited the
+  submodule, and the runner restored it. A submodule still at its pinned commit and clean, or one
+  the judge only initialized at its pin, is never reported. If every grade in a repo with
+  submodules fails naming the bare submodule path with no reason in parentheses, the MCP server is
+  running pre-fix code: restart it (check `runnerVersion`), then re-grade the same tree.
+- A judge reporting an empty submodule folder or a build missing a vendored package: worktrees
+  initialize submodules during provisioning (`git.provisionDeps.submodules`, default on), offline
+  from your checkout's own module repos when they hold the pinned commit. A failed init is logged
+  and recorded under `ProvisionSummary.submodules.failed`; fix the checkout (`git submodule update
+  --init --recursive` there) and re-grade. Don't switch to grading in place to work around it.
+- `remove_unit_worktree` / `worktree prune --merged` refusing a tree with submodules: the message
+  names the submodule and why (modified, new files, off its pinned commit, not initialized,
+  conflicted). Commit or discard that work inside the submodule, then retry. A clean, pinned,
+  merged tree is removed without `force`.
 - `sameModelGrade: true`: reject the grade as cross-model evidence and choose a distinct grader.
 - `verifyGateWarning`: enable the named configured gates with `allowVerify`/`--verify` before
   trusting verification claims.

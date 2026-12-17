@@ -35,7 +35,8 @@ allowed; never dump the transcript.
 The MCP server is persistent per session and may retain pre-edit Sparra code. When modifying the
 runner itself, exercise current code through the fresh-process CLI (`sparra role run … --json` /
 `sparra eval … --json`) unless you start a fresh `agy` session (and run `make update-agy` after
-skill, agent, or hook edits).
+skill, agent, or hook edits). A fix in the runner (such as submodule support in provisioning, the
+integrity check and worktree removal) only applies once that fresh session's server is running.
 
 The installed `sparra` plugin (`make setup-agy`; see `docs/mods.md` in the Sparra repo) bundles
 `PreToolUse`/`PostToolUse` command hooks that enforce the host-side holdout wall (blocking file,

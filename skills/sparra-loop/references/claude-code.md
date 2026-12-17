@@ -25,7 +25,10 @@ output. Do not tail evaluator traces. For non-evaluator progress, a small filter
 returned holdout-free `traceDir` is allowed; never dump the transcript.
 
 The MCP server is persistent and may retain pre-edit Sparra code. When modifying the runner itself,
-exercise current code through the fresh-process CLI path unless the server has restarted.
+exercise current code through the fresh-process CLI path unless the server has restarted. After
+updating Sparra, restart the server before relying on a fix in the runner: for example, a server
+from before submodule support fails every exercise grade in a repo with submodules on a false
+integrity violation, and leaves submodule folders empty in eval and unit worktrees.
 
 Optional host mods (`make install-mods`; see `docs/mods.md` in the Sparra repo) enforce these rules
 in code. `sparra-loop-guard` denies host reads of holdout files and evaluator traces
