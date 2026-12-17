@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Ctx } from "../context.ts";
 import { measureAcceptedItem, realMeasureDeps, type MeasureDeps, type MeasureResult } from "../build/measure.ts";
 import { addWipWorktree, removeWipWorktree, isLinkedWorktree } from "../util/git.ts";
-import { provisionWorkspaceDeps } from "../util/provision.ts";
+import { provisionWorkspaceDeps, provisionSubmodules } from "../util/provision.ts";
 import { writeText, stampFromDate } from "../util/io.ts";
 import { banner, detail, info, ok, warn } from "../util/log.ts";
 
@@ -11,6 +11,10 @@ import { banner, detail, info, ok, warn } from "../util/log.ts";
 export interface MeasureCmdDeps {
   measureDeps?: MeasureDeps;
   provisionFn?: typeof provisionWorkspaceDeps;
+  /** Submodule init, called instead of `provisionFn` (which includes it) when `provisionDeps.enabled` is false. */
+  provisionSubmodulesFn?: typeof provisionSubmodules;
+  /** The linked-worktree gate on provisioning; defaults to the real `isLinkedWorktree`. */
+  isLinkedWorktreeFn?: typeof isLinkedWorktree;
   addWorktreeFn?: typeof addWipWorktree;
   removeWorktreeFn?: typeof removeWipWorktree;
   worktreeDirFn?: (src: string) => string;
@@ -62,9 +66,11 @@ export async function cmdMeasure(ctx: Ctx, opts: MeasureCmdOptions = {}, deps: M
     if (!added.ok) throw new Error(`--worktree: could not snapshot ${src} into a temp worktree: ${added.out.trim()}`);
     info(`measure: temp worktree ${wtDir} (WIP snapshot of ${src})`);
     try {
-      // Provision deps (node_modules) so the measure command can run in the bare worktree.
-      if (ctx.config.git.provisionDeps.enabled && isLinkedWorktree(wtDir)) {
-        (deps.provisionFn ?? provisionWorkspaceDeps)(src, wtDir, ctx.config.git.provisionDeps);
+      // Provision deps (node_modules + submodules) so the measure command can run in the bare
+      // worktree. `enabled: false` turns off the dep COPY only; submodules are still initialized.
+      if ((deps.isLinkedWorktreeFn ?? isLinkedWorktree)(wtDir)) {
+        if (ctx.config.git.provisionDeps.enabled) (deps.provisionFn ?? provisionWorkspaceDeps)(src, wtDir, ctx.config.git.provisionDeps);
+        else (deps.provisionSubmodulesFn ?? provisionSubmodules)(src, wtDir, ctx.config.git.provisionDeps);
       }
       result = await measureAcceptedItem(ctx, wtDir, { compareOnly }, measureDeps);
     } finally {

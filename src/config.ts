@@ -190,12 +190,21 @@ export interface SparraConfig {
      * `node_modules`). Gated to the worktree boundary (no-op in place), skippable, and a no-op when
      * the dir already exists in the worktree. Dirs are COPIED (copy-on-write where supported), never
      * symlinked — an outside-pointing link would break the workspace-write scratch sandbox.
-     *   enabled → default true; set false to skip provisioning (e.g. you provision deps yourself).
+     *   enabled → default true; set false to skip the dep-dir COPY (e.g. you copy deps yourself).
+     *             It gates the copy only — submodule init is the separate `submodules` knob below.
      *   dirs    → which top-level dirs to copy; default ["node_modules"].
      */
     provisionDeps: {
       enabled: boolean;
       dirs: string[];
+      /**
+       * Initialize git submodules in the worktree (a bare `git worktree add` leaves every submodule
+       * folder EMPTY) at the commits the superproject pins, recursively — offline first, cloning
+       * from the source checkout's own module repos, falling back to a normal fetch only when the
+       * pinned commit isn't available locally. Acts only on a tree with a `.gitmodules`. INDEPENDENT
+       * of `enabled`: turning the dep copy off still initializes submodules. Default true.
+       */
+      submodules: boolean;
       /**
        * Prewarm a SwiftPM package's dependencies (`swift package resolve`) into a durable
        * worktree-local cache DURING provisioning, while the network is available — so a later
@@ -606,7 +615,7 @@ export function defaultConfig(): SparraConfig {
       branchPrefix: "sparra/",
       autoCommit: false,
       agentCommits: "agent",
-      provisionDeps: { enabled: true, dirs: ["node_modules"], swiftPackages: true },
+      provisionDeps: { enabled: true, dirs: ["node_modules"], submodules: true, swiftPackages: true },
       // Off by default (opt-in): a config-less run cuts its workspace from local HEAD unchanged.
       pullBeforeWork: false,
     },

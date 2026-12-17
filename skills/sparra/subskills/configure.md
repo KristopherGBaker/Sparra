@@ -215,6 +215,12 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   silently build on stale code. Non-fatal: skipped (with a logged note) when there's no repo,
   no commits, a detached HEAD, or no upstream; a failed pull (offline, diverged) never blocks
   the run. Never on a resumed run, never with `--workspace-override`.
+- **`git.provisionDeps.submodules`** — default true. Every worktree Sparra creates (build, eval
+  `--worktree`, `unitWorktree`, `measure --worktree`, verified baseline) gets its **git submodules
+  initialized** at the pinned commits, recursively (`git worktree add` leaves them empty) — offline
+  first from your checkout's own module repos, normal fetch only when the pinned commit isn't local.
+  **Independent of `git.provisionDeps.enabled`** (which gates only the dep-dir copy): set
+  `submodules: false` to opt out. No `.gitmodules` → no change; failures warn, never abort.
 - **`build.skills` / `roles.<role>.skills`** — **agent skills** (SKILL.md) for roles.
   Builder roles (generator, prototyper) inherit `build.skills`; others (e.g. evaluator) opt
   in via their own list. Resolved from repo `skills/`, `~/.claude/skills`, `~/.agents/skills`.
