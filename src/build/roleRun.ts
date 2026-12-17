@@ -10,7 +10,14 @@ import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
-import { snapshotArtifact, enforceArtifactIntegrity, realIntegrityDeps, type IntegrityDeps } from "./integrity.ts";
+import {
+  snapshotArtifact,
+  enforceArtifactIntegrity,
+  realIntegrityDeps,
+  splitIntegrityEntries,
+  integrityWriteClause,
+  type IntegrityDeps,
+} from "./integrity.ts";
 import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
@@ -2569,10 +2576,12 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (mutatedArtifacts.length) {
       verdict.verdict = "fail";
       verdict.blocking.unshift(
-        `Integrity violation: the evaluator wrote ${mutatedArtifacts.length} artifact file(s) during exercise (reverted): ${mutatedArtifacts.join(", ")}. Verdict cannot be trusted.`
+        `Integrity violation: the evaluator ${integrityWriteClause(mutatedArtifacts, "during exercise")}. Verdict cannot be trusted.`
       );
-      warn(`Integrity violation for role-run-${roleKind}: evaluator wrote ${mutatedArtifacts.length} artifact file(s) (reverted): ${mutatedArtifacts.join(", ")}.`);
+      warn(`Integrity violation for role-run-${roleKind}: evaluator ${integrityWriteClause(mutatedArtifacts)}.`);
     }
+    // A submodule entry (`<path> (submodule …)`) is counted apart from the artifact files.
+    const integritySplit = splitIntegrityEntries(mutatedArtifacts);
     // Why a fail is a fail — from the same decision inputs, over the REDACTED ids.
     const reason = failReason({
       verdict: verdict.verdict,
@@ -2582,7 +2591,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       exerciseStatus: verdict.exerciseStatus,
       assertionCount: verdict.assertions.length,
       unrunAssertionIds: verdict.unrunAssertionIds,
-      integrityViolations: mutatedArtifacts.length,
+      integrityViolations: integritySplit.files.length,
+      integritySubmodules: integritySplit.submodules.length,
       holdoutText,
     });
     if (reason) verdict.failReason = reason;
@@ -2623,7 +2633,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (mutatedArtifacts.length) {
       result.ok = false;
       const msg =
-        `Integrity violation: role-run-${roleKind} wrote ${mutatedArtifacts.length} artifact file(s) during its verify probe (reverted): ${mutatedArtifacts.join(", ")}. ` +
+        `Integrity violation: role-run-${roleKind} ${integrityWriteClause(mutatedArtifacts, "during its verify probe")}. ` +
         `A scratch-enabled judge may write ONLY gitignored build/test scratch, never the tracked source.`;
       if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
       warn(msg);

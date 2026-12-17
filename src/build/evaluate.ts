@@ -6,7 +6,14 @@ import type { LimitHit } from "../sdk/backend.ts";
 import { evaluatorGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, type Exerciser } from "../sdk/exercise.ts";
-import { snapshotArtifact, enforceArtifactIntegrity, realIntegrityDeps, type IntegrityDeps } from "./integrity.ts";
+import {
+  snapshotArtifact,
+  enforceArtifactIntegrity,
+  realIntegrityDeps,
+  splitIntegrityEntries,
+  integrityWriteClause,
+  type IntegrityDeps,
+} from "./integrity.ts";
 import { appleSandboxWarning, exerciseSandboxMode, fullAccessRefusalWarning } from "./exerciseScratch.ts";
 import { isLinkedWorktree } from "../util/git.ts";
 import { buildReadDirs } from "./readscope.ts";
@@ -614,16 +621,20 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   // Source-integrity guard: revert any artifact write the evaluator made during the exercise and,
   // if it mutated the surface, FORCE the verdict to fail (a verdict from an evaluator that edited
   // the code it grades cannot be trusted). Reverts BEFORE the verdict file is written so it records it.
+  // A submodule entry (`<path> (submodule …)`) is counted apart from the artifact files.
   let integrityViolations = 0;
+  let integritySubmodules = 0;
   if (snap) {
     const mutated = enforceArtifactIntegrity(workspaceDir, snap, integrityDeps);
-    integrityViolations = mutated.length;
+    const split = splitIntegrityEntries(mutated);
+    integrityViolations = split.files.length;
+    integritySubmodules = split.submodules.length;
     if (mutated.length) {
       verdict.verdict = "fail";
       verdict.blocking.unshift(
-        `Integrity violation: the evaluator wrote ${mutated.length} artifact file(s) during exercise (reverted): ${mutated.join(", ")}. Verdict cannot be trusted.`
+        `Integrity violation: the evaluator ${integrityWriteClause(mutated, "during exercise")}. Verdict cannot be trusted.`
       );
-      warn(`Integrity violation for ${item.id} round ${round}: evaluator wrote ${mutated.length} artifact file(s) (reverted): ${mutated.join(", ")}.`);
+      warn(`Integrity violation for ${item.id} round ${round}: evaluator ${integrityWriteClause(mutated)}.`);
     }
   }
 
@@ -670,6 +681,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     unrunAssertionIds: unrunIds,
     unobservedPass,
     integrityViolations,
+    integritySubmodules,
     holdoutText,
   });
   if (reason) verdict.failReason = reason;

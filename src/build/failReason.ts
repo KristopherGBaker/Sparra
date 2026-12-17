@@ -17,6 +17,8 @@ export interface FailReasonInput {
   unobservedPass?: boolean;
   /** Artifact files the evaluator wrote (and the harness reverted) during the exercise. */
   integrityViolations?: number;
+  /** Submodules the evaluator changed during the exercise — counted apart from artifact files. */
+  integritySubmodules?: number;
   /** Ids are holdout-redacted against this (a no-op on ids the caller already redacted). */
   holdoutText?: string;
 }
@@ -67,7 +69,10 @@ export function failReason(input: FailReasonInput): string | undefined {
   const ids = blocked || allUnrun ? idList(unrun, input.holdoutText ?? "") : "";
   if (ids) causes.push(`un-run ${ids}`);
   if (input.unobservedPass) causes.push("unobserved pass (no mcp__exercise__ activity)");
-  if (input.integrityViolations) causes.push(`integrity violation (${input.integrityViolations} artifact file(s) reverted)`);
+  const integrity: string[] = [];
+  if (input.integrityViolations) integrity.push(`${input.integrityViolations} artifact file(s) reverted`);
+  if (input.integritySubmodules) integrity.push(`${input.integritySubmodules} submodule(s) changed`);
+  if (integrity.length) causes.push(`integrity violation (${integrity.join(", ")})`);
   if (!causes.length) causes.push("no cause recorded");
 
   return modelVerdict === "pass"

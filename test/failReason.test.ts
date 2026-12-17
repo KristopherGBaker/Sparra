@@ -73,6 +73,15 @@ describe("failReason — pure, from the decision inputs", () => {
     expect(many).toContain("#10 (+3 more)");
     expect(many).not.toContain("#11");
   });
+
+  it("submodule integrity entries are counted apart from artifact files (submodule-only, mixed)", () => {
+    const only = failReason({ ...base, integritySubmodules: 1 })!;
+    expect(only).toBe("overridden to fail: integrity violation (1 submodule(s) changed) (model said pass, 83.9 ≥ 75)");
+    expect(only).not.toContain("artifact file(s)");
+    expect(failReason({ ...base, integrityViolations: 1, integritySubmodules: 1 })).toBe(
+      "overridden to fail: integrity violation (1 artifact file(s) reverted, 1 submodule(s) changed) (model said pass, 83.9 ≥ 75)"
+    );
+  });
 });
 
 // ── Both verdict writers ──────────────────────────────────────────────────────────────────────────
