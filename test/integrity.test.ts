@@ -12,6 +12,10 @@ import {
   realIntegrityDeps,
   type IntegrityDeps,
 } from "../src/build/integrity.ts";
+import { integrityWriteClause, isSubmoduleEntry, splitIntegrityEntries, type SubmoduleState } from "../src/build/integrity.ts";
+import { spawnSync } from "node:child_process";
+import { addWipWorktree } from "../src/util/git.ts";
+import { makeSubmoduleFixture, isolatedGitEnv, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 
 /** An in-memory fake IntegrityDeps so the guard is exercised with no real git/fs.
  *  `tracked` is the artifact surface (what `git ls-files …` would list, relative to ws).
@@ -658,5 +662,510 @@ describe("sec-c: the restore never writes through a symlink the judge planted (r
     } finally {
       fs.rmSync(parent, { recursive: true, force: true });
     }
+  });
+});
+
+// ── Submodules: judged by commit + dirty state, never as a file. Field case: every exercise-mode run
+// in a repo with a submodule (Touchstone's `vendor/EventHorizon`) was turned from PASS into FAIL —
+// `ls-files --cached` lists the gitlink, `readFile` hit EISDIR, the snapshot missed it, and enforce
+// reported it as "injected". All real git, on the shared fixture (local `file://` remote, no network).
+describe("submodule integrity — real git (shared fixture)", { timeout: 90_000 }, () => {
+  const env = isolatedGitEnv();
+  const g = (cwd: string, args: string[]): string => {
+    const r = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stdout}${r.stderr}`);
+    return (r.stdout || "").trim();
+  };
+  const surface = (ws: string) => g(ws, ["ls-files", "--cached", "--others", "--exclude-standard"]).split("\n").filter(Boolean);
+  const subOf = (ws: string) => path.join(ws, "vendor/Lib");
+  /** The submodule is back at the pinned commit, `lib.txt` == v1, nothing dirty — read from disk/git. */
+  const expectRestored = (f: SubmoduleFixture, ws: string) => {
+    const sub = subOf(ws);
+    expect(fs.lstatSync(sub).isDirectory()).toBe(true);
+    expect(g(sub, ["rev-parse", "HEAD"])).toBe(f.pinned);
+    expect(fs.readFileSync(path.join(sub, "lib.txt"), "utf8")).toBe("v1\n");
+    expect(g(sub, ["status", "--porcelain"])).toBe("");
+    expect(g(ws, ["ls-files", "-s", "vendor/Lib"])).toContain(`160000 ${f.pinned} `);
+    expect(g(ws, ["status", "--porcelain"])).toBe("");
+  };
+  /** The one entry naming the submodule. */
+  const subEntry = (mutated: string[]) => {
+    const subs = mutated.filter((m) => m.startsWith("vendor/Lib "));
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toContain("submodule");
+    return subs[0]!;
+  };
+  /** An `addWipWorktree` eval worktree of the fixture whose `vendor/Lib` is an EMPTY folder. */
+  const emptySubWorktree = (f: SubmoduleFixture, name = "wt"): string => {
+    const wt = path.join(f.base, name);
+    expect(addWipWorktree(f.superRepo, wt).ok).toBe(true);
+    // Robust to a provisioning step that initializes it: these tests need the EMPTY-folder shape.
+    if (fs.readdirSync(subOf(wt)).length) g(wt, ["submodule", "deinit", "-q", "-f", "vendor/Lib"]);
+    expect(fs.readdirSync(subOf(wt))).toEqual([]);
+    return wt;
+  };
+
+  it("root cause + no-op (initialized): the gitlink is on the surface, off the file snapshot, and enforce returns []", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const listed = surface(ws);
+      expect(listed).toContain("vendor/Lib"); // `--cached` lists the gitlink path itself (mode 160000)
+      expect(g(ws, ["ls-files", "-s", "vendor/Lib"])).toMatch(/^160000 /);
+      expect(listed.some((p) => p.includes(".git/modules") || p.startsWith(".git/"))).toBe(false);
+      // Files inside the submodule are NOT on the superproject's surface (git doesn't recurse).
+      fs.writeFileSync(path.join(subOf(ws), "probe.txt"), "x");
+      expect(surface(ws).some((p) => p.startsWith("vendor/Lib/"))).toBe(false);
+      fs.rmSync(path.join(subOf(ws), "probe.txt"));
+
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      expect(snap.files.has("vendor/Lib")).toBe(false);
+      expect(snap.links?.has("vendor/Lib")).toBe(false);
+      expect(snap.submodules?.get("vendor/Lib")).toEqual({ pin: f.pinned, folder: "dir", head: f.pinned, dirty: [] });
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual([]);
+      expect(fs.readdirSync(subOf(ws))).toContain("lib.txt"); // folder not deleted
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("no-op on an addWipWorktree eval worktree with an EMPTY submodule folder: uninitialized, not the superproject's HEAD", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const wt = emptySubWorktree(f);
+      const listed = surface(wt);
+      expect(listed).toContain("vendor/Lib");
+      expect(listed.some((p) => p.includes("modules/") || p === ".git" || p.startsWith(".git/"))).toBe(false);
+      // The trap: `git -C <empty folder>` resolves to the SUPERproject.
+      expect(fs.realpathSync(g(subOf(wt), ["rev-parse", "--show-toplevel"]))).toBe(fs.realpathSync(wt));
+
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(wt, deps);
+      expect(snap.files.has("vendor/Lib")).toBe(false);
+      expect(snap.links?.has("vendor/Lib")).toBe(false);
+      expect(snap.submodules?.get("vendor/Lib")).toEqual({ pin: f.pinned, folder: "dir", head: null, dirty: [] });
+      expect(enforceArtifactIntegrity(wt, snap, deps)).toEqual([]);
+      expect(fs.readdirSync(subOf(wt))).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a judge that INITIALIZES the empty submodule at its pin is not a write; initializing it at another commit is, and is reverted", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const wt = emptySubWorktree(f);
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(wt, deps);
+      f.git(wt, ["submodule", "update", "--init", "-q"]); // fixture git: protocol.file.allow=always
+      expect(enforceArtifactIntegrity(wt, snap, deps)).toEqual([]);
+      expect(g(subOf(wt), ["rev-parse", "HEAD"])).toBe(f.pinned); // left initialized at the pin
+
+      // Contrast: a fresh worktree, initialized and then moved to `other`.
+      const wt2 = emptySubWorktree(f, "wt2");
+      const snap2 = snapshotArtifact(wt2, deps);
+      f.git(wt2, ["submodule", "update", "--init", "-q"]);
+      g(subOf(wt2), ["checkout", "-q", f.other]);
+      const entry = subEntry(enforceArtifactIntegrity(wt2, snap2, deps));
+      expect(entry).toContain("moved");
+      expect(entry).not.toContain("could not be auto-reverted");
+      expect(g(subOf(wt2), ["rev-parse", "HEAD"])).toBe(f.pinned);
+      expect(g(subOf(wt2), ["status", "--porcelain"])).toBe("");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a commit inside the submodule is flagged as moved and reverted to the pin", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      fs.writeFileSync(path.join(subOf(ws), "lib.txt"), "hacked\n");
+      g(subOf(ws), ["commit", "-qam", "judge commit"]);
+      const mutated = enforceArtifactIntegrity(ws, snap, deps);
+      expect(mutated).toHaveLength(1);
+      expect(subEntry(mutated)).toContain(`moved from ${f.pinned.slice(0, 7)} to `);
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("checking out another commit inside the submodule is flagged as moved and reverted", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      g(subOf(ws), ["checkout", "-q", f.other]);
+      const entry = subEntry(enforceArtifactIntegrity(ws, snap, deps));
+      expect(entry).toBe(`vendor/Lib (submodule moved from ${f.pinned.slice(0, 7)} to ${f.other.slice(0, 7)})`);
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("editing vendor/Lib/lib.txt is flagged as modified and reverted", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      fs.writeFileSync(path.join(subOf(ws), "lib.txt"), "edited\n");
+      expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toBe("vendor/Lib (submodule has modified files)");
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a new untracked file inside the submodule is flagged and removed", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      fs.mkdirSync(path.join(subOf(ws), "deep/er"), { recursive: true });
+      fs.writeFileSync(path.join(subOf(ws), "deep/er/injected.txt"), "x");
+      expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toBe("vendor/Lib (submodule has new files)");
+      expect(fs.existsSync(path.join(subOf(ws), "deep/er/injected.txt"))).toBe(false);
+      expect(surface(ws).some((p) => p.includes("injected"))).toBe(false);
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a staged gitlink change in the superproject index is flagged and the pin restored", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      g(ws, ["update-index", "--cacheinfo", `160000,${f.other},vendor/Lib`]);
+      expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toContain("index gitlink changed");
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a superproject `ignore = all` cannot hide an edit inside the submodule", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      g(ws, ["config", "submodule.vendor/Lib.ignore", "all"]);
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      fs.writeFileSync(path.join(subOf(ws), "lib.txt"), "hidden?\n");
+      expect(g(ws, ["status", "--porcelain"])).toBe(""); // the superproject itself is blind to it…
+      expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toContain("modified"); // …the guard is not
+      expect(fs.readFileSync(path.join(subOf(ws), "lib.txt"), "utf8")).toBe("v1\n");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("build-cache paths inside the submodule (incl. multi-segment) are not writes; a real new file beside them is", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const sub = subOf(ws);
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      fs.mkdirSync(path.join(sub, ".build"), { recursive: true });
+      fs.writeFileSync(path.join(sub, ".build/x.o"), "obj");
+      fs.mkdirSync(path.join(sub, ".cache/clang/ModuleCache"), { recursive: true });
+      fs.writeFileSync(path.join(sub, ".cache/clang/ModuleCache/m.pcm"), "pcm");
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual([]);
+      expect(fs.existsSync(path.join(sub, ".build/x.o"))).toBe(true);
+
+      fs.writeFileSync(path.join(sub, "real.txt"), "real");
+      const mutated = enforceArtifactIntegrity(ws, snap, deps);
+      expect(mutated).toHaveLength(1);
+      subEntry(mutated);
+      expect(fs.existsSync(path.join(sub, "real.txt"))).toBe(false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  describe("submodule containment: the folder replaced or removed", () => {
+    const contentsOf = (dir: string) =>
+      Object.fromEntries(fs.readdirSync(dir).map((n) => [n, fs.readFileSync(path.join(dir, n), "utf8")]));
+
+    it("(a) vendor/Lib → symlink to an outside dir: the LINK is removed, the target untouched, the submodule restored", () => {
+      const f = makeSubmoduleFixture();
+      try {
+        const ws = f.superRepo;
+        const outside = path.join(f.base, "outside");
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, "sentinel"), "SENTINEL\n");
+        const deps = realIntegrityDeps();
+        const snap = snapshotArtifact(ws, deps);
+        fs.rmSync(subOf(ws), { recursive: true, force: true });
+        fs.symlinkSync(outside, subOf(ws));
+        expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toContain("folder replaced/removed");
+        expect(contentsOf(outside)).toEqual({ sentinel: "SENTINEL\n" });
+        expect(fs.lstatSync(subOf(ws)).isSymbolicLink()).toBe(false);
+        expectRestored(f, ws);
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("(b) ancestor vendor → symlink to an outside dir: nothing written outside, vendor a real dir again", () => {
+      const f = makeSubmoduleFixture();
+      try {
+        const ws = f.superRepo;
+        const outside = path.join(f.base, "outside");
+        fs.mkdirSync(path.join(outside, "Lib"), { recursive: true });
+        fs.writeFileSync(path.join(outside, "Lib", "lib.txt"), "OUTSIDE\n");
+        const deps = realIntegrityDeps();
+        const snap = snapshotArtifact(ws, deps);
+        fs.rmSync(path.join(ws, "vendor"), { recursive: true, force: true });
+        fs.symlinkSync(outside, path.join(ws, "vendor"));
+        subEntry(enforceArtifactIntegrity(ws, snap, deps));
+        expect(fs.readdirSync(outside)).toEqual(["Lib"]);
+        expect(contentsOf(path.join(outside, "Lib"))).toEqual({ "lib.txt": "OUTSIDE\n" });
+        expect(fs.lstatSync(path.join(ws, "vendor")).isDirectory()).toBe(true);
+        expectRestored(f, ws);
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("(c) the vendor/Lib folder deleted", () => {
+      const f = makeSubmoduleFixture();
+      try {
+        const ws = f.superRepo;
+        const deps = realIntegrityDeps();
+        const snap = snapshotArtifact(ws, deps);
+        fs.rmSync(subOf(ws), { recursive: true, force: true });
+        expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toContain("folder replaced/removed");
+        expectRestored(f, ws);
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("(d) vendor/Lib replaced by a regular file", () => {
+      const f = makeSubmoduleFixture();
+      try {
+        const ws = f.superRepo;
+        const deps = realIntegrityDeps();
+        const snap = snapshotArtifact(ws, deps);
+        fs.rmSync(subOf(ws), { recursive: true, force: true });
+        fs.writeFileSync(subOf(ws), "not a submodule\n");
+        expect(subEntry(enforceArtifactIntegrity(ws, snap, deps))).toContain("folder replaced/removed");
+        expectRestored(f, ws);
+      } finally {
+        f.cleanup();
+      }
+    });
+  });
+
+  it("a submodule dirty AT SNAPSHOT (generator WIP) is never destroyed: unchanged is clean, a further change is reported as not auto-reverted", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const sub = subOf(ws);
+      const lib = path.join(sub, "lib.txt");
+      fs.writeFileSync(lib, "wip\n");
+      const deps = realIntegrityDeps();
+
+      const snap = snapshotArtifact(ws, deps);
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual([]); // the WIP itself is not a write
+
+      fs.writeFileSync(path.join(sub, "extra.txt"), "judge\n");
+      const added = subEntry(enforceArtifactIntegrity(ws, snap, deps));
+      expect(added).toContain("has new files");
+      expect(added).toContain("could not be auto-reverted");
+      expect(fs.readFileSync(lib, "utf8")).toBe("wip\n");
+      fs.rmSync(path.join(sub, "extra.txt"));
+
+      g(sub, ["commit", "-q", "--allow-empty", "-m", "judge commit"]);
+      const moved = subEntry(enforceArtifactIntegrity(ws, snap, deps));
+      expect(moved).toContain("moved");
+      expect(moved).toContain("could not be auto-reverted");
+      expect(fs.readFileSync(lib, "utf8")).toBe("wip\n"); // NOT reset to v1
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("a gitlink ADDED during the exercise is reported and unstaged; its folder is left in place", () => {
+    const f = makeSubmoduleFixture();
+    try {
+      const ws = f.superRepo;
+      const deps = realIntegrityDeps();
+      const snap = snapshotArtifact(ws, deps);
+      g(ws, ["update-index", "--add", "--cacheinfo", `160000,${f.other},vendor/New`]);
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual(["vendor/New (submodule added; gitlink unstaged, folder left in place)"]);
+      expect(g(ws, ["ls-files", "-s", "vendor/New"])).toBe("");
+      expectRestored(f, ws);
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+describe("submodule integrity — projects without submodules are unchanged", { timeout: 90_000 }, () => {
+  const env = isolatedGitEnv();
+  const g = (cwd: string, args: string[]): string => {
+    const r = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stdout}${r.stderr}`);
+    return (r.stdout || "").trim();
+  };
+  function plainRepo(): { ws: string; cleanup: () => void } {
+    const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-integ-nosub-")));
+    const ws = path.join(parent, "repo");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    g(ws, ["-c", "init.defaultBranch=main", "init", "-q"]);
+    fs.writeFileSync(path.join(ws, "a.txt"), "A\n");
+    fs.writeFileSync(path.join(ws, "src", "b.ts"), "B\n");
+    g(ws, ["add", "-A"]);
+    g(ws, ["commit", "-qm", "base"]);
+    return { ws, cleanup: () => fs.rmSync(parent, { recursive: true, force: true }) };
+  }
+  const LS = "ls-files --cached --others --exclude-standard";
+
+  it("the per-submodule seams are never reached: throwing state/restore seams change nothing", () => {
+    const { ws, cleanup } = plainRepo();
+    try {
+      const deps: IntegrityDeps = {
+        ...realIntegrityDeps(),
+        submoduleState: () => {
+          throw new Error("submoduleState must not run without submodules");
+        },
+        restoreSubmodule: () => {
+          throw new Error("restoreSubmodule must not run without submodules");
+        },
+      };
+      const clean = snapshotArtifact(ws, deps);
+      expect(clean.submodules).toBeUndefined();
+      expect(enforceArtifactIntegrity(ws, clean, deps)).toEqual([]);
+      const snap = snapshotArtifact(ws, deps);
+      fs.writeFileSync(path.join(ws, "src", "b.ts"), "HACKED\n");
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual(["src/b.ts"]);
+      expect(fs.readFileSync(path.join(ws, "src", "b.ts"), "utf8")).toBe("B\n");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("no extra git spawn: snapshot + enforce run ONLY `ls-files --cached --others --exclude-standard` (contrast: the submodule fixture runs more)", () => {
+    const record = (calls: string[][]) => (args: string[]) => {
+      calls.push(args);
+      return execFileSync("git", args, { encoding: "utf8", env });
+    };
+    const { ws, cleanup } = plainRepo();
+    try {
+      const calls: string[][] = [];
+      const deps = realIntegrityDeps({ git: record(calls) });
+      const snap = snapshotArtifact(ws, deps);
+      fs.writeFileSync(path.join(ws, "a.txt"), "HACKED\n");
+      expect(enforceArtifactIntegrity(ws, snap, deps)).toEqual(["a.txt"]);
+      expect(calls).toHaveLength(2);
+      for (const args of calls) expect(args.join(" ")).toBe(`-C ${ws} ${LS}`);
+    } finally {
+      cleanup();
+    }
+
+    const f = makeSubmoduleFixture();
+    try {
+      const calls: string[][] = [];
+      const deps = realIntegrityDeps({ git: record(calls) });
+      expect(enforceArtifactIntegrity(f.superRepo, snapshotArtifact(f.superRepo, deps), deps)).toEqual([]);
+      expect(calls.length).toBeGreaterThan(2);
+      expect(calls.some((args) => !args.join(" ").endsWith(LS))).toBe(true);
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+describe("submodule integrity — messages and injected seams", () => {
+  it("integrityWriteClause: files-only is the original text; submodules are never counted as artifact files", () => {
+    expect(integrityWriteClause(["src/App.ts"], "during exercise")).toBe("wrote 1 artifact file(s) during exercise (reverted): src/App.ts");
+    expect(integrityWriteClause(["a.ts", "b.ts"])).toBe("wrote 2 artifact file(s) (reverted): a.ts, b.ts");
+    const sub = "vendor/Lib (submodule moved from aaaaaaa to bbbbbbb)";
+    const only = integrityWriteClause([sub], "during exercise");
+    expect(only).toBe(`changed 1 submodule(s) during exercise: ${sub}`);
+    expect(only).not.toContain("artifact file(s)");
+    const mixed = integrityWriteClause(["src/App.ts", sub], "during exercise");
+    expect(mixed).toContain("1 artifact file(s)");
+    expect(mixed).not.toContain("2 artifact file(s)");
+    expect(mixed).toContain("src/App.ts");
+    expect(mixed).toContain(sub);
+    expect(splitIntegrityEntries(["src/App.ts", sub])).toEqual({ files: ["src/App.ts"], submodules: [sub] });
+    expect(isSubmoduleEntry("vendor/Lib (submodule has new files; could not be auto-reverted)")).toBe(true);
+    expect(isSubmoduleEntry("src/App.ts")).toBe(false);
+  });
+
+  it("a fake with ONLY listSubmodules (no state seam) keeps today's file-only behavior", () => {
+    const deps: IntegrityDeps = {
+      listArtifactFiles: () => ["a.ts"],
+      readFile: () => Buffer.from("A"),
+      writeFile: () => {},
+      removeFile: () => {},
+      listSubmodules: () => ["a.ts"],
+    };
+    const snap = snapshotArtifact("/ws", deps);
+    expect(snap.files.has("a.ts")).toBe(true);
+    expect(snap.submodules).toBeUndefined();
+    expect(enforceArtifactIntegrity("/ws", snap, deps)).toEqual([]);
+  });
+
+  it("the decision table over SubmoduleState, through injected seams (no git)", () => {
+    const PIN = "1".repeat(40);
+    const OTHER = "2".repeat(40);
+    const base: SubmoduleState = { pin: PIN, folder: "dir", head: PIN, dirty: [] };
+    const run = (before: SubmoduleState, after: SubmoduleState, restore = true) => {
+      let state = before;
+      const restored: SubmoduleState[] = [];
+      const deps: IntegrityDeps = {
+        listArtifactFiles: () => ["app.txt", "vendor/Lib"],
+        readFile: () => Buffer.from("app"),
+        writeFile: () => {},
+        removeFile: () => {
+          throw new Error("a submodule must never be removed as a file");
+        },
+        listSubmodules: () => ["vendor/Lib"],
+        submoduleState: () => state,
+        ...(restore
+          ? {
+              restoreSubmodule: (_ws: string, _rel: string, to: SubmoduleState) => {
+                restored.push(to);
+                state = to;
+              },
+            }
+          : {}),
+      };
+      const snap = snapshotArtifact("/ws", deps);
+      state = after;
+      return { mutated: enforceArtifactIntegrity("/ws", snap, deps), restored };
+    };
+    expect(run(base, base).mutated).toEqual([]);
+    const uninit: SubmoduleState = { pin: PIN, folder: "dir", head: null, dirty: [] };
+    expect(run(uninit, base).mutated).toEqual([]); // initialized at the pin
+    expect(run({ ...uninit, folder: "missing" }, uninit).mutated).toEqual([]); // empty folder recreated
+    expect(run(uninit, { ...base, head: OTHER }).mutated).toEqual(["vendor/Lib (submodule moved from 1111111 to 2222222)"]);
+    expect(run({ ...base, head: OTHER }, base).mutated).toEqual(["vendor/Lib (submodule moved from 2222222 to 1111111)"]);
+    expect(run(base, { ...base, pin: OTHER }).mutated).toEqual(["vendor/Lib (submodule index gitlink changed from 1111111 to 2222222)"]);
+    expect(run(base, { ...base, folder: "replaced", head: null }).mutated).toEqual(["vendor/Lib (submodule folder replaced/removed)"]);
+    const wip: SubmoduleState = { ...base, dirty: [" M lib.txt abc"] };
+    const r = run(wip, { ...wip, dirty: [" M lib.txt abc", "?? extra.txt def"] });
+    expect(r.mutated).toEqual(["vendor/Lib (submodule has new files; could not be auto-reverted)"]);
+    expect(r.restored).toEqual([]); // WIP is never handed to the restore
+    expect(run(wip, base).mutated).toEqual(["vendor/Lib (submodule has modified files; could not be auto-reverted)"]);
+    expect(run(base, { ...base, head: OTHER }, false).mutated).toEqual([
+      "vendor/Lib (submodule moved from 1111111 to 2222222; could not be auto-reverted)",
+    ]);
   });
 });

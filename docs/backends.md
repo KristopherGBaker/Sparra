@@ -141,7 +141,7 @@ runner wraps the exercise with a **source-integrity guard** (`src/build/integrit
 snapshots the artifact surface (`git ls-files --cached --others --exclude-standard` — tracked +
 new non-ignored files, excluding gitignored scratch) before the run and, after it, **reverts** any
 modified/deleted/injected artifact file and **forces the verdict to `fail`** with a blocking line
-naming the mutated files. Set `exercise.sandbox: read-only` to keep the strict pre-fix sandbox
+naming the mutated files (a git submodule is checked by commit + dirty state — see below). Set `exercise.sandbox: read-only` to keep the strict pre-fix sandbox
 (scratch-needing tools will `EPERM`). The **Claude** evaluator exercises via an in-process runner
 and is unaffected.
 
@@ -190,6 +190,27 @@ with neither it stays `read-only`. Either way Sparra emits a **loud warning** na
 handing back a read-only judge. The **Claude** judge has no OS sandbox and ignores the knob. The judge's
 injected **KNOWN-capability matrix** tracks the granted mode, so a full-access judge is no longer told
 that unix-domain-socket `listen(2)` is denied — it isn't.
+
+**A git submodule is judged by its commit + dirty state, not as a file.** `git ls-files --cached`
+lists a submodule's gitlink path (mode 160000, e.g. `vendor/Lib`) — a directory — while files
+*inside* the submodule are not on the superproject's surface at all. So the guard takes gitlinks off
+the file surface and snapshots each submodule's **state** instead: the commit the index pins, the
+checked-out HEAD (or "not initialized" — an empty submodule folder is never mistaken for the
+superproject), and whether it is dirty (tracked changes or new non-ignored files, judged *inside* the
+submodule, so a `.gitmodules`/config `ignore = all` can't hide them; build-cache paths don't count).
+Unchanged is not a write, and neither is a judge (or a build it ran) **initializing** an empty
+submodule at its pinned commit. Anything else — a commit or checkout inside it, a staged gitlink
+change, modified or new files inside it, the folder replaced or removed — is reported as one entry
+naming what happened (`vendor/Lib (submodule moved from <short> to <short>)`,
+`(submodule has modified files)`, `(submodule has new files)`, `(submodule index gitlink changed …)`,
+`(submodule folder replaced/removed)`), the verdict is forced to `fail`, and the submodule is
+**restored**: the index gitlink is put back, a symlink/file in its place (or in an ancestor's) is
+unlinked — never followed — and the snapshot commit is checked out (re-materialized from the local
+module git dir, never cloned), with new files inside it removed. A submodule that was **already dirty
+at snapshot** (a generator's uncommitted WIP) is never touched: a further change is reported with
+`could not be auto-reverted`. The blocking line counts submodules apart from files
+(`… changed 1 submodule(s) during exercise: …`; a files-only line still reads `wrote N artifact
+file(s) …`). A project without submodules is unaffected — no extra git call is made.
 
 A **symlinked top-level `node_modules`** (a dep dir linked in from outside the repo) is a special
 case: `.gitignore`'s `node_modules/` is a **dir-only** pattern, so it does **not** match a symlink,

@@ -51,7 +51,8 @@ these keys per element. Use `repro` to re-check a failure before re-briefing the
 
 `failReason` (evaluator `fail` only; absent on a pass) is the harness's own one-line cause list,
 computed from the inputs it decided on: the model's own fail, below threshold, exercise blocked,
-every assertion un-run, an integrity violation. `overridden to fail: …` means the model said pass
+every assertion un-run, an integrity violation (artifact files reverted and/or submodules
+changed — a submodule is judged by commit + dirty state). `overridden to fail: …` means the model said pass
 and the harness forced fail — usually an environment cause (re-grade on a `worktree`, fix the
 sandbox/simulator), not a bounce for the generator. It holds only normalized, holdout-redacted
 assertion ids and numbers, and is in the parent summary.

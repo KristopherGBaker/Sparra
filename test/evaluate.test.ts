@@ -9,6 +9,9 @@ import { holdoutId, RETIRED_HOLDOUT_MARKER } from "../src/build/holdout.ts";
 import { RETIRED_HOLDOUT_INSTRUCTION } from "../src/build/contract.ts";
 import type { Exerciser } from "../src/sdk/exercise.ts";
 import type { IntegrityDeps } from "../src/build/integrity.ts";
+import { spawnSync } from "node:child_process";
+import { addWipWorktree } from "../src/util/git.ts";
+import { makeSubmoduleFixture, isolatedGitEnv, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -1917,5 +1920,146 @@ describe("evaluateItem — evaluator.mode", () => {
     expect(overridden.calls).toHaveLength(0);
     expect(b.rec.calls[0]!.prompt).not.toContain("HARNESS EVIDENCE");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── Submodules (field case: Touchstone's `vendor/EventHorizon` turned every exercise-mode PASS into
+// FAIL). The build-loop judge, with REAL integrity deps (none injected) on the shared real-git fixture.
+describe("evaluateItem — integrity guard with a git submodule (real git, shared fixture)", { timeout: 90_000 }, () => {
+  const env = isolatedGitEnv();
+  const g = (cwd: string, args: string[]): string => {
+    const r = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stdout}${r.stderr}`);
+    return (r.stdout || "").trim();
+  };
+  /** A fake judge session that does `act` in the workspace, then returns a PASSING verdict. */
+  const judge = (act: () => void) => {
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      act();
+      return { ok: true, subtype: "success", resultText: PASS_JSON, sessionId: "j", costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+    };
+    return { calls, fn };
+  };
+  const ran: Exerciser = { mcpServers: {}, allowedTools: ["mcp__exercise__run_command"], guidance: "", exerciseStatus: () => "ran" };
+  const evalIn = (ctx: Ctx, dir: string, workspaceDir: string, session: ReturnType<typeof judge>, integrityDeps?: IntegrityDeps) =>
+    evaluateItem({
+      ctx,
+      item: ITEM,
+      contractText: "contract",
+      workspaceDir,
+      round: 1,
+      traceDir: path.join(dir, "trace"),
+      traceSeq: 1,
+      runSessionFn: session.fn,
+      buildExerciserFn: () => ran,
+      evaluatorMode: "exercise",
+      ...(integrityDeps ? { integrityDeps } : {}),
+    });
+  /** Reads + a build that only writes build-cache output inside the submodule (if it is checked out). */
+  const buildOnly = (ws: string) => () => {
+    const sub = path.join(ws, "vendor/Lib");
+    fs.readFileSync(path.join(ws, "app.txt"), "utf8");
+    if (fs.existsSync(path.join(sub, "lib.txt"))) {
+      fs.mkdirSync(path.join(sub, ".build"), { recursive: true });
+      fs.writeFileSync(path.join(sub, ".build", "lib.o"), "obj");
+    }
+  };
+
+  it("(a) on an addWipWorktree eval worktree: a judge that builds (initializing the submodule at its pin) keeps its PASS", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = makeSubmoduleFixture();
+    try {
+      const wt = path.join(f.base, "wt");
+      expect(addWipWorktree(f.superRepo, wt).ok).toBe(true);
+      ctx.config.exercise.sandbox = "workspace-write";
+      const session = judge(() => {
+        f.git(wt, ["submodule", "update", "--init", "-q"]);
+        buildOnly(wt)();
+      });
+      const out = await evalIn(ctx, dir, wt, session);
+      expect(session.calls[0]!.exerciseScratch).toBe(true);
+      expect(out.verdict.verdict).toBe("pass");
+      expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    } finally {
+      f.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(b) in place (build.branch set): a judge that only builds/reads keeps its PASS", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = makeSubmoduleFixture();
+    try {
+      ctx.store.data.build.branch = "sparra/x";
+      ctx.config.exercise.sandbox = "workspace-write";
+      const session = judge(buildOnly(f.superRepo));
+      const out = await evalIn(ctx, dir, f.superRepo, session);
+      expect(session.calls[0]!.exerciseScratch).toBe(true);
+      expect(out.verdict.verdict).toBe("pass");
+      expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    } finally {
+      f.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const WRITES: [string, (sub: string, f: SubmoduleFixture) => void][] = [
+    ["commits inside the submodule", (sub) => {
+      fs.writeFileSync(path.join(sub, "lib.txt"), "judge\n");
+      g(sub, ["commit", "-qam", "judge"]);
+    }],
+    ["checks out `other`", (sub, f) => void g(sub, ["checkout", "-q", f.other])],
+    ["edits vendor/Lib/lib.txt", (sub) => fs.writeFileSync(path.join(sub, "lib.txt"), "judge\n")],
+  ];
+
+  it.each(WRITES)("a judge that %s is caught: verdict forced to fail, a submodule message, and the submodule restored", async (_label, write) => {
+    const { ctx, dir } = await makeCtx();
+    const f = makeSubmoduleFixture();
+    try {
+      ctx.store.data.build.branch = "sparra/x";
+      ctx.config.exercise.sandbox = "workspace-write";
+      const sub = path.join(f.superRepo, "vendor/Lib");
+      const out = await evalIn(ctx, dir, f.superRepo, judge(() => write(sub, f)));
+      expect(out.verdict.verdict).toBe("fail");
+      const line = out.verdict.blocking.find((b) => /Integrity violation/.test(b))!;
+      expect(line).toContain("vendor/Lib");
+      expect(line).toContain("submodule");
+      expect(line).not.toContain("artifact file(s)");
+      expect(out.verdict.failReason).toContain("submodule");
+      expect(out.verdict.failReason).not.toContain("artifact file(s)");
+      expect(g(sub, ["rev-parse", "HEAD"])).toBe(f.pinned);
+      expect(fs.readFileSync(path.join(sub, "lib.txt"), "utf8")).toBe("v1\n");
+      expect(g(sub, ["status", "--porcelain"])).toBe("");
+    } finally {
+      f.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a mixed mutation (1 file + 1 submodule) names both and counts ONE artifact file (injected seams)", async () => {
+    const { ctx, dir } = await makeCtx();
+    try {
+      ctx.store.data.build.branch = "sparra/x";
+      ctx.config.exercise.sandbox = "workspace-write";
+      let reads = 0;
+      let states = 0;
+      const deps: IntegrityDeps = {
+        listArtifactFiles: () => ["src/App.ts", "vendor/Lib"],
+        readFile: () => Buffer.from(reads++ === 0 ? "before" : "after"),
+        writeFile: () => {},
+        removeFile: () => {},
+        listSubmodules: () => ["vendor/Lib"],
+        submoduleState: () => ({ pin: "1".repeat(40), folder: "dir", head: states++ === 0 ? "1".repeat(40) : "2".repeat(40), dirty: [] }),
+      };
+      const out = await evalIn(ctx, dir, dir, judge(() => {}), deps);
+      const line = out.verdict.blocking[0]!;
+      expect(line).toMatch(/^Integrity violation: the evaluator wrote 1 artifact file\(s\) during exercise \(reverted\): src\/App\.ts, and changed 1 submodule\(s\): vendor\/Lib \(submodule moved/);
+      expect(line).not.toContain("2 artifact file(s)");
+      expect(out.verdict.failReason).toContain("integrity violation (1 artifact file(s) reverted, 1 submodule(s) changed)");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
