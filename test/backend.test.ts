@@ -669,6 +669,9 @@ describe("consumeQuery — completed-session usage/rate limit → ok:false + lim
     for (const text of [
       "Claude AI usage limit reached|1766300000",
       "You've hit your limit · resets 3pm (America/Los_Angeles)",
+      // Field case (Silverpoint loop, 2026-12-21): the hyphenated window name.
+      "You've hit your 5-hour limit · resets 4:30pm (Asia/Tokyo)",
+      "You've hit your weekly limit · resets Mon 9am",
       "5-hour limit reached ∙ resets 3pm",
       "Weekly limit reached ∙ resets Mon 9am",
       "Session limit reached ∙ resets 3pm",

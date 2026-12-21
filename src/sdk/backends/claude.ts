@@ -344,7 +344,7 @@ function limitFromRateInfo(info: any): LimitHit {
 // The separator is the notices' own middle-dot glyph only (never `-`/`|`), so one-line prose like
 // "Weekly limit reached - resets now persist" stays a report, not a limit.
 const LIMIT_RESULT_PATTERNS: RegExp[] = [
-  /^you(?:'|’)ve hit your (?:\w+ )?limit(?:\s*[·∙•]\s*resets\b[^\n]*)?$/i,
+  /^you(?:'|’)ve hit your (?:[\w-]+ )?limit(?:\s*[·∙•]\s*resets\b[^\n]*)?$/i, // "5-hour" / "weekly" / none
   /^(?:\d+-hour|weekly|session|daily) limit reached(?:\s*[·∙•]\s*resets\b[^\n]*)?\.?$/i,
 ];
 
