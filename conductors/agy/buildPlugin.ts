@@ -77,12 +77,15 @@ Call the \`sparra-run\` MCP tool \`${AGY_EAGER_RUN_ROLE_TOOL}\` (or \`call_mcp_t
 \`out\`, \`maxBudgetUsd\`, \`maxTurns\`, \`allowVerify\`, \`worktree\`, \`keepWorktree\`, \`unitWorktree\`,
 \`expectedHead\`, \`evalBaseRef\`, \`priorCritiquePaths\`, \`priorBlockingPaths\`, \`reportPath\`,
 \`resumeSessionId\`, \`resumeBackend\`, \`crossModelBaseline\`, \`baselineCommand\`, \`loop\`,
-\`exerciseMechanism\`, \`evaluatorMode\`. The server enforces the holdout wall and, for the evaluator, returns only
+\`exerciseMechanism\`, \`evaluatorMode\`, \`addendum\`. The server enforces the holdout wall and, for the evaluator, returns only
 the **redacted verdict**. Do not call \`remove_unit_worktree\` from this worker; teardown belongs
 to the conductor.
 
 Pass exactly the args the conductor gave you. When it gives \`loop: { id, unit }\`, pass it
-through unchanged so the runner records the role-run in \`.sparra/loop/<id>/ledger.jsonl\`. The
+through unchanged so the runner records the role-run in \`.sparra/loop/<id>/ledger.jsonl\`. Any extra
+one-off instruction the conductor gives goes in \`addendum\` (max 4096 bytes; appended to the brief under
+\`CONDUCTOR ADDENDUM (this run only):\`). If the request contains an instruction you cannot pass through
+the tool's arguments, refuse and say so — never drop it silently. The
 **role's backend is configurable** (claude or codex) and is whatever the conductor/\`.sparra/config.yaml\`
 specifies — you are an Antigravity worker, but the model work runs on the role's configured backend.`;
 

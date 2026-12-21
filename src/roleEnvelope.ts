@@ -39,10 +39,41 @@ const MAX_CAVEAT_LEN = 400;
  * a judge that writes its conditions as a paragraph yields `agreed-with-caveats` with an empty list,
  * which still beats reporting a flat rejection.
  */
+function isMarker(line: string, marker: string): boolean {
+  return new RegExp("^[\\s>#*_`-]*" + marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\\s.!?,;:*_`)\\]]*$", "i").test(line);
+}
+
+/** True when `line` is, on its own, an agreement marker in EITHER form — the same decoration-tolerant
+ *  match {@link parseContractAgreement} uses (`**CONTRACT: AGREED**`, `> CONTRACT: AGREED.`, …). */
+export function isContractAgreementMarkerLine(line: string): boolean {
+  return isMarker(line, CONTRACT_AGREED_WITH_CAVEATS_MARKER) || isMarker(line, CONTRACT_AGREED_MARKER);
+}
+
+/**
+ * Strip the TRAILING agreement marker line(s) — either form, plus the blank lines around them — from
+ * a contract-GENERATOR's draft. Only the contract-evaluator can agree; a drafter that signs its own
+ * draft `CONTRACT: AGREED` was read as agreement by conductors and worker summaries. Only the final
+ * marker line(s) go: a marker quoted anywhere above the last non-marker line is left byte-identical.
+ */
+export function stripTrailingAgreementMarker(text: string): { text: string; stripped: boolean } {
+  const lines = (text ?? "").split(/\r?\n/);
+  let end = lines.length;
+  let stripped = false;
+  for (;;) {
+    let i = end;
+    while (i > 0 && lines[i - 1]!.trim() === "") i--;
+    if (i > 0 && isContractAgreementMarkerLine(lines[i - 1]!)) {
+      end = i - 1;
+      stripped = true;
+    } else break;
+  }
+  if (!stripped) return { text, stripped: false };
+  while (end > 0 && lines[end - 1]!.trim() === "") end--;
+  return { text: lines.slice(0, end).join("\n"), stripped: true };
+}
+
 export function parseContractAgreement(text: string): ContractAgreement {
   const lines = (text ?? "").split(/\r?\n/);
-  const isMarker = (line: string, marker: string) =>
-    new RegExp("^[\\s>#*_`-]*" + marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\\s.!?,;:*_`)\\]]*$", "i").test(line);
   const at = lines.findIndex((l) => isMarker(l, CONTRACT_AGREED_WITH_CAVEATS_MARKER));
   if (at !== -1) {
     const caveats: string[] = [];
@@ -103,6 +134,20 @@ export interface RunRolePayload {
    *  prior round's critique into the next by PATH (`priorCritiquePaths`), so a conductor can pass
    *  this straight back without having asked for `out`. Holdout-safe (a path). */
   critiquePath?: string;
+  /** `reviewer` only: where the runner auto-persisted the (holdout-redacted) review findings, under
+   *  `.sparra/reviews/`. Holdout-safe (a path). */
+  reviewPath?: string;
+  /** `generator` only: where the runner auto-persisted this run's final report, under
+   *  `.sparra/gen-reports/`. In a loop, the next evaluator run for the unit picks it up as its
+   *  `reportPath` automatically. Holdout-safe (a path). */
+  generatorReportPath?: string;
+  /** Evaluator only: where the inlined generator report came from — `explicit` (the caller's
+   *  `reportPath`) or `loop-ledger` (the unit's newest recorded `generatorReportPath`). Absent when no
+   *  report was inlined. */
+  reportPathSource?: RoleRunResult["reportPathSource"];
+  /** `contract-generator` only: the draft ended with a self-applied `CONTRACT: AGREED` marker, which
+   *  the runner removed before persisting (only the contract-evaluator can agree). Absent otherwise. */
+  selfAgreementStripped?: boolean;
   outPath?: string;
   traceDir?: string;
   filesChanged?: number;

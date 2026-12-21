@@ -276,6 +276,19 @@ export class Paths {
   reviewFile(itemId: string, round: number) {
     return containedJoin(this.reviews, `${itemId}.r${round}.review.md`);
   }
+  /** An interactive `reviewer` role-run's findings, named by a unique stamp+uuid token like the
+   *  critique — the findings otherwise exist only in the returned result text. */
+  roleRunReviewFile(roleKind: string, token: string) {
+    return containedJoin(this.reviews, `role-run-${roleKind}-${token}.review.md`);
+  }
+  /** Runner-owned GENERATOR REPORTS from interactive role-runs: each generator run's final report, so
+   *  a loop's evaluator can be handed it by path (`reportPath`) without the conductor saving it. */
+  get generatorReports() {
+    return path.join(this.dir, "gen-reports");
+  }
+  roleRunGeneratorReportFile(roleKind: string, token: string) {
+    return containedJoin(this.generatorReports, `role-run-${roleKind}-${token}.report.md`);
+  }
   traceDir(runId: string) {
     return path.join(this.traces, runId);
   }
@@ -293,6 +306,7 @@ export class Paths {
       ensureDir(this.critiques),
       ensureDir(this.evidence),
       ensureDir(this.reviews),
+      ensureDir(this.generatorReports),
       ensureDir(this.proposals),
       ensureDir(this.prompts),
       ensureDir(path.join(this.calibration, "good")),

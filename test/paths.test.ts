@@ -76,3 +76,18 @@ describe("Paths docsDir", () => {
     expect(p.state).toBe(path.join(root, ".sparra", "state.json"));
   });
 });
+
+describe("Paths — role-run reviews and generator reports (fs-plumbing)", () => {
+  it("ensureScaffold creates gen-reports/; the file helpers are contained under reviews/ and gen-reports/", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-paths-genrep-"));
+    const p = new Paths(root);
+    await p.ensureScaffold();
+    expect(fs.statSync(p.generatorReports).isDirectory()).toBe(true);
+    expect(p.generatorReports).toBe(path.join(root, ".sparra", "gen-reports"));
+    expect(p.roleRunReviewFile("reviewer", "t1")).toBe(path.join(root, ".sparra", "reviews", "role-run-reviewer-t1.review.md"));
+    expect(p.roleRunGeneratorReportFile("generator", "t1")).toBe(path.join(root, ".sparra", "gen-reports", "role-run-generator-t1.report.md"));
+    expect(() => p.roleRunReviewFile("reviewer", "../../escape")).toThrow();
+    expect(() => p.roleRunGeneratorReportFile("generator", "../x")).toThrow();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});

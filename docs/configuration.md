@@ -480,6 +480,10 @@ your-project/
    ├─ snapshots/       # timestamped PLAN/MAP checkpoints
    ├─ workitems/       # decomposition (items.json)
    ├─ critiques/       # auto-persisted contract-evaluator critiques (thread back via priorCritiquePaths)
+   ├─ reviews/         # build-loop reviews (<item>.rN.review.md) + role-run reviewer findings
+   │                   #   (role-run-reviewer-<stamp>.review.md → `reviewPath`)
+   ├─ gen-reports/     # each role-run generator's final report (→ `generatorReportPath`); a loop
+   │                   #   evaluator with no reportPath defaults to the unit's newest one
    ├─ briefs/          # unit BRIEFS — the input a conductor hands a role (`--brief <file>`)
    ├─ contracts/       # negotiated "done" contracts
    ├─ verdicts/        # evaluator scores + assertion pass/fail with evidence (holdout-redacted).
@@ -547,7 +551,7 @@ written **only when absent** — a `.sparra/.gitignore` you have edited is never
 
 | | Rides git (durable, shareable) | Stays local / never committed (volatile) |
 |---|---|---|
-| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `loop/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `evidence/`, `reviews/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
+| **Contents** | `.gitignore`, `config.yaml`, `prompts/` (incl. `.baseline.json`), `calibration/` | `state.json` (machine-local absolute paths), `environment.md`, `memory.md`, `memory.jsonl`, `frozen/` (holds `HOLDOUT.frozen.md`), `traces/`, `verdicts/`, `runs/`, `loop/`, `conduct/`, `reflect/`, `cycles/`, `snapshots/`, `briefs/`, `contracts/`, `critiques/`, `evidence/`, `reviews/`, `gen-reports/`, `proposals/`, `workitems/`, `measure/`, and **any future dir** |
 | **Why** | role/model config + prompt overrides + taste samples are the same everywhere | absolute paths, per-machine toolchain, and every **holdout-derived** artifact must not travel |
 
 **Working across machines.** Commit the human-facing docs (`CODEBASE_MAP.md`, `PLAN.md`,

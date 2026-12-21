@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
+import { roleRequestFromFlags } from "../src/phases/role.ts";
 import { buildRoleSpec } from "../conductors/http/handlers/role.ts";
 
 /**
@@ -228,5 +229,21 @@ describe("--evaluator-mode — accepted by the real parser + validation for an e
     const reviewer = acceptArgv(["role", "run", "--kind", "reviewer", "--brief-text", "x", "--evaluator-mode", "evidence"], { root: tmp });
     expect(reviewer.accepted).toBe(false);
     expect(reviewer.reason).toMatch(/evaluatorMode is evaluator-only/);
+  });
+});
+
+describe("--addendum (fs-plumbing #13)", () => {
+  it("is accepted on role run and the eval alias, and forwarded onto the request", () => {
+    expectAccepted(["role", "run", "--kind", "generator", "--brief-text", "x", "--addendum", "y"], "role run --addendum");
+    expectAccepted(["eval", ".", "--addendum", "y"], "eval --addendum");
+    const req = roleRequestFromFlags({} as never, "generator", { addendum: "use simulator B" }, { briefText: "x" });
+    expect(req.addendum).toBe("use simulator B");
+    expect(roleRequestFromFlags({} as never, "generator", { addendum: true }, { briefText: "x" })).not.toHaveProperty("addendum");
+  });
+
+  it("over the 4096-byte cap is rejected before launch", () => {
+    const res = acceptArgv(["role", "run", "--kind", "generator", "--brief-text", "x", "--addendum", "z".repeat(4097)], { root: tmp });
+    expect(res.accepted).toBe(false);
+    expect(res.reason).toMatch(/4096-byte cap/);
   });
 });

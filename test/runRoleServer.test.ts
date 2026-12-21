@@ -80,6 +80,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true, endReason: true,
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
       evidencePath: true, evaluatorMode: true,
+      reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -98,6 +99,9 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       sessionCostUsd: 15.06, sessionTokens: 4321, budgetExceeded: true,
       evidencePath: "/p/.sparra/evidence/role-run-evaluator-x.evidence.json",
       evaluatorMode: { requested: "auto", effective: "evidence", reason: "r" },
+      reviewPath: "/p/.sparra/reviews/role-run-reviewer-x.review.md",
+      generatorReportPath: "/p/.sparra/gen-reports/role-run-generator-x.report.md",
+      reportPathSource: "loop-ledger", selfAgreementStripped: true,
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -105,12 +109,14 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "filesChanged", "hitBudget", "unitWorktree", "fallbackFrom", "verifyGateWarning", "remapCount",
       "degraded", "deniedInputs", "critiquePath", "wipGapWarning", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
+      "reviewPath", "generatorReportPath", "selfAgreementStripped",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "evaluatorMode",
+      "reportPathSource",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -743,5 +749,28 @@ describe("run_role evaluatorMode — validated before the probe, forwarded, and 
     const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
     expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, evaluatorMode }), 75).evaluatorMode).toEqual(evaluatorMode);
     expect(buildRunRolePayload(baseResult({ roleKind: "generator" }), 75)).not.toHaveProperty("evaluatorMode");
+  });
+});
+
+describe("run_role addendum (fs-plumbing #13)", () => {
+  const fakeCtx = (dir: string): Ctx => ({ root: dir, paths: new Paths(dir), config: defaultConfig() }) as unknown as Ctx;
+
+  it("toRunRoleRequest forwards addendum (and omits it when absent)", () => {
+    const ctx = fakeCtx("/tmp/x");
+    expect(toRunRoleRequest(ctx, { roleKind: "generator", brief: "b", addendum: "use simulator B" }).addendum).toBe("use simulator B");
+    expect(toRunRoleRequest(ctx, { roleKind: "generator", brief: "b" })).not.toHaveProperty("addendum");
+  });
+
+  it("an over-cap addendum is a tool error naming the cap, before the probe or the runner", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-addendum-"));
+    const autoProbeFn = vi.fn(async () => {});
+    const runRoleFn = vi.fn(async () => baseResult({ roleKind: "generator" }));
+    const deps = { loadCtxFn: (async () => fakeCtx(dir)) as never, autoProbeFn: autoProbeFn as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never };
+    const res = await handleRunRole(dir, { roleKind: "generator", brief: "b", addendum: "é".repeat(2049) }, undefined, deps);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toMatch(/4096-byte cap/);
+    expect(autoProbeFn).not.toHaveBeenCalled();
+    expect(runRoleFn).not.toHaveBeenCalled();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

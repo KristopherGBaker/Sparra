@@ -285,6 +285,28 @@ describe("agy AgentBackend — streaming runTask, structured output, errors & li
     expect(stdinMsg.message.content).toContain("Implement add(a, b).");
   });
 
+  it("traces the final result event IN FULL while streamed step events keep the short slice", async () => {
+    const longResponse = "R".repeat(6000);
+    const longDelta = "D".repeat(3000);
+    const fake = makeFakeSpawn({
+      stdoutLines: [
+        JSON.stringify({ event: "init", conversation_id: "conv-t", init: { model: "m" } }),
+        JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-t", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: longDelta } }),
+        JSON.stringify({ event: "result", result: { conversation_id: "conv-t", status: "SUCCESS", response: longResponse, num_turns: 1, usage: { total_tokens: 5 } } }),
+      ],
+    });
+    const req = baseReq();
+    await new AgyBackend(fake.spawnFn).runTask(req);
+    const trace = fs.readdirSync(req.traceDir!).map((f) => fs.readFileSync(path.join(req.traceDir!, f), "utf8")).join("\n");
+    const blocks = [...trace.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => m[1]!);
+    const resultBlock = blocks.find((b) => b.startsWith('{"event":"result"'))!;
+    const parsed = JSON.parse(resultBlock) as { result: { response: string } };
+    expect(parsed.result.response.length).toBe(longResponse.length);
+    const stepBlock = blocks.find((b) => b.startsWith('{"event":"step_update"'))!;
+    expect(stepBlock.length).toBe(1500);
+    expect(() => JSON.parse(stepBlock)).toThrow();
+  });
+
   it("reports missing agy CLI (ENOENT) cleanly", async () => {
     const err = Object.assign(new Error("spawn agy ENOENT"), { code: "ENOENT" });
     const fake = makeFakeSpawn({ spawnError: err });

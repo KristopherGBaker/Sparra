@@ -6,7 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
 import { EVALUATOR_MODES, EXERCISE_MECHANISMS, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism } from "../config.ts";
-import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, validateAddendum, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
@@ -35,6 +35,8 @@ export interface RunRoleToolArgs {
   /** Evaluator ONLY: path to the generator's completion report; the runner reads, holdout-scrubs,
    *  and inlines it under a generator-report label (contents never returned). */
   reportPath?: string;
+  /** A one-off conductor instruction for THIS run, appended to the brief under a heading. */
+  addendum?: string;
   workspace?: string;
   holdoutPath?: string;
   backend?: string;
@@ -87,6 +89,7 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     priorCritiquePaths: args.priorCritiquePaths,
     priorBlockingPaths: args.priorBlockingPaths,
     reportPath: args.reportPath,
+    ...(args.addendum !== undefined ? { addendum: args.addendum } : {}),
     workspace: args.workspace,
     holdoutPath: args.holdoutPath,
     backend: args.backend,
@@ -165,6 +168,8 @@ export function buildRunRolePayload(
         // conductor/reflect can find it. Distinct from the caller-chosen `outPath`. Holdout-safe:
         // a PATH under .sparra/verdicts/, never verdict/holdout contents.
         verdictPath: r.verdictPath,
+        // Where the inlined generator report came from: the caller's `reportPath` or the loop ledger.
+        ...(r.reportPathSource ? { reportPathSource: r.reportPathSource } : {}),
         // The runner-owned evidence bundle, only when the evaluator ran with harness evidence.
         ...(r.evidencePath ? { evidencePath: r.evidencePath } : {}),
         // The final attempt's requested / effective evaluator mode (+ the `auto` reason). Metadata only.
@@ -226,6 +231,12 @@ export function buildRunRolePayload(
         // contract-evaluator: the runner-persisted critique. Hand this back as `priorCritiquePaths`
         // on the next round — the critique lives nowhere else once the worker's context is gone.
         critiquePath: r.critiquePath,
+        // reviewer: the runner-persisted findings; generator: the runner-persisted report (a loop
+        // evaluator for the unit picks it up automatically). Paths only.
+        ...(r.reviewPath ? { reviewPath: r.reviewPath } : {}),
+        ...(r.generatorReportPath ? { generatorReportPath: r.generatorReportPath } : {}),
+        // contract-generator: the draft's self-applied `CONTRACT: AGREED` was stripped (not agreement).
+        ...(r.selfAgreementStripped ? { selfAgreementStripped: true } : {}),
         tokens: r.tokens,
         costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)
         sessionCostUsd: r.sessionCostUsd, // resumed runs only: the session's cumulative cost
@@ -362,6 +373,7 @@ export async function handleRunRole(
     validateReportPath(req);
     validateEvaluatorMode(req);
     validateLoopRef(req.loop);
+    validateAddendum(req);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
     // the only thing standing between "resume" and "re-run from scratch". Withheld for the
@@ -449,7 +461,13 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .string()
         .optional()
         .describe(
-          "evaluator ONLY: path to the generator's completion report for the artifact under grade. The runner reads it itself (so a .sparra/ path works despite the evaluator's readscope), applies the SAME holdout scrub used for verdict persistence, and inlines the scrubbed content into the evaluator task under a generator-report label — the durable channel a 'X ran, or a deviation note explains why' clause is satisfied through (the interactive evaluator otherwise never sees the report JSON). Contents are NEVER returned. Supplying it to a non-evaluator role is rejected before any backend call; a missing path fails the run before any backend call."
+          "evaluator ONLY: path to the generator's completion report for the artifact under grade. The runner reads it itself (so a .sparra/ path works despite the evaluator's readscope), applies the SAME holdout scrub used for verdict persistence, and inlines the scrubbed content into the evaluator task under a generator-report label — the durable channel a 'X ran, or a deviation note explains why' clause is satisfied through. In a loop (`loop` set) it is optional: omitted, the runner defaults it to the unit's newest `generatorReportPath` in the loop ledger (if that file still exists) and the result carries reportPathSource \"loop-ledger\"; an explicit path always wins (reportPathSource \"explicit\"). Contents are NEVER returned. Supplying it to a non-evaluator role is rejected before any backend call; a missing path fails the run before any backend call."
+        ),
+      addendum: z
+        .string()
+        .optional()
+        .describe(
+          `A one-off conductor instruction for THIS run only (e.g. "use simulator B", "never bind port 8787"), any role. The runner appends it after the brief under "CONDUCTOR ADDENDUM (this run only):", and it goes through the same holdout prompt-leak check as the brief. At most ${ADDENDUM_MAX_BYTES} UTF-8 bytes — over the cap is rejected before any backend call. Blank = absent. The loop ledger records only addendum: true + addendumSha256, never the text.`
         ),
       workspace: z.string().optional().describe("Working dir / artifact dir (default: project root)."),
       holdoutPath: z.string().optional().describe("Holdout file PATH (evaluator-only). Contents are never returned."),
@@ -518,7 +536,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .object({ id: z.string(), unit: z.string() })
         .optional()
         .describe(
-          "The /sparra-loop loop and unit this role-run belongs to (e.g. { id: \"auth-batch\", unit: \"auth-i1\" }). The runner appends ONE line per role-run to <project root>/.sparra/loop/<id>/ledger.jsonl (role, backend/model, sessionId, ok, cost, verdict/critique/out path, contract path + sha256, pass/score, sameModelGrade) — paths and metadata only, never verdict/contract/brief/holdout text. Both ids must be safe ids (letters, digits, '.', '_', '-'; at most 64 chars), else the call fails before any backend call. `sparra loop trailer <id> <unit>` then prints the commit trailer and `sparra trace` follows it."
+          "The /sparra-loop loop and unit this role-run belongs to (e.g. { id: \"auth-batch\", unit: \"auth-i1\" }). The runner appends ONE line per role-run to <project root>/.sparra/loop/<id>/ledger.jsonl (role, backend/model, sessionId, ok, cost, verdict/critique/out path, generatorReportPath, contract path + sha256, pass/score, sameModelGrade, addendum/addendumSha256 — presence + hash only) — paths and metadata only, never verdict/contract/brief/holdout text. Both ids must be safe ids (letters, digits, '.', '_', '-'; at most 64 chars), else the call fails before any backend call. `sparra loop trailer <id> <unit>` then prints the commit trailer and `sparra trace` follows it."
         ),
       exerciseMechanism: z
         .enum(EXERCISE_MECHANISMS)

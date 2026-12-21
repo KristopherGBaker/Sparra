@@ -17,6 +17,11 @@ failedAssertions: object[]?
 resultText: string?
 resultDigest: string?
 verdictPath: string?
+reportPathSource: "explicit" | "loop-ledger"? # evaluator only: where the inlined generator report came from (absent → none inlined)
+critiquePath: string? # contract-evaluator only: the runner-persisted critique (.sparra/critiques/)
+reviewPath: string? # reviewer only: the runner-persisted, holdout-redacted findings (.sparra/reviews/)
+generatorReportPath: string? # generator only: the runner-persisted final report (.sparra/gen-reports/); a loop evaluator picks it up automatically
+selfAgreementStripped: true? # contract-generator only: it signed its own draft "CONTRACT: AGREED"; stripped before persisting — NOT agreement
 evidencePath: string? # evaluator only, final attempt in `evidence` mode: the runner-run gate bundle (.sparra/evidence/*.json)
 evaluatorMode: object? # evaluator only: { requested, effective, reason? } — how the final attempt got its evidence (inspect|evidence|exercise; auto's reason)
 outPath: string?
