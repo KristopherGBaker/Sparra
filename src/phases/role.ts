@@ -1,6 +1,6 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
 import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
-import { runRole, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, validateAddendum, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
@@ -46,6 +46,21 @@ export async function cmdRoleRun(
     if (json) process.stdout.write = normalOut;
   }
   if (jsonPayload) jsonOut(`${JSON.stringify(jsonPayload)}\n`);
+}
+
+/** The CLI's `session ended:` line: the backend's end reasons, the refused-call count, and each
+ *  refused call named as `tool: input` (from `endReason.permissionDenied`). Pure, for tests. */
+export function formatSessionEnded(e: NonNullable<RoleRunResult["endReason"]>): string {
+  const refused = e.permissionDenied?.length ? ` [${e.permissionDenied.map((d) => `${d.tool}: ${d.input}`).join("; ")}]` : "";
+  return `session ended: ${[
+    e.terminalReason && `terminal_reason=${e.terminalReason}`,
+    e.stopReason && `stop_reason=${e.stopReason}`,
+    e.refused && "refused",
+    e.permissionDenials &&
+      `${e.permissionDenials} tool call(s) refused by the permission layer (a report saying "the user stopped/rejected" means these — nobody stopped the session)${refused}`,
+  ]
+    .filter(Boolean)
+    .join(", ")}`;
 }
 
 async function runRoleCommand(
@@ -101,10 +116,9 @@ async function runRoleCommand(
   if (res.remapCount) detail(`remapCount: ${res.remapCount} (.sparra brief reference(s) neutralized; code spans preserved)`);
   if (res.emptyCompletion)
     warn(`emptyCompletion: true — work LANDED (${res.filesChanged ?? 0} file(s) changed) but the report failed to emit; resume sessionId=${res.sessionId} or accept the landed work — NOT a behavioral fail`);
-  if (res.endReason) {
-    const e = res.endReason;
-    detail(`session ended: ${[e.terminalReason && `terminal_reason=${e.terminalReason}`, e.stopReason && `stop_reason=${e.stopReason}`, e.refused && "refused", e.permissionDenials && `${e.permissionDenials} tool call(s) refused by the permission layer (a report saying "the user stopped/rejected" means these — nobody stopped the session)`].filter(Boolean).join(", ")}`);
-  }
+  if (res.endReason) detail(formatSessionEnded(res.endReason));
+  if (res.verifyLint?.length)
+    warn(`verifyLint: ${res.verifyLint.length} verify line(s) the harness executor would refuse — ${res.verifyLint.map((l) => `\`${l.command}\``).join(", ")}`);
   if (res.authFailure)
     warn(`authFailure: ${res.authFailure.backend}/${res.authFailure.model ?? "?"} — ${res.authFailure.hint} (no fallback was attempted)`);
   if (res.hitBudget) warn(`hitBudget: true — stopped on the per-call budget cap; resume sessionId=${res.sessionId} (backend=${res.backend})`);
@@ -180,6 +194,7 @@ export function validateRoleRunFlags(
   // `--baseline-command`, or a `--report` on a non-evaluator role, must abort with ZERO model tokens.
   validateEvalProvenance(req);
   validateBaselineCommand(req);
+  validateBaselineFailingGates(req);
   validateReportPath(req);
   validateEvaluatorMode(req);
   validateLoopRef(req.loop);
@@ -274,6 +289,8 @@ export function roleRequestFromFlags(
     // `--baseline-command <cmd>` (evaluator-only, requires --eval-base): run the allowlisted command
     // at the base ref in a throwaway worktree, injecting a runner-owned [VERIFIED BASELINE] block.
     baselineCommand: typeof flags["baseline-command"] === "string" ? (flags["baseline-command"] as string) : undefined,
+    // `--baseline-failing-gates` (evaluator-only, requires --eval-base): rerun failing evidence gates at base.
+    baselineFailingGates: flags["baseline-failing-gates"] === true ? true : undefined,
     resumeSessionId: typeof flags["resume-session"] === "string" ? (flags["resume-session"] as string) : undefined,
     resumeBackend: typeof flags["resume-backend"] === "string" ? (flags["resume-backend"] as string) : undefined,
     // Cross-model gate (judge roles): `--baseline-backend`/`--baseline-model` carry the GENERATOR's

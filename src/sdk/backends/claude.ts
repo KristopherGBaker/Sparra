@@ -3,7 +3,7 @@ import type { JsonSchemaOutputFormat, Options, PermissionMode, SDKMessage } from
 import { color, detail } from "../../util/log.ts";
 import { extractJson } from "../../util/extract.ts";
 import { TraceWriter } from "../trace.ts";
-import { readOnlyHooks, scopedWriterHooks } from "../hooks.ts";
+import { denialTarget, readOnlyHooks, scopedWriterHooks } from "../hooks.ts";
 import { buildSkillPlugin } from "../skills.ts";
 import {
   registerBackend,
@@ -12,6 +12,8 @@ import {
   type AgentResult,
   type BackendCapabilities,
   type LimitHit,
+  type PermissionDenied,
+  PERMISSION_DENIED_INPUT_LEN,
 } from "../backend.ts";
 
 /**
@@ -196,7 +198,14 @@ export async function consumeQuery(
         if (typeof m.terminal_reason === "string") result.terminalReason = m.terminal_reason;
         if (typeof m.stop_reason === "string") result.stopReason = m.stop_reason;
         if (m.stop_reason === "refusal") result.refused = true;
-        if (Array.isArray(m.permission_denials)) result.permissionDenials = m.permission_denials.length;
+        if (Array.isArray(m.permission_denials)) {
+          result.permissionDenials = m.permission_denials.length;
+          const named = namePermissionDenials(m.permission_denials);
+          if (named.length) {
+            result.permissionDenied = named;
+            result.permissionDeniedFull = namePermissionDenials(m.permission_denials, PERMISSION_DENIED_FULL_LEN);
+          }
+        }
         req.onEvent?.({ kind: "result", ok: m.subtype === "success", costUsd: result.costUsd, subtype: m.subtype });
         if (m.subtype === "success") {
           result.ok = true;
@@ -262,6 +271,31 @@ export async function consumeQuery(
   }
 
   return result;
+}
+
+/** How many refused calls `permissionDenied` names, and how much of each input it keeps. */
+export const MAX_PERMISSION_DENIED = 10;
+/** Bound on the UNTRUNCATED input kept for the runner's redact-then-truncate pass. */
+export const PERMISSION_DENIED_FULL_LEN = 4096;
+
+/** Name the refused calls in a result's `permission_denials` (`{ tool_name, tool_input }[]`): the
+ *  first {@link MAX_PERMISSION_DENIED}, in order, each as tool + the first `maxLen` (default 100)
+ *  chars of its Bash command, else its target path/pattern ({@link denialTarget}), else its compact
+ *  JSON input. A missing input reads as `""`. The count stays the ground truth (`permissionDenials`). */
+export function namePermissionDenials(denials: unknown[], maxLen = PERMISSION_DENIED_INPUT_LEN): PermissionDenied[] {
+  return denials.slice(0, MAX_PERMISSION_DENIED).map((d) => {
+    const { tool_name, tool_input } = (d ?? {}) as { tool_name?: unknown; tool_input?: unknown };
+    const tool = typeof tool_name === "string" ? tool_name : "";
+    let input = "";
+    if (tool_input && typeof tool_input === "object") {
+      const cmd = (tool_input as { command?: unknown }).command;
+      input =
+        tool === "Bash" && typeof cmd === "string"
+          ? cmd
+          : denialTarget(tool_input, maxLen) || (Object.keys(tool_input).length ? JSON.stringify(tool_input) : "");
+    }
+    return { tool, input: input.slice(0, maxLen) };
+  });
 }
 
 /** Normalize the SDK's epoch (seconds or ms) to ms. */

@@ -7,7 +7,7 @@ import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
-import { cmdRoleRun, cmdRoleRemoveWorktree, roleRequestFromFlags, evalAliasFlags, parseMaxTurns } from "../src/phases/role.ts";
+import { cmdRoleRun, cmdRoleRemoveWorktree, roleRequestFromFlags, evalAliasFlags, parseMaxTurns, formatSessionEnded } from "../src/phases/role.ts";
 import { validateRoleRunFlags } from "../src/phases/role.ts";
 import { parse } from "../src/util/args.ts";
 import { buildRunRolePayload } from "../src/mcp/runRoleServer.ts";
@@ -586,5 +586,20 @@ describe("--evaluator-mode (CLI → RoleRunRequest)", () => {
     expect(probe).not.toHaveBeenCalled();
     process.exitCode = prior;
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("CLI `session ended:` line names the refused calls (S1, A12b)", () => {
+  it("prints each refused tool: input beside the count", () => {
+    const line = formatSessionEnded({ terminalReason: "completed", permissionDenials: 1, permissionDenied: [{ tool: "Bash", input: "swift test" }] });
+    expect(line).toMatch(/^session ended: terminal_reason=completed, /);
+    expect(line).toContain("1 tool call(s) refused by the permission layer");
+    expect(line).toContain("Bash: swift test");
+  });
+
+  it("a count without a list keeps today's wording, with no empty brackets", () => {
+    const line = formatSessionEnded({ permissionDenials: 3 });
+    expect(line).toContain("3 tool call(s) refused");
+    expect(line).not.toContain("[");
   });
 });

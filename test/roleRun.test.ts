@@ -4,11 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { unitWorktreeWipGap, unitWorktreeWipWarning } from "../src/build/unitWorktree.ts";
-import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind } from "../src/build/roleRun.ts";
+import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, sessionEndReason, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind, type RoleRunRequest, type VerifiedBaselineDeps } from "../src/build/roleRun.ts";
 import { runRoleInTempWorktree } from "../src/build/roleRun.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
 import { AUTO_REASON_NO_EVIDENCE_COMMANDS, AUTO_REASON_NO_IN_PROCESS_MCP } from "../src/build/evaluatorMode.ts";
-import { branchExists, listWorktrees } from "../src/util/git.ts";
+import { branchExists, isLinkedWorktree, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
 import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
 import { mergedBuildEnv } from "../src/build/env.ts";
@@ -3138,6 +3138,84 @@ describe("runRole — unitWorktree (persistent generator tree)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   };
 
+  // ── T5: plain `git add` / `git commit` auto-approved ONLY for a generator that came through
+  //    `unitWorktree` AND sits on a real linked worktree. Decisions read from the run's OWN composed
+  //    PreToolUse hook (the captured session params), not a hand-built hook. ──
+  const T5_PLAIN = ["git add src/a.ts", "git commit -m x"];
+  it("T5 A7–A9: a unitWorktree generator gets plain add/commit approved, evasions refused, control files denied", GIT_IT, async () => {
+    const { ctx, dir } = await makeRepoCtx();
+    // No holdout: with one present the holdout wall denies ANY Bash command naming `.sparra` (deny
+    // wins over every allow, by design) — so the message-mentions-.sparra contrast needs a wall-free run.
+    fs.rmSync(ctx.paths.holdout, { force: true });
+    try {
+      const rec = recorder();
+      await runRole({ ctx, roleKind: "generator", brief: "build", unitWorktree: "u1", runSessionFn: rec.fn, provisionFn: fakeProvision() });
+      const call = rec.calls[0]!;
+      for (const c of ["git add src/a.ts test/a.test.ts", 'git commit -m "feat: x"', 'git commit -m "docs: mention .sparra/config.yaml"'])
+        expect(await hookDecision(call, c), c).toBe("allow");
+      for (const c of [
+        "git commit --amend -m x", "git -c core.hooksPath=/dev/null commit -m x", "git commit --no-verify -m x", "git commit -n -m x",
+        "git commit -a -m x", "git add -A", "git add .", "git commit -m x && git push", "git add a.ts; rm -rf b",
+        'git commit -m "$(id)"', 'git commit -m "`id`"', 'git commit -m "${IFS}"', 'git commit -m "a\nrm -rf b"', "git commit -m x > out",
+        "git commit -m x | sh", "git -C /other/repo commit -m x", "git --git-dir=/other/.git commit -m x", "git --work-tree=/other add a.ts",
+        'git commit -am "feat: x"', 'git commit -nm "feat: x"', "git commit -F /etc/passwd", "git commit -F msg.txt", "git commit", "git add",
+        "git add -u", "git add --all", "git add :/", "git add src/*.ts", "git add ../outside.ts", "git add /abs/path", "git add src/a.ts .",
+      ])
+        expect(await hookDecision(call, c), c).not.toBe("allow");
+      expect(await hookDecision(call, "git push origin HEAD")).toBe("deny");
+      for (const c of [
+        "git add .sparra/config.yaml", "git add ./.sparra/prompts/x.md", "git add .SPARRA/config.yaml", "git commit -m x -- .sparra/config.yaml",
+        "git add src/a.ts .sparra/config.yaml", "git add -- .sparra/config.yaml", "git add .sparra", "git add src/../.sparra/config.yaml",
+      ])
+        expect(await hookDecision(call, c), c).toBe("deny");
+    } finally {
+      cleanup(ctx, dir);
+    }
+  });
+
+  it("T5 A10b(a): unitWorktree but the linked-worktree check false → no allow", GIT_IT, async () => {
+    const { ctx, dir } = await makeRepoCtx();
+    try {
+      const rec = recorder();
+      await runRole({ ctx, roleKind: "generator", brief: "build", unitWorktree: "u1", isLinkedWorktreeFn: () => false, runSessionFn: rec.fn, provisionFn: fakeProvision() });
+      for (const c of T5_PLAIN) expect(await hookDecision(rec.calls[0]!, c), c).not.toBe("allow");
+    } finally {
+      cleanup(ctx, dir);
+    }
+  });
+
+  it("T5 A10b(b): a REAL linked worktree as workspace but no unitWorktree → no allow", GIT_IT, async () => {
+    const { ctx, dir } = await makeRepoCtx();
+    const wt = path.join(os.tmpdir(), `sparra-t5-wt-${process.pid}-${Date.now()}`);
+    ggit(dir, ["worktree", "add", "--detach", "-q", wt, "HEAD"]);
+    try {
+      const rec = recorder();
+      await runRole({ ctx, roleKind: "generator", brief: "build", workspace: wt, runSessionFn: rec.fn, provisionFn: fakeProvision() });
+      expect(isLinkedWorktree(wt)).toBe(true); // the boundary half IS true here — only the unitWorktree half is missing
+      for (const c of T5_PLAIN) expect(await hookDecision(rec.calls[0]!, c), c).not.toBe("allow");
+    } finally {
+      try { ggit(dir, ["worktree", "remove", "--force", wt]); } catch { /* ignore */ }
+      cleanup(ctx, dir);
+    }
+  });
+
+  it("T5 A10: an in-place generator (even with build.branch set) and a --worktree contract-evaluator get no allow", GIT_IT, async () => {
+    const { ctx, dir } = await makeRepoCtx();
+    try {
+      ctx.store.data.build.branch = "sparra/feature";
+      const gen = recorder();
+      await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: gen.fn, provisionFn: fakeProvision() });
+      expect(path.resolve(gen.calls[0]!.cwd!)).toBe(path.resolve(dir));
+      for (const c of T5_PLAIN) expect(await hookDecision(gen.calls[0]!, c), c).not.toBe("allow");
+      ctx.store.data.build.branch = undefined;
+      const ce = recorder("CONTRACT: AGREED");
+      await runRole({ ctx, roleKind: "contract-evaluator", contract: "# C\n\n## Assertions\n1. x\n", useWorktree: true, runSessionFn: ce.fn, provisionFn: fakeProvision() });
+      for (const c of T5_PLAIN) expect(await hookDecision(ce.calls[0]!, c), c).not.toBe("allow");
+    } finally {
+      cleanup(ctx, dir);
+    }
+  });
+
   it("assertion 1: creates the worktree, runs the generator IN it, provisions deps, registers it", GIT_IT, async () => {
     const { ctx, dir } = await makeRepoCtx();
     try {
@@ -5578,5 +5656,276 @@ describe("toParentSummary — fs-plumbing fields", () => {
     } as any);
     expect(s).toMatchObject({ reviewPath: "/r.review.md", generatorReportPath: "/g.report.md", reportPathSource: "loop-ledger", selfAgreementStripped: true });
     for (const k of ["resultText", "resultDigest", "traceDir"]) expect(s).not.toHaveProperty(k);
+  });
+});
+
+// ── T2: static verify lint on the interactive contract path (no spawn) ──
+describe("runRole — T2 verify lint (contract-generator / contract-evaluator)", () => {
+  const LINTED = "# Contract\n\n## I will verify by\n- `swift build && swift test`\n- `npm test`\n- `npm test | tail -5`\n\n## Assertions\n1. builds\n";
+  const CLEAN = "# Contract\n\n## I will verify by\n- `npm test`\n\n## Assertions\n1. builds\n";
+  const AGREED = "Looks complete and checkable.\n\nCONTRACT: AGREED";
+  const CAVEATED = "Fine, with one condition.\n\nCONTRACT: AGREED WITH CAVEATS\n- keep the docs in sync";
+
+  for (const [label, critique] of [["CONTRACT: AGREED", AGREED], ["agreed-with-caveats", CAVEATED]] as const) {
+    it(`A4: an agreement (${label}) over lint findings is downgraded on the result AND payload; critique = model text + note`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      const rec = recorder(critique);
+      const r = await runRole({ ctx, roleKind: "contract-evaluator", contract: LINTED, runSessionFn: rec.fn });
+      expect(r.contractAgreement).toEqual({ status: "rejected", caveats: [] });
+      expect((r as any).caveats).toBeUndefined();
+      expect(r.verifyLint!.map((l) => l.command)).toEqual(["swift build && swift test", "npm test | tail -5"]);
+      const p = buildRunRolePayload(r, 75);
+      expect(p).toMatchObject({ contractAgreed: false, contractStatus: "rejected", verifyLint: r.verifyLint });
+      expect(p.caveats).toBeUndefined();
+      const file = fs.readFileSync(r.critiquePath!, "utf8");
+      expect(file.startsWith(critique)).toBe(true); // the model's text, verbatim
+      const note = file.slice(critique.length);
+      expect(note).toMatch(/^\n\nHARNESS VERIFY-LINT: /);
+      for (const l of r.verifyLint!) expect(note).toContain(`\`${l.command}\` — ${l.reason}`);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("A4: a REJECTED critique stays rejected, carries verifyLint, and gets no runner note", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "contract-evaluator", contract: LINTED, runSessionFn: recorder("Assertion 1 is vague. Revise.").fn });
+    expect(buildRunRolePayload(r, 75)).toMatchObject({ contractAgreed: false, contractStatus: "rejected" });
+    expect(r.verifyLint).toHaveLength(2);
+    expect(fs.readFileSync(r.critiquePath!, "utf8")).toBe("Assertion 1 is vague. Revise.\n");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A5: the same AGREED critique over a lint-clean contract stays agreed, no verifyLint, no note", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "contract-evaluator", contract: CLEAN, runSessionFn: recorder(AGREED).fn });
+    const p = buildRunRolePayload(r, 75);
+    expect(p).toMatchObject({ contractAgreed: true, contractStatus: "agreed" });
+    expect(r).not.toHaveProperty("verifyLint");
+    expect(p).not.toHaveProperty("verifyLint");
+    expect(fs.readFileSync(r.critiquePath!, "utf8")).toBe(`${AGREED}\n`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A5: a non-default build.verifyCommands entry is honored end to end (no downgrade)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.build.verifyCommands = ["./scripts/verify"];
+    const contract = "# Contract\n\n## I will verify by\n- `./scripts/verify --quick`\n\n## Assertions\n1. x\n";
+    const r = await runRole({ ctx, roleKind: "contract-evaluator", contract, runSessionFn: recorder(AGREED).fn });
+    expect(buildRunRolePayload(r, 75)).toMatchObject({ contractAgreed: true, contractStatus: "agreed" });
+    expect(r).not.toHaveProperty("verifyLint");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A6: a contract-generator with findings stays ok, persists the contract, carries verifyLint + one warning", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contractPath = path.join(dir, "contract.md");
+    const r = await runRole({ ctx, roleKind: "contract-generator", brief: "draft it", contractPath, runSessionFn: recorder(LINTED).fn });
+    expect(r.ok).toBe(true);
+    expect(fs.readFileSync(contractPath, "utf8")).toBe(LINTED);
+    expect(r.verifyLint!.map((l) => l.command)).toEqual(["swift build && swift test", "npm test | tail -5"]);
+    expect(buildRunRolePayload(r, 75).verifyLint).toEqual(r.verifyLint);
+    expect(r.errors.filter((e) => /verify lint/i.test(e))).toHaveLength(1);
+    const clean = await runRole({ ctx, roleKind: "contract-generator", brief: "draft it", contractPath, runSessionFn: recorder(CLEAN).fn });
+    expect(clean).not.toHaveProperty("verifyLint");
+    expect(buildRunRolePayload(clean, 75)).not.toHaveProperty("verifyLint");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── S1: the refused calls named on endReason (result + both payload branches, holdout-redacted) ──
+describe("runRole — S1 endReason.permissionDenied", () => {
+  function denying(denied: { tool: string; input: string }[] | undefined, full = denied) {
+    const rec = recorder();
+    const fn = async (p: RunSessionParams): Promise<RunResult> => ({
+      ...(await rec.fn(p)),
+      permissionDenials: denied?.length ?? 0,
+      ...(denied ? { permissionDenied: denied } : {}),
+      ...(full ? { permissionDeniedFull: full } : {}),
+    });
+    return { calls: rec.calls, fn };
+  }
+
+  it("A12: permissionDenied rides endReason on the result and on BOTH payload branches", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const denied = [{ tool: "Bash", input: "swift test" }, { tool: "Write", input: "/ws/x.ts" }];
+    const ev = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: denying(denied).fn, integrityDeps: cleanIntegrityDeps });
+    expect(ev.endReason).toMatchObject({ permissionDenials: 2, permissionDenied: denied });
+    expect(buildRunRolePayload(ev, 75).endReason?.permissionDenied).toEqual(denied); // evaluator (verdict) branch
+    const gen = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: denying(denied).fn });
+    expect(gen.endReason?.permissionDenied).toEqual(denied);
+    expect(buildRunRolePayload(gen, 75).endReason?.permissionDenied).toEqual(denied); // worker branch
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A11b: no refused calls → no permissionDenied key on the runRole endReason", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: denying(undefined).fn });
+    expect(r.endReason ?? {}).not.toHaveProperty("permissionDenied");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A13: with a holdout, a refused input quoting a holdout line is redacted; the other is unchanged", async () => {
+    const { ctx, dir } = await makeCtx(true);
+    const quoting = `grep -r "${HOLDOUT_LINE}" .`;
+    const denied = [{ tool: "Bash", input: quoting }, { tool: "Bash", input: "swift test" }];
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: denying(denied).fn, integrityDeps: cleanIntegrityDeps });
+    const p = buildRunRolePayload(r, 75).endReason!.permissionDenied!;
+    expect(p[0]!.input).not.toContain(HOLDOUT_LINE);
+    expect(p[0]!.input).toContain("[redacted: holdout]");
+    expect(p[1]).toEqual({ tool: "Bash", input: "swift test" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A13: redaction runs BEFORE the 100-char cut — a holdout line straddling the cut is still redacted", async () => {
+    const { ctx, dir } = await makeCtx(true);
+    const full = `echo ${"x".repeat(55)} ${HOLDOUT_LINE}`; // the holdout line starts at char 61, ends past 100
+    const truncated = [{ tool: "Bash", input: full.slice(0, 100) }];
+    // Mutation check: redacting the already-cut text would leak the line's first ~39 chars.
+    expect(sessionEndReason({ permissionDenials: 1, permissionDenied: truncated }, fs.readFileSync(ctx.paths.holdout, "utf8"))!.permissionDenied![0]!.input)
+      .toContain(HOLDOUT_LINE.slice(0, 30));
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: denying(truncated, [{ tool: "Bash", input: full }]).fn, integrityDeps: cleanIntegrityDeps });
+    const input = buildRunRolePayload(r, 75).endReason!.permissionDenied![0]!.input;
+    expect(input).not.toContain(HOLDOUT_LINE.slice(0, 20));
+    expect(input).toContain("[redacted: holdout]");
+    expect(input.length).toBeLessThanOrEqual(100);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── T8: `baselineFailingGates` — failing evidence gates rerun at evalBaseRef, runner-side ──
+describe("runRole — T8 baselineFailingGates", () => {
+  const BASE = "base000000000000000000000000000000000ba5e";
+  const GATES = "# C\n\n## I will verify by\n- `npm test`\n- `npm run typecheck`\n\n## Assertions\n1. x\n";
+  const prov: EvalProvenanceDeps = { headFn: () => "headsha", resolveRefFn: () => BASE, diffNamesFn: () => [], wipFn: () => [] };
+  const BASE_WT = "/tmp/sparra-fake-failing-gate-base-wt";
+
+  /** Evidence runner fake: each command exits per `exits` (default 0) — nothing spawned. */
+  function gateEvidence(exits: Record<string, number>) {
+    const ran: string[] = [];
+    const deps: Partial<EvidenceDeps> = {
+      runCommandFn: async (_ws, command) => {
+        ran.push(command);
+        return { ran: true, command, exitCode: exits[command] ?? 0, stdout: "", stderr: "", timedOut: false };
+      },
+      headFn: () => "headsha",
+      dirtyFn: () => false,
+      nowFn: () => 0,
+    };
+    return { ran, deps };
+  }
+  /** Baseline seam fake: records every base run's command + cwd and the source dir it was cut from. */
+  function baseDeps(resolve: (dir: string) => string | null = () => BASE) {
+    const runs: { cmd: string; cwd: string }[] = [];
+    const sources: string[] = [];
+    const deps: VerifiedBaselineDeps = {
+      resolveRefFn: resolve,
+      addDetachedWorktreeFn: (src) => (sources.push(src), { ok: true, out: "" }),
+      provisionFn: () => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] }),
+      runCommandFn: async (cmd, cwd) => (runs.push({ cmd, cwd }), { exitCode: 1, combined: "1 failing at base" }),
+      removeWorktreeFn: () => ({ ok: true, out: "" }),
+      worktreeDirFn: () => BASE_WT,
+    };
+    return { runs, sources, deps };
+  }
+  const evalReq = (ctx: Ctx, over: Partial<RoleRunRequest>): RoleRunRequest => ({
+    ctx, roleKind: "evaluator", brief: "grade", contract: GATES, evalBaseRef: "main", baselineFailingGates: true,
+    provenanceDeps: prov, integrityDeps: cleanIntegrityDeps, ...over,
+  });
+
+  it("A14: eager harnessEvidence seam — only the failing gate reruns, in the base worktree, and is injected", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const ev = gateEvidence({ "npm test": 1 });
+    const b = baseDeps();
+    const rec = recorder();
+    await runRole(evalReq(ctx, { harnessEvidence: true, harnessEvidenceDeps: ev.deps, baselineCommandDeps: b.deps, runSessionFn: rec.fn }));
+    const prompt = rec.calls[0]!.prompt;
+    expect(prompt).toContain(`[VERIFIED BASELINE @ ${BASE}]`);
+    expect(prompt).toContain("command: npm test\n");
+    expect(prompt).toContain("exit code: 1");
+    expect(prompt).not.toContain("command: npm run typecheck");
+    expect(b.runs).toEqual([{ cmd: "npm test", cwd: BASE_WT }]);
+    expect(b.runs[0]!.cwd).not.toBe(dir); // not the graded workspace
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A14b(a): the lazy evidence-mode bundle (no seam) gets the same block", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const b = baseDeps();
+    const rec = recorder();
+    await runRole(evalReq(ctx, { evaluatorMode: "evidence", harnessEvidenceDeps: gateEvidence({ "npm test": 1 }).deps, baselineCommandDeps: b.deps, runSessionFn: rec.fn }));
+    expect(rec.calls[0]!.prompt).toContain(`[VERIFIED BASELINE @ ${BASE}]`);
+    expect(rec.calls[0]!.prompt).toContain("command: npm test\n");
+    expect(b.runs.map((x) => x.cmd)).toEqual(["npm test"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A14b(b): --worktree — the base resolves against the SOURCE dir and runs in the base worktree, not the WIP snapshot", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const wipDir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-t8-wip-"));
+    const b = baseDeps((d) => (path.resolve(d) === path.resolve(dir) ? BASE : "snapshot0000000000000000000000000000000000"));
+    const rec = recorder();
+    await runRoleInTempWorktree(
+      evalReq(ctx, { workspace: dir, useWorktree: true, harnessEvidence: true, harnessEvidenceDeps: gateEvidence({ "npm test": 1 }).deps, baselineCommandDeps: b.deps, runSessionFn: rec.fn, isLinkedWorktreeFn: () => false }),
+      { addWorktreeFn: () => ({ ok: true, out: "" }), removeWorktreeFn: () => ({ ok: true, out: "" }), worktreeDirFn: () => wipDir }
+    );
+    expect(path.resolve(rec.calls[0]!.cwd!)).toBe(path.resolve(wipDir)); // the judge graded the snapshot
+    expect(rec.calls[0]!.prompt).toContain(`[VERIFIED BASELINE @ ${BASE}]`);
+    expect(rec.calls[0]!.prompt).not.toContain("snapshot0000");
+    expect(b.sources.map((s) => path.resolve(s))).toEqual([path.resolve(dir)]);
+    expect(b.runs).toEqual([{ cmd: "npm test", cwd: BASE_WT }]);
+    fs.rmSync(wipDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A14b(c): reruns only the first 3 ran-and-failed gates; an unspawned entry is never rerun", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contract = "# C\n\n## I will verify by\n- `npm test && x`\n- `npm run a`\n- `npm run b`\n- `npm run c`\n- `npm run d`\n- `npm run e`\n\n## Assertions\n1. x\n";
+    const b = baseDeps();
+    const rec = recorder();
+    const exits = { "npm run a": 1, "npm run b": 2, "npm run c": 1, "npm run d": 1, "npm run e": 1 };
+    await runRole(evalReq(ctx, { contract, harnessEvidence: true, harnessEvidenceDeps: gateEvidence(exits).deps, baselineCommandDeps: b.deps, runSessionFn: rec.fn }));
+    const prompt = rec.calls[0]!.prompt;
+    expect(b.runs.map((x) => x.cmd)).toEqual(["npm run a", "npm run b", "npm run c"]);
+    for (const c of ["npm run a", "npm run b", "npm run c"]) expect(prompt).toContain(`command: ${c}\n`);
+    for (const c of ["npm run d", "npm run e", "npm test && x"]) expect(prompt).not.toContain(`command: ${c}\n`);
+    expect(prompt.split("[VERIFIED BASELINE @").length - 1).toBe(3);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A15: an all-pass bundle with the flag, and a failing bundle without it, inject no baseline", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const b = baseDeps();
+    const pass = recorder();
+    const r = await runRole(evalReq(ctx, { harnessEvidence: true, harnessEvidenceDeps: gateEvidence({}).deps, baselineCommandDeps: b.deps, runSessionFn: pass.fn }));
+    expect(pass.calls[0]!.prompt).not.toContain("[VERIFIED BASELINE");
+    expect(r.errors.filter((e) => e.includes("baselineFailingGates"))).toEqual([]);
+    const unset = recorder();
+    await runRole(evalReq(ctx, { baselineFailingGates: undefined, harnessEvidence: true, harnessEvidenceDeps: gateEvidence({ "npm test": 1 }).deps, baselineCommandDeps: b.deps, runSessionFn: unset.fn }));
+    expect(unset.calls[0]!.prompt).not.toContain("[VERIFIED BASELINE");
+    expect(b.runs).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const mode of ["exercise", "inspect"] as const) {
+    it(`A15b: flag set in ${mode} mode — no rerun, exactly one errors entry naming the evidence requirement`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      const b = baseDeps();
+      const ev = gateEvidence({ "npm test": 1 });
+      const rec = recorder();
+      const r = await runRole(evalReq(ctx, { evaluatorMode: mode, harnessEvidenceDeps: ev.deps, baselineCommandDeps: b.deps, runSessionFn: rec.fn }));
+      expect(rec.calls[0]!.prompt).not.toContain("[VERIFIED BASELINE");
+      expect(b.runs).toEqual([]);
+      expect(r.errors.filter((e) => e.includes("evidence"))).toHaveLength(1);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("A16: runRole rejects the flag on a generator, and on an evaluator without evalBaseRef — before any session", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = recorder();
+    await expect(runRole({ ctx, roleKind: "generator", brief: "b", baselineFailingGates: true, runSessionFn: rec.fn })).rejects.toThrow(/evaluator-only/);
+    await expect(runRole({ ctx, roleKind: "evaluator", brief: "g", baselineFailingGates: true, runSessionFn: rec.fn })).rejects.toThrow(/requires evalBaseRef/);
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

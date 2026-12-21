@@ -258,6 +258,32 @@ export function extractVerifyCommands(contractMd: string): string[] {
   return out;
 }
 
+/** One "I will verify by" line the harness executor would refuse, and why. */
+export interface VerifyLintFinding {
+  command: string;
+  reason: string;
+}
+
+/** Caps on {@link lintVerifyCommands}: findings kept, and the command text length of each. */
+export const VERIFY_LINT_MAX = 20;
+export const VERIFY_LINT_COMMAND_LEN = 160;
+
+/**
+ * STATIC lint of a contract's verify lines — no spawn. Each {@link extractVerifyCommands} command
+ * goes through the executor's own {@link unsafeExecReason} with the same allowlist
+ * (`build.verifyCommands`), so a line flagged here is exactly one the harness would refuse to run.
+ * Capped at {@link VERIFY_LINT_MAX} findings, each command cut to {@link VERIFY_LINT_COMMAND_LEN}.
+ */
+export function lintVerifyCommands(contractMd: string, allowPrefixes: string[] = []): VerifyLintFinding[] {
+  const out: VerifyLintFinding[] = [];
+  for (const cmd of extractVerifyCommands(contractMd)) {
+    const reason = unsafeExecReason(cmd, allowPrefixes);
+    if (reason) out.push({ command: cmd.slice(0, VERIFY_LINT_COMMAND_LEN), reason });
+    if (out.length >= VERIFY_LINT_MAX) break;
+  }
+  return out;
+}
+
 /** How an executed verify command's outcome reads:
  *    usage      — the COMMAND ITSELF is broken as written (not found / unknown flag / usage text);
  *    behavioral — it ran but the thing it checks failed (expected pre-build, a real fail post-build);

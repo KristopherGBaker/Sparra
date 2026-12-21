@@ -1,6 +1,7 @@
 import type { HookCallbackMatcher, HookEvent, PreToolUseHookInput } from "@anthropic-ai/claude-agent-sdk";
 import {
   allowReadInScope,
+  allowUnitWorktreeGit,
   allowVerifyBash,
   denyAmbientMcp,
   denyAnyWrite,
@@ -8,6 +9,7 @@ import {
   denyBashMutation,
   denyDisableSandbox,
   denyTreeMutatingGit,
+  denyUnitWorktreeGitControl,
   denyWriteNotFile,
   denyWriteOutsideRoots,
   firstDeny,
@@ -39,10 +41,11 @@ export interface RoleHookOpts {
 
 /** The field of a tool input that names what the call targets (first match wins). */
 const TARGET_FIELDS = ["file_path", "path", "pattern", "glob", "command", "url"] as const;
-/** Extract the target a refused call named, for the denial record. Never returns tool CONTENT. */
-export function denialTarget(input: unknown): string {
+/** Extract the target a refused call named, for the denial record (cut to `cap` chars). Never
+ *  returns tool CONTENT. */
+export function denialTarget(input: unknown, cap = 300): string {
   const i = (input ?? {}) as Record<string, unknown>;
-  for (const f of TARGET_FIELDS) if (typeof i[f] === "string" && i[f]) return String(i[f]).slice(0, 300);
+  for (const f of TARGET_FIELDS) if (typeof i[f] === "string" && i[f]) return String(i[f]).slice(0, cap);
   return "";
 }
 
@@ -121,12 +124,14 @@ export function mergeHooks(...configs: HookConfig[]): HookConfig {
 /** Writer scoped to writeRoots; blocks out-of-scope writes and dangerous Bash. When
  *  `verifyCommands` is non-empty, also AUTO-APPROVES those self-contained verification commands
  *  (typecheck/test/build) so the generator can verify its own work — the caller gates this to a
- *  worktree/branch boundary. */
+ *  worktree/branch boundary. `unitWorktreeGit` (a generator in a Sparra unit worktree ONLY — the
+ *  caller gates it) also auto-approves plain `git add <paths>` / `git commit -m <msg>` and DENIES
+ *  one naming a `.sparra/` control file (see `allowUnitWorktreeGit`). */
 export function scopedWriterHooks(
   writeRoots: string[],
   denyBashContains: string[],
   verifyCommands: string[] = [],
-  opts: RoleHookOpts = {}
+  opts: RoleHookOpts & { unitWorktreeGit?: boolean } = {}
 ): HookConfig {
   const { readScopes = [], extraDeny = [], onDeny } = opts;
   const deny: Decider[] = [
@@ -134,11 +139,13 @@ export function scopedWriterHooks(
     (t, i) => denyDisableSandbox(t, i),
     (t, i) => denyWriteOutsideRoots(t, i, writeRoots),
     (t, i) => denyBash(t, i, denyBashContains),
+    ...(opts.unitWorktreeGit ? [(t: string, i: any) => denyUnitWorktreeGitControl(t, i)] : []),
     ...extraDeny, // e.g. the holdout-read block — checked BEFORE the read allow below, so deny wins
   ];
   const allow: Decider[] = [];
   if (readScopes.length) allow.push((t, i) => allowReadInScope(t, i, readScopes));
   if (verifyCommands.length) allow.push((t, i) => allowVerifyBash(t, i, verifyCommands, denyBashContains));
+  if (opts.unitWorktreeGit) allow.push((t, i) => allowUnitWorktreeGit(t, i));
   return makeGuardHook(deny, allow, onDeny);
 }
 

@@ -7,9 +7,25 @@ import {
   createPromptDriftGate,
   createRunRoleHandler,
   handleRunRole,
+  startRunRoleServer,
   toRunRoleRequest,
   type RunRolePayload,
 } from "../src/mcp/runRoleServer.ts";
+import { z } from "zod";
+
+// The MCP server class is replaced by a recorder so a test can read the REAL registered `run_role`
+// input shape (it is an inline literal in `startRunRoleServer`). No transport is ever connected;
+// every other test here uses the pure helpers / `handleRunRole`, which never touch McpServer.
+const mcpTools = vi.hoisted(() => ({ shapes: new Map<string, unknown>() }));
+vi.mock("@modelcontextprotocol/sdk/server/mcp.js", () => ({
+  McpServer: class {
+    tool(name: string, _desc: string, shape: unknown) {
+      mcpTools.shapes.set(name, shape);
+    }
+    async connect() {}
+  },
+}));
+vi.mock("@modelcontextprotocol/sdk/server/stdio.js", () => ({ StdioServerTransport: class {} }));
 import { Paths } from "../src/paths.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { PromptState } from "../src/prompts.ts";
@@ -81,6 +97,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
       evidencePath: true, evaluatorMode: true,
       reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
+      verifyLint: true, contractAgreement: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -102,6 +119,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       reviewPath: "/p/.sparra/reviews/role-run-reviewer-x.review.md",
       generatorReportPath: "/p/.sparra/gen-reports/role-run-generator-x.report.md",
       reportPathSource: "loop-ledger", selfAgreementStripped: true,
+      verifyLint: [{ command: "npm test | tail", reason: "pipe" }],
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -109,7 +127,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "filesChanged", "hitBudget", "unitWorktree", "fallbackFrom", "verifyGateWarning", "remapCount",
       "degraded", "deniedInputs", "critiquePath", "wipGapWarning", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
-      "reviewPath", "generatorReportPath", "selfAgreementStripped",
+      "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
@@ -134,6 +152,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
     const accounted = new Set<keyof RoleRunResult>([
       ...directWorkerFields, ...directEvaluatorFields, "verdict", "verdictPath", "traceDir",
       "resultText", "noProgress", "emptyCompletion", "filesChanged", "unitWorktree", "verifyGateWarning",
+      "contractAgreement", // → contractAgreed / contractStatus / caveats (contract-evaluator only)
     ]);
     expect(Object.keys(resultFields).filter((key) => !accounted.has(key as keyof RoleRunResult))).toEqual([]);
   });
@@ -772,5 +791,56 @@ describe("run_role addendum (fs-plumbing #13)", () => {
     expect(autoProbeFn).not.toHaveBeenCalled();
     expect(runRoleFn).not.toHaveBeenCalled();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("run_role baselineFailingGates (T8, A16c)", () => {
+  const fakeCtx = (dir: string): Ctx => ({ root: dir, paths: new Paths(dir), config: defaultConfig() }) as unknown as Ctx;
+
+  it("toRunRoleRequest maps baselineFailingGates onto the request (and omits it when absent)", () => {
+    const ctx = fakeCtx("/tmp/x");
+    expect(toRunRoleRequest(ctx, { roleKind: "evaluator", evalBaseRef: "main", baselineFailingGates: true }).baselineFailingGates).toBe(true);
+    expect(toRunRoleRequest(ctx, { roleKind: "evaluator" })).not.toHaveProperty("baselineFailingGates");
+  });
+
+  it("the REGISTERED run_role Zod input schema accepts baselineFailingGates (a non-boolean is refused)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-bfg-schema-"));
+    const realWrite = process.stdout.write;
+    try {
+      await startRunRoleServer(dir); // McpServer is mocked above: records each tool's shape, connects nowhere
+    } finally {
+      process.stdout.write = realWrite; // the server redirects stdout for the protocol — restore it
+    }
+    const schema = z.object(mcpTools.shapes.get("run_role") as z.ZodRawShape);
+    expect(schema.safeParse({ roleKind: "evaluator", evalBaseRef: "main", baselineFailingGates: true }).success).toBe(true);
+    expect(schema.safeParse({ roleKind: "evaluator", baselineFailingGates: "yes" }).success).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const [label, args, error] of [
+    ["a generator + flag", { roleKind: "generator", brief: "b", baselineFailingGates: true }, /baselineFailingGates is evaluator-only/],
+    ["an evaluator + flag without evalBaseRef", { roleKind: "evaluator", baselineFailingGates: true }, /requires evalBaseRef/],
+  ] as const) {
+    it(`handleRunRole: ${label} is a tool error with neither the probe nor the runner called`, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-bfg-"));
+      const autoProbeFn = vi.fn(async () => {});
+      const runRoleFn = vi.fn(async () => baseResult({ roleKind: "evaluator" }));
+      const deps = { loadCtxFn: (async () => fakeCtx(dir)) as never, autoProbeFn: autoProbeFn as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never };
+      const res = await handleRunRole(dir, args as never, undefined, deps);
+      expect(res.isError).toBe(true);
+      expect(res.content[0]!.text).toMatch(error);
+      expect(autoProbeFn).not.toHaveBeenCalled();
+      expect(runRoleFn).not.toHaveBeenCalled();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+});
+
+describe("endReason.permissionDenied rides BOTH payload branches (S1, A12)", () => {
+  it("evaluator and non-evaluator payloads carry the named refused calls unchanged", () => {
+    const endReason = { permissionDenials: 1, permissionDenied: [{ tool: "Bash", input: "swift test" }] };
+    const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
+    expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, endReason }), 75).endReason).toEqual(endReason);
+    expect(buildRunRolePayload(baseResult({ roleKind: "generator", endReason }), 75).endReason).toEqual(endReason);
   });
 });

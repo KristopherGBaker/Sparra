@@ -52,5 +52,13 @@ The runner may make one tightly capped report-only re-ask after a writer's budge
 completion failure. A recovered report appears in `resultText` while `errors` records recovery;
 `hitMaxTurns` remains true. If recovery cannot produce a report, landed work is still preserved.
 
+**Contract downgraded by verify lint.** A contract-evaluator that said AGREED but returns
+`contractAgreed: false` with `verifyLint` was downgraded: the named verify lines would be refused
+by the harness executor. Fix those lines and re-run the contract-evaluator; don't override it.
+
+**Refused commands.** `endReason.permissionDenied` names each refused call (`tool`, first 100 chars
+of `input`). A harmless probe can be ignored; a refused gate (`swift test`, `git commit`) means the
+claim is unverified — re-run with `allowVerify` / a unit worktree, or run the gate yourself.
+
 For MCP resume, pass `resumeSessionId` and `resumeBackend` from the prior result. For CLI resume,
 pass `--resume-session <id>` and `--resume-backend <backend>`. Session IDs are backend-specific.

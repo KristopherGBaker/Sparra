@@ -34,7 +34,8 @@ authFailure: object? # { backend, model?, hint } — expired/missing login; the 
 hitBudget: boolean?
 budgetExceeded: boolean? # THIS run's own spend reached the cap (telemetry)
 hitMaxTurns: boolean?
-endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials? }
+endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials?, permissionDenied?: [{ tool, input }] } — the refused calls named (first 10, input ≤100 chars, holdout-redacted)
+verifyLint: object[]? # contract-generator / contract-evaluator: [{ command, reason }] verify lines the harness executor would refuse (≤20); on a contract-evaluator it DOWNGRADES an agreement to contractStatus "rejected"
 emptyCompletion: boolean?
 noProgress: boolean?
 verifyGateWarning: string?

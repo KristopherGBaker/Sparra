@@ -143,7 +143,7 @@ see [phases](phases.md)). Do it right after the merge — each unit tree
 holds a full build — or sweep all of them with `sparra worktree prune --merged [--into <ref>] --yes`.
 Each role session's `sprj-*` scratch (its `TMPDIR`) is deleted when the session ends; see
 [configuration](configuration.md#role-scratch--disk-space-scratch-disk). The envelope's `endReason`
-carries the backend's `terminalReason` / `stopReason` / `refused` / `permissionDenials`. This makes **parallel generators run iff they
+carries the backend's `terminalReason` / `stopReason` / `refused` / `permissionDenials` / `permissionDenied` (see below). This makes **parallel generators run iff they
 use distinct `unitWorktree` names / workspaces**, so conductors no longer hand-roll `git worktree
 add` + dep provisioning or serialize. The registry (`state.json`'s `build.unitWorktrees`) is
 **self-healing**: if a registry entry for a name is missing but its worktree already exists on disk
@@ -224,6 +224,42 @@ goes through the same holdout prompt-leak check as the brief for the forbid role
 UTF-8 bytes**, rejected before launch (core `runRole`, and early in the MCP handler and the CLI flag
 validator). A blank addendum is absent. The loop ledger records only `addendum: true` +
 `addendumSha256`, never the text.
+
+**Verify lint (`verifyLint`).** After a `contract-generator` persists its contract, and after a
+`contract-evaluator` run, the runner statically lints the contract's "I will verify by" lines — each
+through the executor's own `unsafeExecReason` with `build.verifyCommands`, no spawn. Findings come
+back as `verifyLint: [{ command, reason }]` (≤20, command ≤160 chars). A contract-generator stays
+`ok: true` with one `errors` warning. A contract-evaluator that AGREED (either form) over a contract
+with findings is downgraded: `contractAgreed: false`, `contractStatus: "rejected"`, no `caveats`, and
+the persisted critique gets a `HARNESS VERIFY-LINT` note naming each line (the model's text is kept).
+
+**Refused calls (`endReason.permissionDenied`).** Besides the `permissionDenials` count, the Claude
+backend names the refused calls: `[{ tool, input }]`, first 10 in order, `input` = the Bash command /
+target path / compact JSON cut to 100 chars. With a holdout present the input is holdout-redacted
+BEFORE the cut, so a holdout line the cut would split is still redacted whole. The CLI's
+`session ended:` line prints each as `tool: input`. No other backend has an equivalent signal, so
+`permissionDenied` is Claude-only: Codex runs with `approvalPolicy: "never"` and its SDK's command
+status is only `in_progress` / `completed` / `failed` — a sandbox refusal is a `failed` command item,
+indistinguishable from an ordinary failure; agy's `result` event (as the backend parses it) carries
+no denial list — its `--settings` `permissions.deny` refusals are not reported back as a field.
+
+**Generator commits in a unit worktree.** Root cause of the refused `git add` / `git commit`: the
+writer guard (`scopedWriterHooks`) had no allow-decider for git, so they fell through to the
+permission mode, which refuses them headless. Now a generator that came through `unitWorktree` AND
+sits on a real linked worktree (`isLinkedWorktree`; never `build.branch`, never in place) gets plain
+`git add <explicit paths>` and `git commit -m <msg> [--] [paths]` auto-approved. Not approved: chains,
+pipes, redirects, any `$`/backtick, global options (`-c`, `-C`, `--git-dir`), `--amend`,
+`--no-verify`/`-n`, `-a`, `-F`, clustered flags, bare forms, sweeps (`-A`, `-u`, `.`, `:/`, globs),
+absolute or `../` paths; `git push` stays denied. A pathspec naming a `.sparra/` control file
+(`isSparraControlPath`) is DENIED. The repo's git hooks run: a generator's own commit is its work and
+meets the repo's commit policy, unlike the harness-authored `hooklessCommit`.
+
+**Failing gates at base (`baselineFailingGates`, evaluator-only, opt-in).** With `evalBaseRef` and
+the evaluator in `evidence` mode, the first 3 harness-evidence gates that ran and failed are rerun
+once at the base SHA (the `baselineCommand` worktree path, runner-side) and injected as
+`[VERIFIED BASELINE @ <sha>]` blocks. On `--worktree` the base is the SOURCE repo's ref. Passing and
+unspawned gates are not rerun; in `inspect` / `exercise` mode it only warns. CLI:
+`--baseline-failing-gates`.
 
 **Verified baseline (`baselineCommand`, evaluator-only, opt-in).** When a generator's report (surfaced
 to the evaluator via `reportPath`, above) claims "N tests are pre-existing failures", the evaluator

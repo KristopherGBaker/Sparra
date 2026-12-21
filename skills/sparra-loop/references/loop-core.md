@@ -5,6 +5,12 @@
 Draft checkable assertions, including existing-project no-regression, conventions, and docs-sync
 clauses. Run `contract-evaluator` with `contractPath` until it emits `CONTRACT: AGREED` or the
 configured rounds end. Use `contract-generator` when a model should draft the contract.
+A non-empty `verifyLint` on a contract-evaluator result means the agreement was downgraded to
+`rejected`: revise those verify lines (single, allowlisted commands) and re-run.
+
+"Fails at base too?" — don't prove it by hand: run the evaluator with `evalBaseRef`,
+`evaluatorMode: "evidence"` and `baselineFailingGates: true`; the runner reruns the failing gates at
+the base and injects `[VERIFIED BASELINE]` blocks. For one specific command use `baselineCommand`.
 
 Both negotiation roles are read-only, so the RUNNER owns the disk. A `contract-generator` run
 PERSISTS its produced contract to `contractPath` itself — a fresh round creates the file, a revision

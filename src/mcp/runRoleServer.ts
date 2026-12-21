@@ -6,7 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
 import { EVALUATOR_MODES, EXERCISE_MECHANISMS, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism } from "../config.ts";
-import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, validateAddendum, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
@@ -64,6 +64,9 @@ export interface RunRoleToolArgs {
    *  `evalBaseRef` SHA in a throwaway worktree and inject a runner-owned `[VERIFIED BASELINE]`
    *  block the evaluator trusts over any brief prose. Requires `evalBaseRef`. */
   baselineCommand?: string;
+  /** Evaluator-only opt-in (requires `evalBaseRef`, `evidence` mode): rerun the harness evidence
+   *  bundle's failing gates (first 3) at the base SHA and inject them as `[VERIFIED BASELINE]` blocks. */
+  baselineFailingGates?: boolean;
   /** The `/sparra-loop` loop + unit this role-run belongs to: the runner appends one line per
    *  role-run to `.sparra/loop/<id>/ledger.jsonl` (paths + metadata only). Both ids must be safe. */
   loop?: { id: string; unit: string };
@@ -115,6 +118,7 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     resumeBackend: args.resumeBackend,
     crossModelBaseline: args.crossModelBaseline,
     baselineCommand: args.baselineCommand,
+    ...(args.baselineFailingGates !== undefined ? { baselineFailingGates: args.baselineFailingGates } : {}),
     ...(args.loop !== undefined ? { loop: args.loop } : {}),
     // Validated here too (the zod enum guards the wire): an unknown value throws before any call.
     ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
@@ -184,7 +188,7 @@ export function buildRunRolePayload(
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
         budgetExceeded: r.budgetExceeded, // present → THIS run's spend reached the cap (telemetry)
-        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls
+        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls, named in permissionDenied [{tool,input}]
         // Fallback provenance: present when the run fell back from the requested backend/model.
         // backend/model above already carry the ACTUAL post-fallback identity — do not rename.
         fallbackFrom: r.fallbackFrom, // {backend, model?} of the requested role that hit a limit
@@ -221,8 +225,11 @@ export function buildRunRolePayload(
               contractAgreed: status !== "rejected",
               contractStatus: status,
               ...(caveats.length ? { caveats } : {}),
-            }))(parseContractAgreement(r.resultText))
+            }))(r.contractAgreement ?? parseContractAgreement(r.resultText))
           : {}),
+        // contract-generator / contract-evaluator: verify lines the harness executor would refuse
+        // (static lint, no spawn). Non-empty on a contract-evaluator → the agreement was downgraded.
+        ...(r.verifyLint?.length ? { verifyLint: r.verifyLint } : {}),
         // Holdout-free for these roles (holdout is dropped from their scope) — the conductor
         // may tail `<traceDir>/NN-*.md` for live progress. NOT included in the evaluator
         // (verdict) branch above, whose trace is holdout-bearing.
@@ -249,7 +256,7 @@ export function buildRunRolePayload(
         emptyCompletion: r.emptyCompletion, // writer's report failed to emit but files changed → work LANDED: resume/accept, NOT a fail
         filesChanged: r.filesChanged, // writer telemetry: newly-changed path count (>0 → work landed)
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
-        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls
+        endReason: r.endReason, // backend's own end-of-session facts; permissionDenials>0 → "user stopped" in a report means refused calls, named in permissionDenied [{tool,input}]
         unitWorktree: r.unitWorktree, // persistent per-unit writer tree {name,dir,branch,created} — reuse next round / tear down on accept
         // Verify-gate advisory: present when the contract gates on configured verify commands but
         // self-verify is off → these commands were approval-blocked, claims may be "unverified".
@@ -370,6 +377,7 @@ export async function handleRunRole(
     const req = toRunRoleRequest(ctx, args);
     validateEvalProvenance(req);
     validateBaselineCommand(req);
+    validateBaselineFailingGates(req);
     validateReportPath(req);
     validateEvaluatorMode(req);
     validateLoopRef(req.loop);
@@ -525,6 +533,12 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           "Evaluator path only: the generator's { backend?, model? } identity (from the prior run_role result's `backend`/`model` fields). When supplied, the runner compares the evaluator's ACTUAL post-fallback backend+model against this baseline; if they match (same-model grade: the cross-model gate collapsed because the evaluator fell back to the generator's identity), the result and payload carry `sameModelGrade: true` and the verdict notes a warning. `false` when a baseline is present but differs; `undefined` when this field is absent (backwards-compatible). The result's `fallbackFrom` field (present when any fallback occurred) identifies the originally-requested evaluator role. Pass the generator's `backend`/`model` from its run_role result here."
+        ),
+      baselineFailingGates: z
+        .boolean()
+        .optional()
+        .describe(
+          "Evaluator-only opt-in (requires evalBaseRef; needs evaluatorMode \"evidence\"): when the harness evidence bundle has gates that ran and failed, the runner reruns the first 3 once at the base SHA in a throwaway worktree and injects each as a [VERIFIED BASELINE] block — 'does it fail at base too?' without the conductor. Passing gates are not rerun. Off by default."
         ),
       baselineCommand: z
         .string()

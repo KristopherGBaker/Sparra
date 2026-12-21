@@ -18,7 +18,7 @@ vi.mock("@openai/codex-sdk", () => ({
     }
   },
 }));
-import { consumeQuery, limitFromErrors as claudeLimit } from "../src/sdk/backends/claude.ts";
+import { consumeQuery, namePermissionDenials, limitFromErrors as claudeLimit } from "../src/sdk/backends/claude.ts";
 import { TraceWriter } from "../src/sdk/trace.ts";
 import "../src/sdk/session.ts"; // side-effect: registers the claude + codex backends
 
@@ -403,6 +403,51 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
     );
     expect(r).toMatchObject({ ok: true, terminalReason: "completed", stopReason: "end_turn", permissionDenials: 2 });
     expect(r.refused).toBeUndefined();
+  });
+
+  it("names the refused calls from the stream: first 10 in order, input ≤100 chars (S1, A11)", async () => {
+    const denials = Array.from({ length: 12 }, (_, i) =>
+      i % 2
+        ? { tool_name: "Write", tool_use_id: `t${i}`, tool_input: { file_path: `/ws/f${i}.ts`, content: "SECRET BODY" } }
+        : { tool_name: "Bash", tool_use_id: `t${i}`, tool_input: { command: `cmd${i} `.padEnd(250, "x") } }
+    );
+    const r = await consumeQuery(
+      fakeStream([initMsg, { type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0, session_id: "s", permission_denials: denials }]),
+      makeCtx(),
+    );
+    expect(r.permissionDenials).toBe(12);
+    expect(r.permissionDenied).toHaveLength(10);
+    expect(r.permissionDenied!.map((d) => d.tool)).toEqual(["Bash", "Write", "Bash", "Write", "Bash", "Write", "Bash", "Write", "Bash", "Write"]);
+    for (const d of r.permissionDenied!) expect(d.input.length).toBeLessThanOrEqual(100);
+    expect(r.permissionDenied![0]!.input).toBe(denials[0]!.tool_input.command!.slice(0, 100));
+    expect(r.permissionDenied![1]!.input).toBe("/ws/f1.ts");
+    expect(JSON.stringify(r.permissionDenied)).not.toContain("SECRET BODY");
+    // the runner's untruncated copy (for redact-then-truncate) holds the full command
+    expect(r.permissionDeniedFull![0]!.input).toBe(denials[0]!.tool_input.command);
+  });
+
+  it("an empty denial list omits permissionDenied; a denial with no tool_input reads as \"\" (A11b)", async () => {
+    const empty = await consumeQuery(
+      fakeStream([initMsg, { type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0, session_id: "s", permission_denials: [] }]),
+      makeCtx(),
+    );
+    expect(empty).not.toHaveProperty("permissionDenied");
+    const bare = await consumeQuery(
+      fakeStream([initMsg, { type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0, session_id: "s", permission_denials: [{ tool_name: "Bash" }] }]),
+      makeCtx(),
+    );
+    expect(bare.permissionDenied).toEqual([{ tool: "Bash", input: "" }]);
+    expect(JSON.stringify(bare.permissionDenied)).not.toContain("undefined");
+  });
+
+  it("a non-Bash, non-path input falls back to compact JSON", () => {
+    expect(namePermissionDenials([{ tool_name: "WebSearch", tool_input: { query: "q" } }])).toEqual([{ tool: "WebSearch", input: '{"query":"q"}' }]);
+  });
+
+  it("the runner's untruncated copy keeps a long path target whole (no 300-char target cap)", () => {
+    const file_path = `/ws/${"d/".repeat(300)}x.ts`; // > 600 chars
+    expect(namePermissionDenials([{ tool_name: "Write", tool_input: { file_path } }], 4096)[0]!.input).toBe(file_path);
+    expect(namePermissionDenials([{ tool_name: "Write", tool_input: { file_path } }])[0]!.input).toBe(file_path.slice(0, 100));
   });
 
   it("a refusal (model_refusal_no_fallback / stop_reason refusal) sets refused", async () => {

@@ -14,6 +14,9 @@ import {
   defaultRunCommandFn,
   resolveEvalProvenance,
   validateBaselineCommand,
+  validateBaselineFailingGates,
+  failingGateBaselineBlock,
+  MAX_FAILING_GATE_BASELINES,
   runRole,
   type VerifiedBaselineDeps,
   type EvalProvenanceDeps,
@@ -850,6 +853,54 @@ describe("runRole (core) — validateBaselineCommand enforced before any session
       runSessionFn: rec.fn,
     });
     expect(rec.calls).toHaveLength(1); // session launched
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── T8: failingGateBaselineBlock — the per-gate rerun helper behind `baselineFailingGates` ──
+
+describe("failingGateBaselineBlock — reruns failing evidence gates at the base", () => {
+  const cmd = (command: string, ran: boolean, exitCode: number | null) => ({ command, ran, exitCode });
+
+  it("reruns only the first 3 ran-and-failed gates, in bundle order, each in the base worktree", async () => {
+    const { ctx, dir } = await makeCtx(["npm test"]);
+    const cwds: string[] = [];
+    const ran: string[] = [];
+    const deps = fakeDeps({ runCommandFn: async (c, cwd) => { ran.push(c); cwds.push(cwd); return { exitCode: 1, combined: `${c}: 1 failing` }; } });
+    const bundle = {
+      commands: [
+        cmd("npm run typecheck", true, 0), cmd("npm run never", false, null), cmd("npm test", true, 1), cmd("npm run a", true, 2),
+        cmd("npm run b", true, 1), cmd("npm run c", true, 1), cmd("npm run d", true, 1),
+      ],
+    } as never;
+    const block = await failingGateBaselineBlock(ctx, bundle, dir, "HEAD~1", deps);
+    expect(block.split("[VERIFIED BASELINE @").length - 1).toBe(MAX_FAILING_GATE_BASELINES);
+    expect(block).toContain(`[VERIFIED BASELINE @ ${BASE_SHA}]`);
+    expect(ran).toEqual(["npm test", "npm run a", "npm run b"]);
+    for (const c of ["npm test", "npm run a", "npm run b"]) expect(block).toContain(`command: ${c}\n`);
+    for (const c of ["npm run typecheck", "npm run never", "npm run c", "npm run d"]) expect(block).not.toContain(`command: ${c}\n`);
+    expect(block).toContain("exit code: 1");
+    expect(cwds).toEqual(["/tmp/fake-baseline-wt", "/tmp/fake-baseline-wt", "/tmp/fake-baseline-wt"]);
+    expect(deps.removeCalls).toHaveLength(3); // every throwaway base worktree torn down
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("returns \"\" when nothing failed; an infra failure degrades to an UNAVAILABLE note", async () => {
+    const { ctx, dir } = await makeCtx(["npm test"]);
+    expect(await failingGateBaselineBlock(ctx, { commands: [cmd("npm test", true, 0)] } as never, dir, "HEAD~1", fakeDeps())).toBe("");
+    const broken = fakeDeps({ addDetachedWorktreeFn: () => ({ ok: false, out: "disk full" }) });
+    const block = await failingGateBaselineBlock(ctx, { commands: [cmd("npm test", true, 1)] } as never, dir, "HEAD~1", broken);
+    expect(block).toContain("[VERIFIED BASELINE: UNAVAILABLE — failing gate `npm test`");
+    expect(broken.runCalls).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("validateBaselineFailingGates: evaluator-only, requires evalBaseRef, no-op when unset", async () => {
+    const { ctx, dir } = await makeCtx();
+    expect(() => validateBaselineFailingGates({ ctx, roleKind: "generator", baselineFailingGates: true })).toThrow(/evaluator-only/);
+    expect(() => validateBaselineFailingGates({ ctx, roleKind: "evaluator", baselineFailingGates: true })).toThrow(/requires evalBaseRef/);
+    expect(() => validateBaselineFailingGates({ ctx, roleKind: "evaluator", baselineFailingGates: true, evalBaseRef: "main" })).not.toThrow();
+    expect(() => validateBaselineFailingGates({ ctx, roleKind: "generator" })).not.toThrow();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
