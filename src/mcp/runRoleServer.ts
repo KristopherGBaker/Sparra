@@ -13,7 +13,7 @@ import { sessionsPath } from "../sdk/session.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { startupScratchSweep } from "../util/scratch.ts";
-import { promptDrift, summarizePromptDrift } from "../prompts.ts";
+import { buildPromptDriftNote, promptDrift } from "../prompts.ts";
 
 // The canonical runner↔conductor envelope now lives in `src/roleEnvelope.ts` (a neutral module both
 // the MCP server and conductor hosts can import without pulling in the MCP server itself). Re-exported
@@ -21,7 +21,7 @@ import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 export type { RunRolePayload, PromptDriftNote } from "../roleEnvelope.ts";
 import type { RunRolePayload, PromptDriftNote } from "../roleEnvelope.ts";
 import { parseContractAgreement } from "../roleEnvelope.ts";
-import { runnerVersion } from "../runnerVersion.ts";
+import { createStalenessCheck, runnerVersion, type StaleServer } from "../runnerVersion.ts";
 
 /** The `run_role` tool's argument shape (mirrors the zod schema below). */
 export interface RunRoleToolArgs {
@@ -135,8 +135,9 @@ export function buildRunRolePayload(
   drift?: PromptDriftNote | null
 ): RunRolePayload {
   // Only surface the drift note when there's something actionable (a newer default / conflict) —
-  // don't add noise to every call (the MCP server's `PromptDriftGate` also sends a stale-only note
-  // once per process). Role names + the note line only; never a body, never holdout.
+  // don't add noise to every call. The MCP server's `PromptDriftGate` decides repeats: a
+  // stale-only note goes on every result of a stale role, once per process for unrelated roles.
+  // Role names + the note line + per-role change counts only; never a body, never holdout.
   const driftField = drift ? { promptDrift: drift } : {};
   // Which Sparra CODE answered. A long-lived MCP server keeps the modules it imported at launch, so
   // "is this run stale?" was previously unanswerable from the envelope (see `runnerVersion`).
@@ -302,22 +303,26 @@ export interface RunRoleExtra {
 }
 
 /**
- * Which prompt-drift notes a server has already sent. A stale-only note (a newer default exists, no
- * conflict) is the same line on every result of a long session, so a server sends it ONCE — on the
- * first result that has it. A note with a `conflict` is always sent, and does not use up the stale
- * note's one send.
+ * Which prompt-drift notes a server has already sent. A stale-only note goes on EVERY result of a
+ * stale role (newer default, no conflict, the result's role is itself stale); it is the same line on every
+ * result of a long session, so for UNRELATED roles a server sends it once per process — on the
+ * first result (of an unrelated role) that has it. Two exceptions go out on every
+ * result: a note with a `conflict`, and a note on a result of a role that is ITSELF stale (every
+ * evaluator result while `evaluator` is stale) — so a conductor that didn't relay the first note
+ * still sees it where it matters. Neither exception uses up the unrelated-role one send.
  */
 export interface PromptDriftGate {
-  /** The note to put on THIS result (or null), recording a stale-only note as sent. */
-  pass(drift: PromptDriftNote | null): PromptDriftNote | null;
+  /** The note to put on THIS result (or null), recording an unrelated-role stale note as sent. */
+  pass(drift: PromptDriftNote | null, roleKind?: string): PromptDriftNote | null;
 }
 
 export function createPromptDriftGate(): PromptDriftGate {
   let staleSent = false;
   return {
-    pass(drift) {
+    pass(drift, roleKind) {
       if (!drift) return null;
       if (drift.conflict.length) return drift;
+      if (roleKind && drift.stale.includes(roleKind)) return drift;
       if (staleSent) return null;
       staleSent = true;
       return drift;
@@ -333,16 +338,54 @@ export interface RunRoleHandlerDeps {
   promptDriftFn?: typeof promptDrift;
   /** The server instance's drift gate. Absent → every actionable note is sent (no de-duplication). */
   driftGate?: PromptDriftGate;
+  /** The server instance's staleness check (`createStalenessCheck`). Absent → no `staleServer`. */
+  staleCheckFn?: () => StaleServer | undefined;
+}
+
+/** Put `staleServer` on a JSON result while the server is stale (field omitted otherwise). */
+function withStaleServer<T extends object>(payload: T, check?: () => StaleServer | undefined): T & { staleServer?: StaleServer } {
+  const staleServer = check?.();
+  return staleServer ? { ...payload, staleServer } : payload;
+}
+
+/** The text-result (isError) form: the same note as one appended `staleServer:` JSON line. */
+function staleServerLine(text: string, check?: () => StaleServer | undefined): string {
+  const staleServer = check?.();
+  return staleServer ? `${text}\nstaleServer: ${JSON.stringify(staleServer)}` : text;
+}
+
+/** Injectable seams for `handleRemoveUnitWorktree`. */
+export interface RemoveUnitWorktreeDeps {
+  loadCtxFn?: typeof loadCtxForRole;
+  removeFn?: typeof removeUnitWorktree;
+  staleCheckFn?: () => StaleServer | undefined;
+}
+
+/** The `remove_unit_worktree` tool handler — every result (ok, refused, thrown) carries
+ *  `staleServer` while the server is stale. */
+export async function handleRemoveUnitWorktree(
+  root: string,
+  args: { name: string; force?: boolean; into?: string },
+  deps: RemoveUnitWorktreeDeps = {}
+): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  try {
+    const ctx = await (deps.loadCtxFn ?? loadCtxForRole)(root);
+    const r = await (deps.removeFn ?? removeUnitWorktree)(ctx, args.name, { force: args.force, into: args.into });
+    return { content: [{ type: "text" as const, text: JSON.stringify(withStaleServer(r, deps.staleCheckFn), null, 2) }], isError: !r.ok };
+  } catch (e) {
+    return { content: [{ type: "text" as const, text: staleServerLine(`remove_unit_worktree failed: ${(e as Error).message}`, deps.staleCheckFn) }], isError: true };
+  }
 }
 
 /**
  * One server instance's `run_role` handler: `handleRunRole` bound to `root` plus a drift gate of its
- * own, so the stale-only prompt-drift note goes out once per server process (`startRunRoleServer`
+ * own, so the stale-only prompt-drift note goes out once per server process for unrelated roles —
+ * and on every result of a role that is itself stale (`startRunRoleServer`
  * builds exactly one). A fresh instance sends it again.
  */
 export function createRunRoleHandler(
   root: string,
-  deps: Omit<RunRoleHandlerDeps, "driftGate"> = {}
+  deps: Omit<RunRoleHandlerDeps, "driftGate"> = {} // staleCheckFn: the server's staleness check
 ): (args: RunRoleToolArgs, extra?: RunRoleExtra) => ReturnType<typeof handleRunRole> {
   const driftGate = createPromptDriftGate();
   return (args, extra) => handleRunRole(root, args, extra, { ...deps, driftGate });
@@ -392,18 +435,17 @@ export async function handleRunRole(
     // Surface a newer-default (`stale`) / conflicting prompt to the /sparra-loop conductor, so
     // a fresh loop learns an adoptable default exists. Holdout-safe: role names + the note line
     // ONLY (never a prompt body, never holdout), and only when actionable. The server's gate sends a
-    // stale-only note once per process; a conflict goes out every time.
-    const summary = summarizePromptDrift(await (deps.promptDriftFn ?? promptDrift)(ctx.paths));
-    const actionable: PromptDriftNote | null =
-      summary.actionable && summary.line ? { stale: summary.stale, conflict: summary.conflict, note: summary.line } : null;
-    const drift = deps.driftGate ? deps.driftGate.pass(actionable) : actionable;
+    // stale-only note once per process for unrelated roles, every time for a role that is itself
+    // stale; a conflict goes out every time. `changes` summarizes each stale role's diff.
+    const actionable: PromptDriftNote | null = await buildPromptDriftNote(ctx.paths, deps.promptDriftFn ?? promptDrift);
+    const drift = deps.driftGate ? deps.driftGate.pass(actionable, req.roleKind) : actionable;
     // Never return holdout: evaluator → verdict summary only; others → result text. The
     // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
-    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift);
+    const payload = withStaleServer(buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift), deps.staleCheckFn);
     return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
   } catch (e) {
     // Holdout-leak, untrusted-config and other failures surface as a (sanitized) tool error.
-    return { content: [{ type: "text" as const, text: `run_role failed: ${(e as Error).message}` }], isError: true };
+    return { content: [{ type: "text" as const, text: staleServerLine(`run_role failed: ${(e as Error).message}`, deps.staleCheckFn) }], isError: true };
   } finally {
     stopHeartbeat();
   }
@@ -430,7 +472,10 @@ export async function startRunRoleServer(root: string): Promise<void> {
     .catch(() => {});
 
   const server = new McpServer({ name: "sparra-run", version: "0.1.0" });
-  const runRoleHandler = createRunRoleHandler(root); // one drift gate for this server process
+  // `running` is stamped NOW, at launch — the code this process will keep serving — so a later
+  // checkout move shows up as `staleServer` on every run_role / remove_unit_worktree result.
+  const staleCheck = createStalenessCheck(runnerVersion());
+  const runRoleHandler = createRunRoleHandler(root, { staleCheckFn: staleCheck }); // one drift gate for this server process
 
   server.tool(
     "run_role",
@@ -572,15 +617,7 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe("The branch the unit was merged into (e.g. an integration branch). Default: the default branch or the HEAD of the checkout the unit was cut from."),
     },
-    async (args) => {
-      try {
-        const ctx = await loadCtxForRole(root);
-        const r = await removeUnitWorktree(ctx, args.name, { force: args.force, into: args.into });
-        return { content: [{ type: "text" as const, text: JSON.stringify(r, null, 2) }], isError: !r.ok };
-      } catch (e) {
-        return { content: [{ type: "text" as const, text: `remove_unit_worktree failed: ${(e as Error).message}` }], isError: true };
-      }
-    }
+    async (args) => handleRemoveUnitWorktree(root, args, { staleCheckFn: staleCheck })
   );
 
   await server.connect(new StdioServerTransport(process.stdin, protocolOut));

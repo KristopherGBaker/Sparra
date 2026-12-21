@@ -126,6 +126,7 @@ Then, in order:
 
 One question each, with a recommendation:
 
+- **`build.verifyTimeoutSeconds`:** raise it (default 300) for slow suites, e.g. Swift/Xcode.
 - **`build.verifyCommands`:** the project's real gates from §1 as separate bare entries (`npm test`,
   `npm run typecheck`, `swift test`, …). No `&&`, pipes or env prefixes. These feed the generator's
   self-verify and the evidence bundle. Command-bearing.

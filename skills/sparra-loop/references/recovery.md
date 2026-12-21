@@ -35,6 +35,11 @@ Classify from the canonical summary before changing the artifact:
   the judge only initialized at its pin, is never reported. If every grade in a repo with
   submodules fails naming the bare submodule path with no reason in parentheses, the MCP server is
   running pre-fix code: restart it (check `runnerVersion`), then re-grade the same tree.
+- **`staleServer` on a result** — the `sparra-run` MCP server runs older code than its install
+  checkout: restart the MCP server (or start a fresh Claude Code session) before trusting a fix.
+- **Timeout vs failure** — "TIMED OUT after Ns" (rerun status `timeout`, evidence "not observed") is
+  the executor's bound, not a failing exit: raise `build.verifyTimeoutSeconds` or speed the suite up;
+  only a real nonzero exit is a failure to send back to the generator.
 - A judge reporting an empty submodule folder or a build missing a vendored package: worktrees
   initialize submodules during provisioning (`git.provisionDeps.submodules`, default on), offline
   from your checkout's own module repos when they hold the pinned commit. A failed init is logged

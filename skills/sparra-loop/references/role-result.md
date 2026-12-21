@@ -76,9 +76,14 @@ recovery flags according to [recovery.md](recovery.md), `endReason` as the backe
 how the session ended — `permissionDenials > 0` means a report saying "the user stopped/rejected" is
 the permission layer refusing tool calls, not a person, so fix the brief/permissions rather than
 re-asking — `promptDrift` as an informational prompt
-sync notice, and `tokens`/`costUsd` for budget decisions. The MCP server sends a stale-only
-`promptDrift` once per server process (on the first result that has it); a `conflict` comes on
-every result. `costUsd` is always THIS call's spend — on a resumed session too — so compare it, not
+sync notice, and `tokens`/`costUsd` for budget decisions.
+A stale-only `promptDrift` (no conflict) rides on EVERY result of a role that is itself stale;
+for unrelated roles the MCP server sends it once per server process (the first result that has it).
+A `conflict` comes on every result. `promptDrift.changes` shows each stale role's
+`+added/-removed` lines and first difference — enough to decide on `sparra prompts sync` mid-loop.
+`staleServer` (on every result while set) means the MCP server runs older code than its checkout:
+restart it. `ok: false` + `limitHit` can now come from a session that "completed" on a usage-limit
+notice — treat it exactly like an error-path limit. `costUsd` is always THIS call's spend — on a resumed session too — so compare it, not
 `sessionCostUsd` (the resumed session's running total), against the call's `maxBudgetUsd`;
 `budgetExceeded` does that comparison for you. `authFailure` is a stop, not a limit to wait out:
 handle it per [recovery.md](recovery.md). `remapCount` is informational telemetry:

@@ -972,6 +972,49 @@ describe("cmdBuild — flakiness RERUN gate (Q3)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("(t) fl-signals T3: verifyTimeoutSeconds reaches every rerun + the load spawner; a timed-out rerun demotes as TIMED OUT, never FAILING-AS-SHIPPED", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2 });
+    ctx.config.build.verifyTimeoutSeconds = 900;
+    ctx.config.build.flakinessLoadRerun = true;
+    const timeouts: (number | undefined)[] = [];
+    const loadMaxMs: (number | undefined)[] = [];
+    let n = 0;
+    const feedbacks: (string | undefined)[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      negotiateContract: contractWithVerify,
+      decompose: async () => one,
+      generateItem: async (args) => {
+        feedbacks.push(args.feedback);
+        return genOut();
+      },
+      evaluateItem: async () => evalOut(true),
+      // Round 1: first rerun times out; every later run is green.
+      execVerifyCommand: async (_ws, command, opts) => {
+        timeouts.push(opts?.timeoutMs);
+        return ++n === 1
+          ? { ran: true as const, command, exitCode: null, stdout: "", stderr: "", timedOut: true, timeoutMs: opts?.timeoutMs }
+          : { ran: true as const, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+      spawnLoad: (o) => {
+        loadMaxMs.push(o?.maxMs);
+        return { stop() {} };
+      },
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(timeouts.length).toBeGreaterThanOrEqual(3);
+    expect(timeouts.every((t) => t === 900_000)).toBe(true);
+    expect(loadMaxMs.length).toBeGreaterThanOrEqual(1);
+    expect(loadMaxMs.every((m) => m === 900_000)).toBe(true);
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(st.round).toBe(2); // round 1's pass was demoted
+    expect(feedbacks[1]).toContain("TIMED OUT after 900s");
+    expect(feedbacks[1]).toContain("timed out after 900s");
+    expect(feedbacks[1]).not.toContain("FAILING-AS-SHIPPED");
+    expect(fs.readFileSync(ctx.paths.memory, "utf8")).toMatch(/npm test \(timeout\)/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("(d) an UNSAFE contracted command (never ran) demotes the pass; blocking feedback names it", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2 });
     // The contract shipped with a chained command the safety rules reject — the executor

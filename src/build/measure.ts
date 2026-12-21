@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import { runVerifyCommand, type CommandExecutor } from "./exec.ts";
+import { runVerifyCommand, timedOutText, verifyTimeoutMs, type CommandExecutor } from "./exec.ts";
 import { readText, writeText, stampFromDate } from "../util/io.ts";
 import { mergedBuildEnv } from "./env.ts";
 
@@ -297,6 +297,8 @@ export interface RunMeasureOptions {
   compareOnly?: boolean;
   /** Environment for the spawned measure command, already merged over process.env by the caller. */
   env?: Record<string, string>;
+  /** Per-run bound (ms) — the project's `build.verifyTimeoutSeconds`; absent → the executor default. */
+  timeoutMs?: number;
   /** Injectable clock for a deterministic artifact filename in tests. */
   now?: () => Date;
 }
@@ -322,14 +324,18 @@ export async function runMeasure(opts: RunMeasureOptions, deps: MeasureDeps): Pr
   const outcome = await deps.exec(opts.cwd, opts.command, {
     allowPrefixes: [opts.command],
     env: opts.env,
+    timeoutMs: opts.timeoutMs,
   });
   if (!outcome.ran) {
     const reason = `command not run — unsafe for the harness executor: ${outcome.unsafeReason}`;
     const reportPath = await writeReport({ ran: false, ok: false, metrics: {}, deltas: [], regressions: [], baselineUpdated: false, reason });
     return { ran: false, ok: false, metrics: {}, deltas: [], regressions: [], reportPath, baselineUpdated: false, reason };
   }
-  if (outcome.exitCode !== 0) {
-    const reason = `command exited ${outcome.exitCode}${outcome.timedOut ? " (timed out)" : ""}`;
+  if (outcome.timedOut || outcome.exitCode !== 0) {
+    // A timeout is reported as such (with its bound), never as a bare `exited null`.
+    const reason = outcome.timedOut
+      ? `command ${timedOutText(outcome.timeoutMs ?? opts.timeoutMs)} (killed by the executor — not a failing exit)`
+      : `command exited ${outcome.exitCode}`;
     const reportPath = await writeReport({ ran: true, ok: false, metrics: {}, deltas: [], regressions: [], baselineUpdated: false, reason });
     return { ran: true, ok: false, metrics: {}, deltas: [], regressions: [], reportPath, baselineUpdated: false, reason };
   }
@@ -381,6 +387,7 @@ export async function measureAcceptedItem(
       defaultGoal: m.defaultGoal,
       compareOnly: opts.compareOnly,
       env: mergedBuildEnv(ctx.config),
+      timeoutMs: verifyTimeoutMs(ctx.config.build),
       now: opts.now,
     },
     deps

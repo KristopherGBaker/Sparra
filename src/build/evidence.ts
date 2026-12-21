@@ -1,5 +1,5 @@
 import type { Ctx } from "../context.ts";
-import { extractVerifyCommands, runVerifyCommand, unsafeExecReason, type ExecOutcome } from "./exec.ts";
+import { extractVerifyCommands, runVerifyCommand, timedOutText, unsafeExecReason, verifyTimeoutMs, type ExecOutcome } from "./exec.ts";
 import { mergedBuildEnv } from "./env.ts";
 import { isDirty, revParse } from "../util/git.ts";
 import { writeText } from "../util/io.ts";
@@ -39,6 +39,8 @@ export interface EvidenceCommand {
   ran: boolean;
   exitCode: number | null;
   timedOut: boolean;
+  /** The bound a timed-out run hit (ms). Absent on older bundles — they render a bare "timed out". */
+  timeoutMs?: number;
   durationMs: number;
   unsafeReason?: string;
   error?: string;
@@ -63,6 +65,8 @@ export interface EvidenceRunOpts {
   env?: Record<string, string>;
   capFrom: "tail";
   outputCap: number;
+  /** Per-command bound (ms) — `build.verifyTimeoutSeconds`. */
+  timeoutMs: number;
 }
 
 /** Injectable seams — tests fake all four, so no command or git process is ever spawned. */
@@ -154,7 +158,13 @@ export async function computeHarnessEvidence(
   if (omitted > 0) notes.push(`${omitted} further command(s) not run (cap ${EVIDENCE_MAX_COMMANDS})`);
 
   const allowPrefixes = ctx.config.build.verifyCommands;
-  const opts: EvidenceRunOpts = { allowPrefixes, env: mergedBuildEnv(ctx.config), capFrom: "tail", outputCap: EVIDENCE_OUTPUT_CAP };
+  const opts: EvidenceRunOpts = {
+    allowPrefixes,
+    env: mergedBuildEnv(ctx.config),
+    capFrom: "tail",
+    outputCap: EVIDENCE_OUTPUT_CAP,
+    timeoutMs: verifyTimeoutMs(ctx.config.build),
+  };
   const commands: EvidenceCommand[] = [];
   for (const command of toRun) {
     const base = { command: clip(command), ran: false, exitCode: null, timedOut: false, durationMs: 0, outputTail: "" };
@@ -173,7 +183,16 @@ export async function computeHarnessEvidence(
         continue;
       }
       const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
-      commands.push({ ...base, ran: true, exitCode: out.exitCode, timedOut: out.timedOut, durationMs, outputTail: tailOf(combined, EVIDENCE_OUTPUT_CAP) });
+      commands.push({
+        ...base,
+        ran: true,
+        exitCode: out.exitCode,
+        timedOut: out.timedOut,
+        // Record the bound a timed-out run hit so the rendered entry can say "after Ns".
+        ...(out.timedOut ? { timeoutMs: out.timeoutMs ?? opts.timeoutMs } : {}),
+        durationMs,
+        outputTail: tailOf(combined, EVIDENCE_OUTPUT_CAP),
+      });
     } catch (e) {
       commands.push({ ...base, durationMs: Math.max(0, d.nowFn() - started), error: errText(e) });
     }
@@ -218,8 +237,11 @@ function fitTotalCap(bundle: EvidenceBundle): EvidenceBundle {
 export function renderHarnessEvidence(bundle: EvidenceBundle): string {
   const label = `${bundle.headSha}${bundle.dirty ? "+dirty" : ""}`;
   const rows = bundle.commands.map((c) => {
-    const outcome = c.ran
-      ? `exit ${c.exitCode ?? "null"}${c.timedOut ? " (TIMED OUT — not observed)" : ""}${c.exitCode === 127 ? " (command not found — not observed)" : ""}, ${c.durationMs}ms`
+    // A timeout leads with TIMED OUT (not a bare `exit null`) so it never reads as a failing exit.
+    const outcome = c.ran && c.timedOut
+      ? `${timedOutText(c.timeoutMs).replace(/^timed out/, "TIMED OUT")} — not observed (killed by the executor, not a failing exit), ${c.durationMs}ms`
+      : c.ran
+      ? `exit ${c.exitCode ?? "null"}${c.exitCode === 127 ? " (command not found — not observed)" : ""}, ${c.durationMs}ms`
       : `NOT RUN — ${c.unsafeReason ? `refused by the executor safety rule: ${c.unsafeReason}` : `runner error: ${c.error ?? "unknown"}`}`;
     const tail = c.outputTail ? `\n\`\`\`text\n${c.outputTail.replace(/`{3,}/g, (m) => "'".repeat(m.length))}\n\`\`\`` : "";
     return `- \`${c.command}\` → ${outcome}${tail}`;

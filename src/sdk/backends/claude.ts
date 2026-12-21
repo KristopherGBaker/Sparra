@@ -157,6 +157,10 @@ export async function consumeQuery(
   // Record the latest REJECTED limit; only promote it to result.limitHit if the run
   // ultimately fails (so we don't flag a limit the SDK recovered from).
   let pendingLimit: LimitHit | undefined;
+  // The same rejected limit, but CLEARED by anything showing the SDK recovered (a later assistant
+  // turn, a later non-rejected rate_limit_event). Still set when a `success` result arrives ⇒ the
+  // session was stopped by the limit and the "success" is the limit notice, not finished work.
+  let unrecoveredLimit: LimitHit | undefined;
   // Set true ONLY when a terminal `result` message is processed — gates the trailing-throw swallow.
   let gotResult = false;
 
@@ -168,6 +172,9 @@ export async function consumeQuery(
         const info = (msg as any).rate_limit_info ?? {};
         if (info.status === "rejected" || info.overageStatus === "rejected") {
           pendingLimit = limitFromRateInfo(info);
+          unrecoveredLimit = pendingLimit;
+        } else {
+          unrecoveredLimit = undefined; // allowed / allowed_warning — the window reopened
         }
       } else if (msg.type === "system" && (msg as any).subtype === "model_refusal_no_fallback") {
         result.refused = true;
@@ -175,6 +182,7 @@ export async function consumeQuery(
         result.sessionId = (msg as any).session_id;
         req.onEvent?.({ kind: "init", sessionId: result.sessionId, model: (msg as any).model });
       } else if (msg.type === "assistant") {
+        unrecoveredLimit = undefined; // the model took another turn after the rejection
         const content = (msg as any).message?.content ?? [];
         for (const block of content) {
           if (block.type === "text" && block.text) {
@@ -197,10 +205,21 @@ export async function consumeQuery(
         if (typeof m.stop_reason === "string") result.stopReason = m.stop_reason;
         if (m.stop_reason === "refusal") result.refused = true;
         if (Array.isArray(m.permission_denials)) result.permissionDenials = m.permission_denials.length;
-        req.onEvent?.({ kind: "result", ok: m.subtype === "success", costUsd: result.costUsd, subtype: m.subtype });
         if (m.subtype === "success") {
           result.ok = true;
           result.resultText = m.result ?? "";
+          // A "success" that was really a usage/rate stop (fl-signals T4): an is_error success,
+          // an unrecovered rejected rate_limit_event, or a result that IS a known limit notice.
+          // Classified here so the limit reaches the caller's fallback / wait-retry as limitHit.
+          const text = String(m.result ?? "");
+          const completedLimit = m.is_error === true
+            ? pendingLimit ?? limitFromResultText(text) ?? limitFromErrors([text], m.api_error_status)
+            : unrecoveredLimit ?? limitFromResultText(text);
+          if (m.is_error === true || completedLimit) {
+            result.ok = false;
+            result.limitHit = completedLimit;
+            result.errors = [text.trim() || (completedLimit ? `provider ${completedLimit.kind} limit (${completedLimit.raw ?? "rate_limit_event"})` : "result is_error")];
+          }
           // Native structured output (`SDKResultSuccess.structured_output`, set under
           // `outputFormat`). A json_schema turn can end on the output tool with no trailing text,
           // so the validated object also stands in as the result text for text-reading callers.
@@ -226,6 +245,8 @@ export async function consumeQuery(
             result.limitHit = pendingLimit ?? limitFromErrors(result.errors, m.api_error_status);
           }
         }
+        // Emitted AFTER classification so a progress consumer sees the final ok.
+        req.onEvent?.({ kind: "result", ok: result.ok, costUsd: result.costUsd, subtype: m.subtype });
       }
     }
   } catch (err) {
@@ -281,6 +302,27 @@ function limitFromRateInfo(info: any): LimitHit {
     rateLimitType: type,
     raw: JSON.stringify(info).slice(0, 300),
   };
+}
+
+/** Known Claude limit notices a session can END with as its `success` result text. Each is matched
+ *  against the WHOLE trimmed text (anchored, single line), so a report that merely mentions a limit
+ *  — quoted, prefixed, or followed by more prose — never trips it. */
+// The separator is the notices' own middle-dot glyph only (never `-`/`|`), so one-line prose like
+// "Weekly limit reached - resets now persist" stays a report, not a limit.
+const LIMIT_RESULT_PATTERNS: RegExp[] = [
+  /^you(?:'|’)ve hit your (?:\w+ )?limit(?:\s*[·∙•]\s*resets\b[^\n]*)?$/i,
+  /^(?:\d+-hour|weekly|session|daily) limit reached(?:\s*[·∙•]\s*resets\b[^\n]*)?\.?$/i,
+];
+
+/** Fallback for a completed session whose result text IS a limit notice (no structured
+ *  rate_limit_event arrived). Pure + exported for tests. `Claude AI usage limit reached|<epoch>`
+ *  carries its reset time; the other notices carry only a human-readable reset. */
+export function limitFromResultText(text: string): LimitHit | undefined {
+  const t = text.trim();
+  const epochForm = /^Claude AI usage limit reached\|(\d+)$/.exec(t);
+  if (epochForm) return { kind: "usage", resetAt: toEpochMs(epochForm[1]), raw: t.slice(0, 300) };
+  if (LIMIT_RESULT_PATTERNS.some((p) => p.test(t))) return { kind: "usage", raw: t.slice(0, 300) };
+  return undefined;
 }
 
 /** Case-insensitive auth/transport failure signatures (session never ran → a limit, not a FAIL). */

@@ -111,3 +111,82 @@ describe("Claude backend — native structured output", () => {
   });
 });
 
+// fl-signals T4 A11: a session that ENDS on a limit notice, through the REAL consumeQuery (the SDK
+// `query` is the only fake) and up through runRole / MCP / CLI — no hand-made `{limitHit}` stub.
+describe("Claude completed-session limit → ok:false + limitHit through runRole, MCP and CLI", () => {
+  const LIMIT = { subtype: "success", result: "Claude AI usage limit reached|1766300000" };
+  const makeCtx = async () => {
+    const { Paths } = await import("../src/paths.ts");
+    const { StateStore } = await import("../src/state.ts");
+    const { defaultConfig } = await import("../src/config.ts");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-claude-limit-"));
+    const paths = new Paths(dir);
+    await paths.ensureScaffold();
+    const ctx = { root: dir, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") };
+    return { ctx, dir };
+  };
+
+  it("runRole: the limited claude attempt hands off to the fallback backend", async () => {
+    const { runRole } = await import("../src/build/roleRun.ts");
+    const { runSession } = await import("../src/sdk/session.ts");
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.generator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+    sdk.results = [LIMIT];
+    const backends: string[] = [];
+    const res = await runRole({
+      ctx,
+      roleKind: "generator",
+      brief: "build",
+      runSessionFn: async (p) => {
+        backends.push(p.backend ?? "claude");
+        if (p.backend === "codex") {
+          return { ok: true, subtype: "success", resultText: "done", sessionId: "c", costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+        }
+        return runSession(p); // real claude backend → mocked query → real consumeQuery
+      },
+    });
+    expect(sdk.calls).toHaveLength(1);
+    expect(backends).toEqual(["claude", "codex"]);
+    expect(res.ok).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("MCP handleRunRole with no fallback → payload ok:false + limitHit.kind usage", async () => {
+    const { handleRunRole } = await import("../src/mcp/runRoleServer.ts");
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    sdk.results = [LIMIT];
+    const res = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, {
+      loadCtxFn: (async () => ctx) as never,
+      autoProbeFn: async () => {},
+    });
+    expect(res.isError, res.content[0]!.text).toBeFalsy();
+    const payload = JSON.parse(res.content[0]!.text);
+    expect(payload.ok).toBe(false);
+    expect(payload.limitHit.kind).toBe("usage");
+    expect(payload.limitHit.resetAt).toBe(1766300000000);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("CLI cmdRoleRun --json with no fallback → payload ok:false + limitHit.kind usage", async () => {
+    const { cmdRoleRun } = await import("../src/phases/role.ts");
+    const { ctx, dir } = await makeCtx();
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    sdk.results = [LIMIT];
+    let stdout = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await cmdRoleRun(ctx as never, { kind: "generator", json: true, "brief-text": "build" }, undefined, async () => {});
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const payload = JSON.parse(stdout);
+    expect(payload.ok).toBe(false);
+    expect(payload.limitHit.kind).toBe("usage");
+  });
+});
+

@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
-import { runVerifyCommand } from "./exec.ts";
+import { runVerifyCommand, timedOutText, verifyTimeoutMs } from "./exec.ts";
 import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
 import {
   evaluatorModeClause,
@@ -120,6 +120,15 @@ const defaultProvenanceDeps: EvalProvenanceDeps = {
 /** Bounded tail of combined output to capture in the baseline manifest (bytes). */
 const BASELINE_OUTPUT_CAP = 10_000;
 
+/** One baseline command run. `timedOut`/`timeoutMs` are set only when the executor killed it at
+ *  `build.verifyTimeoutSeconds` — the manifest then says "timed out after Ns", not `exit null`. */
+export interface BaselineRunResult {
+  exitCode: number | null;
+  combined: string;
+  timedOut?: boolean;
+  timeoutMs?: number;
+}
+
 /** Injectable seams for `computeVerifiedBaseline` — tests inject fakes so no real git worktree /
  *  dep copy / command spawn is needed. The real defaults run the actual git + provision + exec seams. */
 export interface VerifiedBaselineDeps {
@@ -132,7 +141,7 @@ export interface VerifiedBaselineDeps {
   /** Run the baseline command in the worktree and capture exit code + combined stdout+stderr.
    *  `allowPrefixes` is the project's `build.verifyCommands` list — passed through to the executor
    *  so custom entries (e.g. `./myverify`) that cleared `validateBaselineCommand` actually spawn. */
-  runCommandFn: (cmd: string, cwd: string, allowPrefixes: string[]) => Promise<{ exitCode: number | null; combined: string }>;
+  runCommandFn: (cmd: string, cwd: string, allowPrefixes: string[], timeoutMs?: number) => Promise<BaselineRunResult>;
   /** Remove the throwaway worktree (called in `finally` — always, even on error). */
   removeWorktreeFn: (srcDir: string, wtDir: string) => { ok: boolean; out: string };
   /** Where to create the baseline worktree (defaults to a uniquely-stamped sibling of the source). */
@@ -143,8 +152,8 @@ function defaultBaselineWorktreeDir(src: string): string {
   return path.join(path.dirname(src), `${path.basename(src)}-baseline-${stampFromDate(new Date())}-${randomUUID().slice(0, 6)}`);
 }
 
-/** Default `runCommandFn`: runs the command via `runVerifyCommand` (no shell, bounded output, 5 min
- *  timeout) and combines stdout+stderr into a single string for the manifest. `allowPrefixes` is the
+/** Default `runCommandFn`: runs the command via `runVerifyCommand` (no shell, bounded output,
+ *  `build.verifyTimeoutSeconds` timeout — 5 min by default) and combines stdout+stderr into a single string for the manifest. `allowPrefixes` is the
  *  project's `build.verifyCommands` list — forwarded to the executor so custom entries (e.g.
  *  `./myverify`) that cleared `validateBaselineCommand` are also approved by the spawn guard.
  *
@@ -153,11 +162,12 @@ function defaultBaselineWorktreeDir(src: string): string {
  *  The combined join is also tail-sliced so the cap is preserved end-to-end.
  *
  *  Exported for testing: tests that need the real spawn path can inject this directly. */
-export async function defaultRunCommandFn(cmd: string, cwd: string, allowPrefixes: string[]): Promise<{ exitCode: number | null; combined: string }> {
-  const out = await runVerifyCommand(cwd, cmd, { outputCap: BASELINE_OUTPUT_CAP, allowPrefixes, capFrom: "tail" });
+export async function defaultRunCommandFn(cmd: string, cwd: string, allowPrefixes: string[], timeoutMs?: number): Promise<BaselineRunResult> {
+  const out = await runVerifyCommand(cwd, cmd, { outputCap: BASELINE_OUTPUT_CAP, allowPrefixes, capFrom: "tail", timeoutMs });
   if (!out.ran) return { exitCode: null, combined: `[not spawned: ${out.unsafeReason}]` };
   return {
     exitCode: out.exitCode,
+    ...(out.timedOut ? { timedOut: true, timeoutMs: out.timeoutMs ?? timeoutMs } : {}),
     combined: [out.stdout, out.stderr].filter(Boolean).join("\n").slice(-BASELINE_OUTPUT_CAP),
   };
 }
@@ -217,9 +227,10 @@ export async function computeVerifiedBaseline(
     // Run the command, capturing combined stdout+stderr.
     // Pass the project's verifyCommands as allowPrefixes so the executor's spawn guard accepts
     // custom entries (e.g. `./myverify`) that already cleared `validateBaselineCommand`.
-    let result: { exitCode: number | null; combined: string };
+    let result: BaselineRunResult;
+    const timeoutMs = verifyTimeoutMs(ctx.config.build);
     try {
-      result = await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands);
+      result = await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs);
     } catch (e) {
       return `UNAVAILABLE: command spawn error: ${(e as Error).message?.slice(0, 200) ?? String(e).slice(0, 200)}`;
     }
@@ -232,7 +243,11 @@ export async function computeVerifiedBaseline(
     return (
       `command: ${baselineCommand}\n` +
       `base SHA: ${baseSha}\n` +
-      `exit code: ${result.exitCode ?? "(null)"}\n\n` +
+      // A timed-out baseline reads as a TIMEOUT, not a bare `exit null` the evaluator could take
+      // for a failing base.
+      (result.timedOut
+        ? `exit code: TIMEOUT — ${timedOutText(result.timeoutMs ?? timeoutMs)} (killed by the executor; the base's outcome was not observed)\n\n`
+        : `exit code: ${result.exitCode ?? "(null)"}\n\n`) +
       `--- output (combined stdout+stderr) ---\n${output}`
     );
   } finally {

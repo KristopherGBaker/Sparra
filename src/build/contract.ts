@@ -8,7 +8,7 @@ import { appendText, readText, writeText, exists } from "../util/io.ts";
 import { detail, info, ok, warn } from "../util/log.ts";
 import { readMemory, memorySection } from "../memory.ts";
 import { readHoldout, assertNoHoldoutLeak, loadForbidRolePrompt, makeHoldoutReadDecider, redactHoldout } from "./holdout.ts";
-import { classifyExec, extractVerifyCommands, renderExecOutcome, runVerifyCommand, type CommandExecutor } from "./exec.ts";
+import { classifyExec, extractVerifyCommands, renderExecOutcome, runVerifyCommand, verifyTimeoutMs, type CommandExecutor } from "./exec.ts";
 import { buildDropGuardReport, findUncitedDrops } from "./dropGuard.ts";
 import { contractModeClauses } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
@@ -254,13 +254,15 @@ export async function negotiateContract(
       // outcomes re-open negotiation with the probe output: a USAGE error (broken as written:
       // not found / unknown flag / usage text) and an UNSAFE command (rejected by the safety
       // rules, never spawned — the harness can never run it, so it's broken-as-shipped too).
-      // A BEHAVIORAL failure is expected pre-build and does not bounce.
+      // A BEHAVIORAL failure is expected pre-build and does not bounce; neither does a TIMEOUT
+      // (a slow suite under `build.verifyTimeoutSeconds` says nothing about the command as written).
       const brokenCommands: string[] = [];
       for (const cmd of extractVerifyCommands(proposal)) {
         // build.verifyCommands = the explicit opt-in past the executor's argv[0] allowlist.
         const o = await exec(workspaceDir ?? ctx.root, cmd, {
           allowPrefixes: ctx.config.build.verifyCommands,
           env: judgeSessionEnv(),
+          timeoutMs: verifyTimeoutMs(ctx.config.build),
         });
         if (!o.ran || classifyExec(o) === "usage") brokenCommands.push(renderExecOutcome(o));
       }

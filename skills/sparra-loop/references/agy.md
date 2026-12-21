@@ -32,7 +32,8 @@ decision field plus an optional concise `resultDigest`, never raw role output. D
 For non-evaluator progress, a small filtered pulse from the returned holdout-free `traceDir` is
 allowed; never dump the transcript.
 
-The MCP server is persistent per session and may retain pre-edit Sparra code. When modifying the
+The MCP server is persistent per session and may retain pre-edit Sparra code (every result then
+carries a `staleServer` field — restart the server). When modifying the
 runner itself, exercise current code through the fresh-process CLI (`sparra role run … --json` /
 `sparra eval … --json`) unless you start a fresh `agy` session (and run `make update-agy` after
 skill, agent, or hook edits). A fix in the runner (such as submodule support in provisioning, the

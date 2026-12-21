@@ -6,6 +6,7 @@ import {
   buildRunRolePayload,
   createPromptDriftGate,
   createRunRoleHandler,
+  handleRemoveUnitWorktree,
   handleRunRole,
   toRunRoleRequest,
   type RunRolePayload,
@@ -13,8 +14,10 @@ import {
 import { Paths } from "../src/paths.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { PromptState } from "../src/prompts.ts";
+import { createStalenessCheck, STALENESS_TTL_MS } from "../src/runnerVersion.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RoleRunResult } from "../src/build/roleRun.ts";
+
 
 // The holdout-safe field split for the `run_role` MCP payload. The wall-critical invariant is that
 // the EVALUATOR payload never carries `traceDir` (its trace is holdout-bearing), while every other
@@ -610,8 +613,10 @@ describe("runnerVersion — which Sparra code answered", () => {
 // result. One server instance (one process) now sends it once; a conflict is always sent.
 describe("run_role handler — stale-only promptDrift once per server instance", () => {
   type DriftRows = Array<{ role: string; state: PromptState }>;
-  const STALE: DriftRows = [{ role: "generator", state: "stale" }, { role: "evaluator", state: "same" }];
-  const CONFLICT: DriftRows = [{ role: "generator", state: "stale" }, { role: "reviewer", state: "conflict" }];
+  // fl-signals S2: the stale role is `evaluator` while the calls run `generator` — the once-per-process
+  // rule now covers UNRELATED roles only (a stale role's own results always carry the note; see A16).
+  const STALE: DriftRows = [{ role: "generator", state: "same" }, { role: "evaluator", state: "stale" }];
+  const CONFLICT: DriftRows = [{ role: "evaluator", state: "stale" }, { role: "reviewer", state: "conflict" }];
 
   function fakeCtx(dir: string): Ctx {
     return { root: dir, paths: new Paths(dir), config: defaultConfig() } as unknown as Ctx;
@@ -627,19 +632,40 @@ describe("run_role handler — stale-only promptDrift once per server instance",
       runRoleFn: runRoleFn as never,
       promptDriftFn: (async () => drift()) as never,
     });
-    const call = async (): Promise<RunRolePayload> => {
-      const res = await handler({ roleKind: "generator", brief: "build" });
+    const call = async (roleKind: "generator" | "evaluator" = "generator"): Promise<RunRolePayload> => {
+      const res = await handler(roleKind === "generator" ? { roleKind, brief: "build" } : { roleKind });
       expect(res.isError).toBeUndefined();
       return JSON.parse(res.content[0]!.text) as RunRolePayload;
     };
     return { dir, call, runRoleFn };
   }
 
+  it("A16 evaluator stale: gen, gen, eval, eval, gen → note on calls 1, 3, 4 only", async () => {
+    const s = instance(() => STALE);
+    const seq = ["generator", "generator", "evaluator", "evaluator", "generator"] as const;
+    const has: boolean[] = [];
+    for (const k of seq) has.push(!!(await s.call(k)).promptDrift);
+    expect(has).toEqual([true, false, true, true, false]);
+    fs.rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  it("A17 once evaluator is synced its next result has no note; a conflict is still sent every time", async () => {
+    let rows: DriftRows = STALE;
+    const s = instance(() => rows);
+    expect((await s.call("evaluator")).promptDrift).toBeDefined();
+    rows = [{ role: "evaluator", state: "same" }];
+    expect((await s.call("evaluator")).promptDrift).toBeUndefined();
+    rows = [{ role: "reviewer", state: "conflict" }];
+    expect((await s.call("evaluator")).promptDrift).toMatchObject({ conflict: ["reviewer"] });
+    expect((await s.call("generator")).promptDrift).toMatchObject({ conflict: ["reviewer"] });
+    fs.rmSync(s.dir, { recursive: true, force: true });
+  });
+
   it("three stale-only calls: only the FIRST payload carries promptDrift", async () => {
     const s = instance(() => STALE);
     const payloads = [await s.call(), await s.call(), await s.call()];
     expect(s.runRoleFn).toHaveBeenCalledTimes(3); // each went through the handler
-    expect(payloads[0]!.promptDrift).toMatchObject({ stale: ["generator"], conflict: [] });
+    expect(payloads[0]!.promptDrift).toMatchObject({ stale: ["evaluator"], conflict: [] });
     expect(payloads[0]!.promptDrift!.note).toContain("sparra prompts sync");
     expect("promptDrift" in payloads[1]!).toBe(false);
     expect("promptDrift" in payloads[2]!).toBe(false);
@@ -651,7 +677,7 @@ describe("run_role handler — stale-only promptDrift once per server instance",
     const s = instance(() => rows);
     for (let i = 0; i < 3; i++) expect((await s.call()).promptDrift).toMatchObject({ conflict: ["reviewer"] });
     rows = STALE; // conflict resolved, the stale note remains: the first stale-only result still gets it
-    expect((await s.call()).promptDrift).toMatchObject({ stale: ["generator"], conflict: [] });
+    expect((await s.call()).promptDrift).toMatchObject({ stale: ["evaluator"], conflict: [] });
     expect("promptDrift" in (await s.call())).toBe(false);
     rows = CONFLICT;
     expect((await s.call()).promptDrift).toMatchObject({ conflict: ["reviewer"] });
@@ -663,7 +689,7 @@ describe("run_role handler — stale-only promptDrift once per server instance",
     await a.call();
     expect("promptDrift" in (await a.call())).toBe(false);
     const b = instance(() => STALE);
-    expect((await b.call()).promptDrift).toMatchObject({ stale: ["generator"] });
+    expect((await b.call()).promptDrift).toMatchObject({ stale: ["evaluator"] });
     expect("promptDrift" in (await b.call())).toBe(false);
     for (const d of [a.dir, b.dir]) fs.rmSync(d, { recursive: true, force: true });
   });
@@ -679,7 +705,7 @@ describe("run_role handler — stale-only promptDrift once per server instance",
     };
     for (let i = 0; i < 2; i++) {
       const res = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, deps);
-      expect(JSON.parse(res.content[0]!.text).promptDrift).toMatchObject({ stale: ["generator"] });
+      expect(JSON.parse(res.content[0]!.text).promptDrift).toMatchObject({ stale: ["evaluator"] });
     }
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -771,6 +797,76 @@ describe("run_role addendum (fs-plumbing #13)", () => {
     expect(res.content[0]!.text).toMatch(/4096-byte cap/);
     expect(autoProbeFn).not.toHaveBeenCalled();
     expect(runRoleFn).not.toHaveBeenCalled();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// fl-signals T7: the staleness seam (fake HEAD/version/clock — no real git) and its envelope wiring.
+describe("staleServer — the running server vs its install checkout", () => {
+  const check = (head: () => string | null, version = () => "0.1.0", clock = { t: 0 }) =>
+    createStalenessCheck("0.1.0+aaa1111", { readHeadFn: head, readVersionFn: version, nowFn: () => clock.t });
+
+  it("A12/A13: stale on a moved HEAD or a bumped version; absent when equal, not git, or the running commit is unknown", () => {
+    expect(check(() => "bbb2222")()).toMatchObject({
+      running: "0.1.0+aaa1111",
+      installed: "0.1.0+bbb2222",
+      hint: expect.stringMatching(/restart the sparra-run MCP server/),
+    });
+    expect(check(() => "aaa1111", () => "0.2.0")()?.installed).toBe("0.2.0+aaa1111");
+    expect(check(() => "aaa1111")()).toBeUndefined();
+    expect(check(() => null)()).toBeUndefined();
+    expect(check(() => { throw new Error("not a git repo"); })()).toBeUndefined();
+    expect(createStalenessCheck("0.1.0", { readHeadFn: () => "bbb2222", readVersionFn: () => "0.1.0" })()).toBeUndefined();
+    // git's auto-abbrev growing a character is the SAME commit — not stale; a different commit is.
+    expect(check(() => "aaa11112")()).toBeUndefined();
+    expect(check(() => "aaa1112")()).toBeDefined();
+  });
+
+  it("A14: a HEAD change inside the TTL is not yet reflected; past the TTL it is", () => {
+    let head = "aaa1111";
+    const clock = { t: 0 };
+    const c = check(() => head, undefined, clock);
+    expect(c()).toBeUndefined();
+    head = "bbb2222";
+    clock.t = STALENESS_TTL_MS - 1;
+    expect(c()).toBeUndefined(); // cached read
+    clock.t = STALENESS_TTL_MS + 1;
+    expect(c()?.installed).toBe("0.1.0+bbb2222");
+  });
+
+  it("A12: run_role (JSON on 3 calls + isError text) and remove_unit_worktree (JSON + catch text) carry staleServer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-stale-"));
+    const ctx = { root: dir, paths: new Paths(dir), config: defaultConfig() } as unknown as Ctx;
+    const staleCheckFn = check(() => "bbb2222");
+    const deps = {
+      loadCtxFn: (async () => ctx) as never,
+      autoProbeFn: async () => {},
+      runRoleFn: (async () => baseResult({})) as never,
+      promptDriftFn: (async () => []) as never,
+      staleCheckFn,
+    };
+    for (let i = 0; i < 3; i++) {
+      const res = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, deps);
+      const p = JSON.parse(res.content[0]!.text);
+      expect(p.staleServer).toMatchObject({ running: "0.1.0+aaa1111", installed: "0.1.0+bbb2222" });
+      expect(p.staleServer.hint).toMatch(/restart the sparra-run MCP server/);
+    }
+    const throwingCtx = (async () => {
+      throw new Error("untrusted");
+    }) as never;
+    const bad = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, { ...deps, loadCtxFn: throwingCtx });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0]!.text).toMatch(/\nstaleServer: \{/);
+    for (const r of [{ ok: true }, { ok: false, reason: "dirty" }]) {
+      const rm = await handleRemoveUnitWorktree(dir, { name: "u1" }, { loadCtxFn: (async () => ctx) as never, removeFn: (async () => r) as never, staleCheckFn });
+      expect(rm.isError).toBe(!r.ok);
+      expect(JSON.parse(rm.content[0]!.text).staleServer.running).toBe("0.1.0+aaa1111");
+    }
+    const rmBad = await handleRemoveUnitWorktree(dir, { name: "u1" }, { loadCtxFn: throwingCtx, staleCheckFn });
+    expect(rmBad.isError).toBe(true);
+    expect(rmBad.content[0]!.text).toMatch(/^remove_unit_worktree failed: untrusted\nstaleServer: \{/);
+    const fresh = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, { ...deps, staleCheckFn: check(() => "aaa1111") });
+    expect(JSON.parse(fresh.content[0]!.text)).not.toHaveProperty("staleServer");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

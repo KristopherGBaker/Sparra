@@ -124,6 +124,26 @@ describe("computeVerifiedBaseline — base tree, not HEAD/WIP", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("fl-signals T3: the runner gets verifyTimeoutSeconds*1000 (900 → 900000; absent → 300000) and a timed-out run reads 'timed out after <N>s', not exit null", async () => {
+    for (const [secs, want] of [[900, 900_000], [undefined, 300_000]] as const) {
+      const { ctx, dir } = await makeCtx();
+      if (secs !== undefined) ctx.config.build.verifyTimeoutSeconds = secs;
+      else delete (ctx.config.build as { verifyTimeoutSeconds?: number }).verifyTimeoutSeconds;
+      const seen: (number | undefined)[] = [];
+      const deps = fakeDeps({
+        runCommandFn: async (_cmd, _cwd, _ap, timeoutMs) => {
+          seen.push(timeoutMs);
+          return { exitCode: null, combined: "partial", timedOut: true };
+        },
+      });
+      const manifest = await computeVerifiedBaseline(ctx, dir, "npm test", "HEAD~1", deps);
+      expect(seen).toEqual([want]);
+      expect(manifest).toContain(`timed out after ${want / 1000}s`);
+      expect(manifest).not.toContain("exit code: (null)");
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("output is bounded (large output is tail-capped)", async () => {
     const { ctx, dir } = await makeCtx();
     const longOutput = "x".repeat(20_000);

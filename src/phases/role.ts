@@ -4,7 +4,7 @@ import { runRole, validateEvalProvenance, validateBaselineCommand, validateEvalu
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
-import { promptDrift, summarizePromptDrift } from "../prompts.ts";
+import { buildPromptDriftNote } from "../prompts.ts";
 import { banner, detail, err, info, ok, warn } from "../util/log.ts";
 
 const VALID_KINDS: RoleKind[] = ["generator", "contract-generator", "contract-evaluator", "evaluator", "reviewer"];
@@ -35,11 +35,8 @@ export async function cmdRoleRun(
   try {
     res = await runRoleCommand(ctx, flags, runRoleFn, autoProbe);
     if (json && res) {
-      const summary = summarizePromptDrift(await promptDrift(ctx.paths));
-      const drift =
-        summary.actionable && summary.line
-          ? { stale: summary.stale, conflict: summary.conflict, note: summary.line }
-          : null;
+      // Same builder as the MCP handler (CODEBASE_MAP §7): the two `promptDrift` notes can't drift.
+      const drift = await buildPromptDriftNote(ctx.paths);
       jsonPayload = payloadBuilder(res, ctx.config.rubric.passThreshold, drift);
     }
   } finally {

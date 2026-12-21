@@ -67,6 +67,7 @@ export const PARENT_SAFE_FIELDS = [
   "caveats",
   "unitWorktree",
   "runnerVersion",
+  "staleServer",
   "promptDrift",
   "errors",
   "tokens",

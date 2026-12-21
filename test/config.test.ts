@@ -331,3 +331,13 @@ describe("run-level budget knobs (maxBudgetUsdPerRun / maxWallClockMinutesPer{It
     expect(merged.build.maxWallClockMinutesPerItem).toBe(0);
   });
 });
+
+describe("build.verifyTimeoutSeconds (fl-signals T3)", () => {
+  it("defaults to 300, accepts a positive integer, and rejects anything else naming the key", () => {
+    expect(configFromParsed({}, "/p/config.yaml").build.verifyTimeoutSeconds).toBe(300);
+    expect(configFromParsed({ build: { verifyTimeoutSeconds: 900 } }, "/p/config.yaml").build.verifyTimeoutSeconds).toBe(900);
+    for (const bad of [0, -5, 1.5, "300", null]) {
+      expect(() => configFromParsed({ build: { verifyTimeoutSeconds: bad } }, "/p/config.yaml")).toThrow(/build\.verifyTimeoutSeconds/);
+    }
+  });
+});

@@ -18,7 +18,7 @@ vi.mock("@openai/codex-sdk", () => ({
     }
   },
 }));
-import { consumeQuery, limitFromErrors as claudeLimit } from "../src/sdk/backends/claude.ts";
+import { consumeQuery, limitFromErrors as claudeLimit, limitFromResultText } from "../src/sdk/backends/claude.ts";
 import { TraceWriter } from "../src/sdk/trace.ts";
 import "../src/sdk/session.ts"; // side-effect: registers the claude + codex backends
 
@@ -572,5 +572,95 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
     expect(r.subtype).toBe("success");
     expect(r.resultText).toBe("all done");
     expect(r.sessionId).toBe("sess-J");
+  });
+});
+
+// fl-signals T4: a session STOPPED by a usage/rate limit that still ends on a `success` result.
+describe("consumeQuery — completed-session usage/rate limit → ok:false + limitHit", () => {
+  const stream = (msgs: any[]): AsyncIterable<any> => ({
+    async *[Symbol.asyncIterator]() {
+      for (const m of msgs) yield m;
+    },
+  });
+  const ctxWithEvents = () => {
+    const events: any[] = [];
+    const file = path.join(os.tmpdir(), `sparra-limit-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
+    const req = { role: "generator", prompt: "p", systemPrompt: "s", model: "m", cwd: "/tmp", traceDir: os.tmpdir(), traceSeq: 1, onEvent: (e: any) => events.push(e) } as AgentRequest;
+    const result: AgentResult = { ok: false, subtype: "unknown", resultText: "", sessionId: "", costUsd: 0, tokens: 0, numTurns: 0, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+    return { events, ctx: { result, trace: new TraceWriter(file, "# t\n"), req, echo: false } };
+  };
+  const assistant = (text: string) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const rle = (info: any) => ({ type: "rate_limit_event", rate_limit_info: info });
+  const success = (result: string, extra: any = {}) => ({ type: "result", subtype: "success", result, num_turns: 4, total_cost_usd: 0, session_id: "s", ...extra });
+  const run = async (msgs: any[]) => {
+    const { events, ctx } = ctxWithEvents();
+    const r = await consumeQuery(stream(msgs), ctx);
+    return { r, resultEvent: events.find((e) => e.kind === "result") };
+  };
+
+  it("A7 a rejected rate_limit_event with no later turn → ok:false, usage limitHit with resetAt", async () => {
+    const { r, resultEvent } = await run([assistant("partial report"), rle({ status: "rejected", rateLimitType: "five_hour", resetsAt: 1766300000 }), success("partial report")]);
+    expect(r.ok).toBe(false);
+    expect(r.limitHit?.kind).toBe("usage");
+    expect(r.limitHit?.resetAt).toBe(1766300000000);
+    expect(r.errors.length).toBeGreaterThan(0);
+    expect(resultEvent.ok).toBe(false);
+  });
+
+  it("A8 recovery: a later assistant turn or a later allowed event clears the pending limit", async () => {
+    const rejected = rle({ status: "rejected", rateLimitType: "five_hour", resetsAt: 1766300000 });
+    for (const msgs of [
+      [rejected, assistant("resumed and finished"), success("finished report")],
+      [rejected, rle({ status: "allowed" }), success("finished report")],
+      [rejected, rle({ status: "allowed_warning" }), success("finished report")],
+    ]) {
+      const { r } = await run(msgs);
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+    }
+  });
+
+  it("A9 a success whose WHOLE text is a known limit notice → ok:false, usage limitHit (epoch form → resetAt)", async () => {
+    for (const text of [
+      "Claude AI usage limit reached|1766300000",
+      "You've hit your limit · resets 3pm (America/Los_Angeles)",
+      "5-hour limit reached ∙ resets 3pm",
+      "Weekly limit reached ∙ resets Mon 9am",
+      "Session limit reached ∙ resets 3pm",
+    ]) {
+      const { r } = await run([success(text)]);
+      expect(r.ok, text).toBe(false);
+      expect(r.limitHit?.kind, text).toBe("usage");
+    }
+    expect(limitFromResultText("Claude AI usage limit reached|1766300000")?.resetAt).toBe(1766300000000);
+  });
+
+  it("A9b success + is_error:true → ok:false with limitHit (429 status, or the limit text); onEvent ok:false", async () => {
+    const a = await run([success("API Error: 429 too many requests", { is_error: true, api_error_status: 429 })]);
+    expect(a.r.ok).toBe(false);
+    expect(a.r.limitHit).toBeDefined();
+    expect(a.resultEvent.ok).toBe(false);
+    const b = await run([success("You've hit your limit · resets 3pm", { is_error: true })]);
+    expect(b.r.ok).toBe(false);
+    expect(b.r.limitHit?.kind).toBe("usage");
+    expect(b.r.errors).toContain("You've hit your limit · resets 3pm");
+    expect(b.resultEvent.ok).toBe(false);
+  });
+
+  it("A10 negatives: prose mentioning a limit stays ok:true with no limitHit", async () => {
+    for (const text of [
+      "## Report\nFixed the bug where the usage limit reached message was shown.\nAlso handled the rate limit retry.",
+      "User saw: You've hit your limit · resets 3pm — fixed",
+      "You've hit your limit · resets 3pm\nThen I fixed the banner that renders it.",
+      "Weekly limit reached is now rendered in the banner",
+      "Weekly limit reached - resets now persist across restarts",
+      "Claude AI usage limit reached|1766300000 is the string we now parse",
+      "> You've hit your limit · resets 3pm",
+    ]) {
+      const { r, resultEvent } = await run([success(text)]);
+      expect(r.ok, text).toBe(true);
+      expect(r.limitHit, text).toBeUndefined();
+      expect(resultEvent.ok).toBe(true);
+    }
   });
 });
