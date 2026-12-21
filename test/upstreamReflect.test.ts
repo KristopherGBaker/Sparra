@@ -378,7 +378,13 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // failure in an untouched test with no passing baseline as a pre-existing finding (probe kept);
     // contract-generator, contract-evaluator, reviewer and evaluator gained "one command per Bash
     // call". Five existing prompts edited; no new prompt.
-    expect(h.digest("hex")).toBe("0c6caa10b4f708bafc11efa7d64f7b08ad0530ae28a449db17ad73a261266234");
+    // Regenerated 2026-12-21 (fv-prompts Silverpoint #3/#5): contract-evaluator's batching line now
+    // orders the FIRST critique scope/fidelity before mechanics (mechanics capped at 5) and makes a
+    // NEW re-critique item on round-1 text say why it was missed; its SATISFIABILITY rejects grading a
+    // gitignored `.sparra/` file; contract-generator's JUDGE-RUNNABLE FORM bans such a graded artifact
+    // (report inlined, red-run output in the report or a tracked test); the evaluator's PROCESS step 2
+    // judges an inlined report's `.sparra/` paths from the report. Three existing prompts edited; no new prompt.
+    expect(h.digest("hex")).toBe("134a20cfd6fd987095f0aeebff94608065caaf17b301145b636df824a41c0566");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

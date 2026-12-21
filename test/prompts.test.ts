@@ -898,6 +898,76 @@ describe("fl-prompts — Touchstone/Silverpoint field findings (T2 verify form, 
   });
 });
 
+describe("fv-prompts — Silverpoint #3 critique order + #5 the graded tree excludes .sparra/", () => {
+  const cg = DEFAULT_PROMPTS["contract-generator"]!;
+  const ce = DEFAULT_PROMPTS["contract-evaluator"]!;
+  const ev = DEFAULT_PROMPTS.evaluator!;
+  const once = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
+  const lineWith = (s: string, needle: string) => s.split("\n").find((l) => l.includes(needle)) ?? "";
+  /** A `- LABEL` bullet's text, up to the next top-level `- X` bullet. */
+  const section = (s: string, label: string) => {
+    const start = s.indexOf(`- ${label}`);
+    const next = s.slice(start + 2).search(/\n- [A-Z]/);
+    return next < 0 ? s.slice(start) : s.slice(start, start + 2 + next);
+  };
+
+  it("#3 contract-evaluator: the FIRST critique lists scope/fidelity before mechanics, mechanics capped — once, on the batching line", () => {
+    const re = /check scope and fidelity before mechanics: list contradictions with the brief, surfaces the change reaches that the contract misses, and missing selector\/edge cases first, then mechanical items \(command form, shell portability\) after them, at most 5, merging similar ones/;
+    expect(once(ce, re)).toBe(1);
+    const batchLine = lineWith(ce, "Batch ALL blocking issues into your FIRST critique");
+    expect(batchLine).toMatch(re);
+    // The ordering sits after the batch rule and before the RE-CRITIQUE clause on the same line.
+    expect(batchLine.indexOf("Batch ALL blocking")).toBeLessThan(batchLine.search(re));
+    expect(batchLine.search(re)).toBeLessThan(batchLine.indexOf("RE-CRITIQUE round"));
+  });
+
+  it("#3 contract-evaluator: a NEW re-critique item about text unchanged since round 1 says why it was missed — once, in the RE-CRITIQUE clause", () => {
+    const re = /a NEW item about text unchanged since round 1 must say why it was missed/;
+    expect(once(ce, re)).toBe(1);
+    const batchLine = lineWith(ce, "Batch ALL blocking issues into your FIRST critique");
+    expect(batchLine.search(re)).toBeGreaterThan(batchLine.indexOf("RE-CRITIQUE round"));
+    expect(batchLine).toContain("raise nothing new outside the changed text unless correctness-critical");
+  });
+
+  it("#5 contract-evaluator: SATISFIABILITY rejects a contract that grades a gitignored .sparra/ file — once", () => {
+    const re = /REJECT a contract that grades a gitignored `\.sparra\/` file/;
+    expect(once(ce, re)).toBe(1);
+    expect(section(ce, "SATISFIABILITY:")).toMatch(re);
+    expect(ce).not.toMatch(/holdout/i); // E1 still holds
+  });
+
+  it("#5 contract-generator: never make a gitignored .sparra/ file a graded artifact; report inlined, red-run output in report/tracked test — once, in JUDGE-RUNNABLE FORM", () => {
+    const re = /Never make a gitignored `\.sparra\/` file \(reports, red-run logs\) a graded artifact/;
+    expect(once(cg, re)).toBe(1);
+    const bullet = lineWith(cg, "- JUDGE-RUNNABLE FORM:");
+    expect(bullet).toMatch(re);
+    expect(bullet).toContain("the generator's report reaches the judge inlined (a `reportPath` / the loop default)");
+    expect(bullet).toContain("red-run output belongs in the report or in a tracked test");
+  });
+
+  it("#5 evaluator: an inlined report's .sparra/ paths are outside the graded tree, judged from the report — once, in PROCESS step 2", () => {
+    const re = /When a generator report is inlined, the `\.sparra\/` paths it names are outside the graded tree/;
+    expect(once(ev, re)).toBe(1);
+    const step2 = lineWith(ev, "2. Mark EVERY assertion PASS/FAIL");
+    expect(step2).toMatch(re);
+    expect(step2).toContain("judge them from the inlined report, never fail an assertion only because a `.sparra/` file is absent from the snapshot");
+  });
+
+  it("docs/build-loop.md documents the critique order and the not-graded .sparra/ rule, once each, beside the Delta-critique bullet", () => {
+    const doc = fs.readFileSync(path.join(process.cwd(), "docs/build-loop.md"), "utf8");
+    const order = /\*\*Critique order\.\*\*[^\n]*scope and fidelity before mechanics[^\n]*capped at 5[^\n]*why it was missed/;
+    const graded = /\*\*Gitignored `\.sparra\/` files are not graded\.\*\*[^\n]*judged inlined/;
+    expect(once(doc, order)).toBe(1);
+    expect(once(doc, graded)).toBe(1);
+    expect(once(doc, /why it was missed/i)).toBe(1);
+    expect(once(doc, /not graded/i)).toBe(1);
+    const lines = doc.split("\n");
+    const delta = lines.findIndex((l) => l.includes("**Delta-critique protocol on re-critique rounds.**"));
+    expect(lines[delta + 1]).toMatch(order);
+    expect(lines[delta + 2]).toMatch(graded);
+  });
+});
+
 // fl-signals S2 A19: the per-stale-role "what changed" is built ONCE (buildPromptDriftNote) and the
 // MCP envelope, `role run --json` and `sparra prompts status` all show the same summary.
 describe("promptDrift.changes — one shared builder across MCP, CLI --json and prompts status (A19)", () => {
