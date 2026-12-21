@@ -361,7 +361,14 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // Regenerated 2026-12-16 (em-mode): the EVALUATOR prompt's PROCESS step 1 gained the
     // `{{EVALUATOR_MODE}}` placeholder (filled "" in `exercise` mode, so the rendered exercise prompt is
     // byte-identical). One existing prompt edited; no new prompt.
-    expect(h.digest("hex")).toBe("867d9fe04f525e17726c56affb8e1a216aa684cfc82a20b56ed634932867fef0");
+    // Regenerated 2026-12-21 (fs-prompts field-use fixes): contract-generator's JUDGE-RUNNABLE FORM
+    // bullet gained the judge-may-not-write-source/test rule (integrity guard; route checks through
+    // existing tests/gates/generator tests/source; scratch probe only under a gitignored path);
+    // contract-evaluator gained a SATISFIABILITY rejection of judge-write verification and a VERIFY
+    // clause for a gate its own sandbox can't run; reviewer gained the security `precondition` enum,
+    // the advisory-unless-escalates severity rule and the optional JSON key. Three existing prompts
+    // edited; no new prompt.
+    expect(h.digest("hex")).toBe("0728971db83b27cb9b2086c254d14883d49ae92b7bba01c0ccaeae76a6497239");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

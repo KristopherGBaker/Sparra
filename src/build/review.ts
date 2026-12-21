@@ -21,6 +21,8 @@ export interface Finding {
   issue: string;
   why: string;
   fix?: string;
+  /** Security findings: what an attacker needs first (`none` / `authenticated` / `local access` / `operator config`). */
+  precondition?: string;
 }
 
 export interface ReviewOutput {
@@ -44,7 +46,15 @@ function enforced(f: Finding, blockOn: Ctx["config"]["review"]["blockOn"]): bool
 
 function oneLine(f: Finding): string {
   const loc = f.line ? `${f.file}:${f.line}` : f.file;
-  return `${loc} — ${f.issue}${f.fix ? ` → ${f.fix}` : ""}`;
+  const pre = f.precondition ? ` (precondition: ${f.precondition})` : "";
+  return `${loc} — ${f.issue}${pre}${f.fix ? ` → ${f.fix}` : ""}`;
+}
+
+/** Keep `precondition` only as a trimmed non-empty string — older outputs and other backends omit or garble it. */
+function normalizePrecondition(f: Finding): Finding {
+  const { precondition, ...rest } = f;
+  const p = typeof precondition === "string" ? precondition.trim() : "";
+  return p ? { ...rest, precondition: p } : rest;
 }
 
 /**
@@ -116,7 +126,7 @@ ${conventions}Review for substance per your instructions and emit the JSON findi
     (v) => v && typeof v === "object" && "findings" in v
   );
   const findings: Finding[] = Array.isArray(parsed?.findings)
-    ? parsed!.findings.filter((f) => f && typeof f === "object" && f.issue)
+    ? parsed!.findings.filter((f) => f && typeof f === "object" && f.issue).map(normalizePrecondition)
     : [];
 
   const blockOn = ctx.config.review.blockOn;

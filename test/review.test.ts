@@ -80,3 +80,69 @@ describe("reviewItem", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("reviewItem — security precondition (fs-prompts)", () => {
+  const withPre = (pre: unknown) =>
+    '```json\n{"findings":[' +
+    JSON.stringify({ severity: "advisory", file: "Server.swift", line: 9, issue: "token-gated admin route", why: "needs bearer", precondition: pre }) +
+    "," +
+    '{"severity":"blocking","file":"App.swift","line":5,"issue":"committed API key","why":"secret leak"}' +
+    '],"summary":"s"}\n```';
+
+  it("carries a string precondition into findings, the rendered line and the review file", async () => {
+    const { r, ctx, dir } = await review("high", withPre("authenticated"));
+    expect(r.findings).toHaveLength(2);
+    expect(r.findings[0]!.precondition).toBe("authenticated");
+    expect(r.findings[1]!.precondition).toBeUndefined();
+    expect(r.advisory).toHaveLength(1);
+    expect(r.advisory[0]).toContain("precondition: authenticated");
+    expect(r.blocking).toHaveLength(1);
+    expect(r.blocking[0]).not.toMatch(/precondition/);
+    const file = fs.readFileSync(ctx.paths.reviewFile("item-001", 1), "utf8");
+    expect(file).toMatch(/## Advisory\n- Server\.swift:9 — token-gated admin route \(precondition: authenticated\)/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("blockOn=all renders the precondition on the blocking line the generator feedback is built from", async () => {
+    const { r, dir } = await review("all", withPre("operator config"));
+    expect(r.blocking).toHaveLength(2);
+    expect(r.blocking[0]).toContain("precondition: operator config");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("trims a padded precondition", async () => {
+    const { r, dir } = await review("high", withPre("  local access  "));
+    expect(r.findings[0]!.precondition).toBe("local access");
+    expect(r.advisory[0]).toContain("(precondition: local access)");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const junk of [42, "", "   ", null, { kind: "none" }]) {
+    it(`strips a junk precondition (${JSON.stringify(junk)}) without dropping the finding`, async () => {
+      const { r, ctx, dir } = await review("high", withPre(junk));
+      expect(r.findings).toHaveLength(2);
+      expect(r.findings[0]!.precondition).toBeUndefined();
+      expect("precondition" in r.findings[0]!).toBe(false);
+      expect(r.advisory).toHaveLength(1);
+      expect(r.blocking).toHaveLength(1);
+      expect(r.advisory[0]).not.toMatch(/precondition/);
+      expect(fs.readFileSync(ctx.paths.reviewFile("item-001", 1), "utf8").split("<details>")[0]).not.toMatch(/precondition/);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("findings without precondition (the legacy shape) render unchanged under every blockOn", async () => {
+    const expected = { high: [1, 1], all: [2, 0], none: [0, 2] } as const;
+    for (const blockOn of ["high", "all", "none"] as const) {
+      const { r, dir } = await review(blockOn);
+      expect(r.findings.every((f) => f.precondition === undefined)).toBe(true);
+      expect([r.blocking.length, r.advisory.length]).toEqual(expected[blockOn]);
+      for (const line of [...r.blocking, ...r.advisory]) expect(line).not.toMatch(/precondition/);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const { r, dir } = await review("high");
+    expect(r.blocking[0]).toBe("App.swift:5 — committed API key → move to Keychain");
+    expect(r.advisory[0]).toBe("View.swift — duplicated layout");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
