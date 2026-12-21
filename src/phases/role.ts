@@ -1,6 +1,6 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
 import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
-import { runRole, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, validateEvalProvenance, validateBaselineCommand, validateEvaluatorMode, validateReportPath, validateAddendum, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
@@ -90,6 +90,10 @@ async function runRoleCommand(
   // The auto-persisted redacted verdict (evaluator) — surfaced separately from a caller `--out`.
   if (res.verdictPath) detail(`verdict persisted: ${res.verdictPath}`);
   if (res.outPath) detail(`wrote: ${res.outPath}`);
+  if (res.critiquePath) detail(`critique persisted: ${res.critiquePath}`);
+  if (res.reviewPath) detail(`review persisted: ${res.reviewPath}`);
+  if (res.generatorReportPath) detail(`generator report persisted: ${res.generatorReportPath}`);
+  if (res.reportPathSource) detail(`generator report source: ${res.reportPathSource}`);
   if (res.errors.length) warn(`errors: ${res.errors.join("; ")}`);
   // Not-a-fail signals — the same names/meanings as the MCP payload, so a scripted conductor
   // reading CLI output gets the identical resume-or-accept guidance.
@@ -179,6 +183,7 @@ export function validateRoleRunFlags(
   validateReportPath(req);
   validateEvaluatorMode(req);
   validateLoopRef(req.loop);
+  validateAddendum(req);
   return req;
 }
 
@@ -240,6 +245,8 @@ export function roleRequestFromFlags(
     // `--report <path>` (evaluator only) → the generator's report file; the runner reads, holdout-
     // scrubs, and inlines it under a generator-report label. A string only; a bare/absent flag is dropped.
     reportPath: typeof flags.report === "string" ? (flags.report as string) : undefined,
+    // `--addendum <text>` → a one-off conductor note appended to the brief (any role). A string only.
+    ...(typeof flags.addendum === "string" ? { addendum: flags.addendum as string } : {}),
     holdoutPath: typeof flags.holdout === "string" ? (flags.holdout as string) : undefined,
     out: typeof flags.out === "string" ? (flags.out as string) : undefined,
     backend: typeof flags.backend === "string" ? (flags.backend as string) : undefined,

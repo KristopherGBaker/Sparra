@@ -83,6 +83,10 @@ From the project root (the dir you ran `sparra` in):
    Autonomous build verdicts live in a **run-scoped** subdir (so runs reusing item ids never
    collide); interactive/loop evaluator role-runs auto-persist a redacted verdict to
    **`.sparra/verdicts/role-run-evaluator-<stamp>.verdict.md`** even with no `out` given.
+   The other role-runs leave theirs too: contract critiques in `.sparra/critiques/`, reviewer
+   findings in **`.sparra/reviews/role-run-reviewer-<stamp>.review.md`** (`reviewPath`), and each
+   generator's final report in **`.sparra/gen-reports/`** (`generatorReportPath`; a loop evaluator
+   with no `reportPath` grades against the unit's newest — check `reportPathSource`).
 
    **`.sparra/evidence/<run>/<id>.r<n>.evidence.json`** / **`.sparra/evidence/role-run-evaluator-<stamp>.evidence.json`**
    — the **harness evidence bundle**, present when the evaluator ran in `evidence` mode

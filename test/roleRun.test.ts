@@ -26,6 +26,9 @@ import { spawnSync } from "node:child_process";
 import { addWipWorktree } from "../src/util/git.ts";
 import { makeSubmoduleFixture, isolatedGitEnv, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 import { Paths } from "../src/paths.ts";
+import { cmdRoleRun } from "../src/phases/role.ts";
+import { loopLedgerPath, parseLoopLedger } from "../src/loopLedger.ts";
+import { createHash } from "node:crypto";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
@@ -5273,5 +5276,307 @@ describe("runRole — integrity messages with submodule entries (injected seams)
       fs.rmSync(worktree, { recursive: true, force: true });
       fs.rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+// ── Unit fs-plumbing (field feedback #8, #9, #11/#12, #13): role-run outputs a conductor can rely on. ──
+
+/** `sparra role run … --json` through the real CLI path with a fake session; returns the envelope. */
+async function cliJson(ctx: Ctx, flags: Record<string, string | boolean | string[]>, runSessionFn: RecorderFn): Promise<any> {
+  let stdout = "";
+  const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+    stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+    return true;
+  });
+  try {
+    await cmdRoleRun(ctx, { ...flags, json: true }, (req) => runRole({ ...req, runSessionFn }), async () => {});
+  } finally {
+    spy.mockRestore();
+  }
+  return JSON.parse(stdout);
+}
+type RecorderFn = ReturnType<typeof recorder>["fn"];
+
+function writeLedger(root: string, loopId: string, records: object[]): void {
+  const file = loopLedgerPath(root, loopId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+}
+const genRecord = (unit: string, generatorReportPath: string) => ({ v: 1, at: "2026-12-21T00:00:00.000Z", loop: "L1", unit, role: "generator", backend: "claude", model: "m", sessionId: "s", ok: true, costUsd: 0, generatorReportPath });
+
+describe("runRole — #8 a contract-generator's self-agreement marker is stripped", () => {
+  const BODY = "# Contract — U\n\n## Assertions\n1. The export works.\n2. The import works.";
+
+  for (const marker of ["CONTRACT: AGREED", "**CONTRACT: AGREED WITH CAVEATS**"]) {
+    it(`strips a trailing ${marker} and reports it (result, payload, --json)`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      const contractPath = path.join(dir, "c.md");
+      const res = await runRole({ ctx, roleKind: "contract-generator", brief: "draft", contractPath, runSessionFn: recorder(`${BODY}\n\n${marker}\n`).fn });
+      expect(fs.readFileSync(contractPath, "utf8")).toBe(`${BODY}\n`);
+      expect(res.selfAgreementStripped).toBe(true);
+      expect(res.errors.filter((e) => e.includes("self-applied agreement marker"))).toHaveLength(1);
+      expect(buildRunRolePayload(res, 75).selfAgreementStripped).toBe(true);
+      const json = await cliJson(ctx, { kind: "contract-generator", "brief-text": "draft", contract: contractPath }, recorder(`${BODY}\n\n${marker}`).fn);
+      expect(json.selfAgreementStripped).toBe(true);
+      expect(fs.readFileSync(contractPath, "utf8")).toBe(`${BODY}\n`);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("leaves a marker quoted mid-contract byte-identical and reports nothing", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contractPath = path.join(dir, "c.md");
+    const quoted = `# Contract — U\n\n## Assertions\n1. A critique ending\nCONTRACT: AGREED\n   is parsed as agreed.\n2. The judge's flag is set.`;
+    const res = await runRole({ ctx, roleKind: "contract-generator", brief: "draft", contractPath, runSessionFn: recorder(quoted).fn });
+    expect(fs.readFileSync(contractPath, "utf8")).toBe(`${quoted}\n`);
+    expect(res.selfAgreementStripped).toBeUndefined();
+    expect(buildRunRolePayload(res, 75)).not.toHaveProperty("selfAgreementStripped");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — #9 reviewer findings are persisted", () => {
+  it("writes .sparra/reviews/role-run-reviewer-*.review.md and returns reviewPath (result, payload, --json)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const res = await runRole({ ctx, roleKind: "reviewer", brief: "review", runSessionFn: recorder("FINDING-ONE: null deref in parse()").fn });
+    expect(res.reviewPath).toMatch(/[/\\]\.sparra[/\\]reviews[/\\]role-run-reviewer-[^/\\]+\.review\.md$/);
+    expect(fs.readFileSync(res.reviewPath!, "utf8")).toContain("FINDING-ONE: null deref in parse()");
+    expect(buildRunRolePayload(res, 75).reviewPath).toBe(res.reviewPath);
+    const json = await cliJson(ctx, { kind: "reviewer", "brief-text": "review" }, recorder("FINDING-TWO").fn);
+    expect(json.reviewPath).toMatch(/role-run-reviewer-.*\.review\.md$/);
+    expect(json.reviewPath).not.toBe(res.reviewPath);
+    expect(fs.readFileSync(json.reviewPath, "utf8")).toContain("FINDING-TWO");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("redacts a holdout line from the persisted review; empty output → no reviewPath", async () => {
+    const { ctx, dir } = await makeCtx();
+    const res = await runRole({ ctx, roleKind: "reviewer", brief: "review", runSessionFn: recorder(`Finding: ${HOLDOUT_LINE}`).fn });
+    const text = fs.readFileSync(res.reviewPath!, "utf8");
+    expect(text).not.toContain(HOLDOUT_LINE);
+    expect(text).toContain("[redacted: holdout]");
+    const empty = await runRole({ ctx, roleKind: "reviewer", brief: "review", runSessionFn: recorder("").fn });
+    expect(empty.reviewPath).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — #11 generator reports are persisted and reach a loop evaluator", () => {
+  it("persists the report → generatorReportPath (result, payload, --json); never sets reportPath", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const req = { ctx, roleKind: "generator" as const, brief: "build", runSessionFn: recorder("REPORT-SENTINEL-77: implemented X").fn };
+    const res = await runRole(req);
+    expect(res.generatorReportPath).toMatch(/[/\\]\.sparra[/\\]gen-reports[/\\][^/\\]+$/);
+    expect(fs.readFileSync(res.generatorReportPath!, "utf8")).toContain("REPORT-SENTINEL-77");
+    expect((req as { reportPath?: string }).reportPath).toBeUndefined();
+    expect(buildRunRolePayload(res, 75).generatorReportPath).toBe(res.generatorReportPath);
+    const json = await cliJson(ctx, { kind: "generator", "brief-text": "build" }, recorder("REPORT-CLI").fn);
+    expect(fs.readFileSync(json.generatorReportPath, "utf8")).toContain("REPORT-CLI");
+    expect(json).not.toHaveProperty("reportPath");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("empty or whitespace-only output → no generatorReportPath and no file", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    for (const out of ["", "   \n\t "]) {
+      const res = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: recorder(out).fn });
+      expect(res.generatorReportPath).toBeUndefined();
+    }
+    expect(fs.readdirSync(ctx.paths.generatorReports)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a loop generator's ledger line carries the absolute generatorReportPath, never the report text", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const res = await runRole({ ctx, roleKind: "generator", brief: "build", loop: { id: "L1", unit: "U" }, runSessionFn: recorder("LEDGER-REPORT-TEXT-91").fn });
+    const raw = fs.readFileSync(loopLedgerPath(dir, "L1"), "utf8");
+    const [rec] = parseLoopLedger(raw)!;
+    expect(rec!.generatorReportPath).toBe(path.resolve(res.generatorReportPath!));
+    expect(path.isAbsolute(rec!.generatorReportPath!)).toBe(true);
+    expect(raw).not.toContain("LEDGER-REPORT-TEXT-91");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function ledgerFixture() {
+    const { ctx, dir } = await makeCtx();
+    const file = (name: string, text: string) => {
+      const p = path.join(dir, name);
+      fs.writeFileSync(p, text);
+      return p;
+    };
+    const uOlder = file("u-older.md", "U-OLDER-REPORT");
+    const uNewer = file("u-newer.md", "U-NEWER-REPORT");
+    const vNewest = file("v-newest.md", "V-NEWEST-REPORT");
+    writeLedger(dir, "L1", [
+      genRecord("U", uOlder),
+      genRecord("U", uNewer),
+      genRecord("V", vNewest),
+      { v: 1, at: "2026-12-21T00:00:01.000Z", loop: "L1", unit: "U", role: "evaluator", backend: "codex", model: "m", sessionId: "e", ok: false, costUsd: 0, verdictPath: "/x.verdict.md" },
+    ]);
+    return { ctx, dir, uNewer, file };
+  }
+
+  it("an in-loop evaluator with no reportPath grades against the unit's NEWEST ledger report (result, payload, --json)", async () => {
+    const { ctx, dir } = await ledgerFixture();
+    const rec = recorder();
+    const res = await runRole({ ctx, roleKind: "evaluator", brief: "grade", loop: { id: "L1", unit: "U" }, runSessionFn: rec.fn });
+    const prompt = rec.calls[0]!.prompt;
+    expect(prompt).toContain("--- Generator report ---\nU-NEWER-REPORT");
+    expect(prompt).not.toContain("U-OLDER-REPORT");
+    expect(prompt).not.toContain("V-NEWEST-REPORT");
+    expect(res.reportPathSource).toBe("loop-ledger");
+    expect(buildRunRolePayload(res, 75).reportPathSource).toBe("loop-ledger");
+    const cli = recorder();
+    const json = await cliJson(ctx, { kind: "evaluator", loop: "L1", "loop-unit": "U" }, cli.fn);
+    expect(json.reportPathSource).toBe("loop-ledger");
+    expect(cli.calls[0]!.prompt).toContain("U-NEWER-REPORT");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an explicit reportPath wins (no ledger text); an explicit MISSING path fails before launch with no fallback", async () => {
+    const { ctx, dir, file } = await ledgerFixture();
+    const explicit = file("explicit.md", "EXPLICIT-FOURTH-REPORT");
+    const rec = recorder();
+    const res = await runRole({ ctx, roleKind: "evaluator", brief: "grade", reportPath: explicit, loop: { id: "L1", unit: "U" }, runSessionFn: rec.fn });
+    const prompt = rec.calls[0]!.prompt;
+    expect(prompt).toContain("EXPLICIT-FOURTH-REPORT");
+    for (const t of ["U-NEWER-REPORT", "U-OLDER-REPORT", "V-NEWEST-REPORT"]) expect(prompt).not.toContain(t);
+    expect(res.reportPathSource).toBe("explicit");
+
+    const missing = recorder();
+    await expect(
+      runRole({ ctx, roleKind: "evaluator", brief: "grade", reportPath: path.join(dir, "gone.md"), loop: { id: "L1", unit: "U" }, runSessionFn: missing.fn })
+    ).rejects.toThrow(/generator-report path not found/);
+    expect(missing.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a deleted newest report → no default (no older fallback); non-evaluators are never defaulted", async () => {
+    const { ctx, dir, uNewer } = await ledgerFixture();
+    fs.rmSync(uNewer);
+    const rec = recorder();
+    const res = await runRole({ ctx, roleKind: "evaluator", brief: "grade", loop: { id: "L1", unit: "U" }, runSessionFn: rec.fn });
+    expect(rec.calls[0]!.prompt).not.toContain("--- Generator report ---");
+    expect(rec.calls[0]!.prompt).not.toContain("U-OLDER-REPORT");
+    expect(res.reportPathSource).toBeUndefined();
+
+    // A non-evaluator in the loop of a unit WITH a live report (V): no block, no source, no error.
+    const rev = recorder("looks fine");
+    const g = await runRole({ ctx, roleKind: "reviewer", brief: "review", loop: { id: "L1", unit: "V" }, runSessionFn: rev.fn });
+    expect(rev.calls[0]!.prompt).not.toContain("--- Generator report ---");
+    expect(rev.calls[0]!.prompt).not.toContain("V-NEWEST-REPORT");
+    expect(g.reportPathSource).toBeUndefined();
+    expect(g.errors).toEqual([]);
+    const rejected = recorder();
+    await expect(runRole({ ctx, roleKind: "reviewer", brief: "r", reportPath: path.join(dir, "v-newest.md"), runSessionFn: rejected.fn })).rejects.toThrow(/evaluator run only/);
+    expect(rejected.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a defaulted report quoting holdout is scrubbed in the evaluator prompt", async () => {
+    const { ctx, dir } = await makeCtx();
+    const report = path.join(dir, "r.md");
+    fs.writeFileSync(report, `DEFAULTED-REPORT\nClaim: ${HOLDOUT_LINE}\n`);
+    writeLedger(dir, "L1", [genRecord("U", report)]);
+    const rec = recorder();
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", loop: { id: "L1", unit: "U" }, runSessionFn: rec.fn });
+    const block = (rec.calls[0]!.prompt.split("--- Generator report ---")[1] ?? "").split("HOLDOUT ACCEPTANCE CHECKS")[0]!;
+    expect(block).toContain("DEFAULTED-REPORT");
+    expect(block).not.toContain(HOLDOUT_LINE);
+    expect(block).toContain("[redacted: holdout]");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — #13 conductor addendum", () => {
+  const HEADING = "CONDUCTOR ADDENDUM (this run only):";
+  const cases: { roleKind: RoleKind; extra?: object }[] = [
+    { roleKind: "generator" },
+    { roleKind: "contract-generator" },
+    { roleKind: "contract-evaluator", extra: { contract: "- a thing" } },
+    { roleKind: "reviewer" },
+    { roleKind: "evaluator" },
+  ];
+
+  for (const c of cases) {
+    it(`${c.roleKind}: appends the addendum after the brief under its heading`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      const rec = recorder();
+      await runRole({ ctx, roleKind: c.roleKind, brief: "BRIEF-BODY-SENTINEL", addendum: "use simulator B", ...c.extra, runSessionFn: rec.fn });
+      const prompt = rec.calls[0]!.prompt;
+      expect(prompt).toContain(`${HEADING}\nuse simulator B`);
+      expect(prompt.indexOf("BRIEF-BODY-SENTINEL")).toBeLessThan(prompt.indexOf(HEADING));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("a blank addendum is absent: no heading, no ledger fields", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    for (const addendum of ["", "   "]) {
+      const rec = recorder();
+      await runRole({ ctx, roleKind: "generator", brief: "build", addendum, loop: { id: "L1", unit: "U" }, runSessionFn: rec.fn });
+      expect(rec.calls[0]!.prompt).not.toContain("CONDUCTOR ADDENDUM");
+    }
+    for (const r of parseLoopLedger(fs.readFileSync(loopLedgerPath(dir, "L1"), "utf8"))!) {
+      expect(r).not.toHaveProperty("addendum");
+      expect(r).not.toHaveProperty("addendumSha256");
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a forbid-role addendum carrying holdout is rejected pre-launch with the sanitized error", async () => {
+    const { ctx, dir } = await makeCtx();
+    const rec = recorder();
+    const err = await runRole({ ctx, roleKind: "generator", brief: "build", addendum: `note: ${HOLDOUT_LINE}`, runSessionFn: rec.fn }).then(
+      () => null,
+      (e: Error) => e
+    );
+    expect(err?.message).toMatch(/^Holdout content detected in the generator brief\/contract/);
+    expect(err?.message).not.toContain(HOLDOUT_LINE);
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("caps the addendum at 4096 UTF-8 bytes in core runRole (before launch)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const over = recorder();
+    await expect(runRole({ ctx, roleKind: "generator", brief: "b", addendum: "x".repeat(4097), runSessionFn: over.fn })).rejects.toThrow(/4096-byte cap/);
+    expect(over.calls).toHaveLength(0);
+    const multi = recorder();
+    const accented = "é".repeat(2049); // 2049 UTF-16 units, 4098 UTF-8 bytes
+    expect(accented.length).toBeLessThanOrEqual(4096);
+    await expect(runRole({ ctx, roleKind: "generator", brief: "b", addendum: accented, runSessionFn: multi.fn })).rejects.toThrow(/4096-byte cap/);
+    expect(multi.calls).toHaveLength(0);
+    const exact = recorder();
+    await runRole({ ctx, roleKind: "generator", brief: "b", addendum: "y".repeat(4096), runSessionFn: exact.fn });
+    expect(exact.calls).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the ledger records addendum presence + sha256, never the text", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const text = "never bind port 8787 ADDENDUM-SECRET-TEXT";
+    await runRole({ ctx, roleKind: "generator", brief: "build", addendum: text, loop: { id: "L1", unit: "U" }, runSessionFn: recorder().fn });
+    await runRole({ ctx, roleKind: "generator", brief: "build", loop: { id: "L1", unit: "U" }, runSessionFn: recorder().fn });
+    const raw = fs.readFileSync(loopLedgerPath(dir, "L1"), "utf8");
+    const [withA, without] = parseLoopLedger(raw)!;
+    expect(withA!.addendum).toBe(true);
+    expect(withA!.addendumSha256).toBe(createHash("sha256").update(text, "utf8").digest("hex"));
+    expect(raw).not.toContain("ADDENDUM-SECRET-TEXT");
+    expect(without).not.toHaveProperty("addendum");
+    expect(without).not.toHaveProperty("addendumSha256");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("toParentSummary — fs-plumbing fields", () => {
+  it("keeps reviewPath, generatorReportPath, reportPathSource, selfAgreementStripped; drops raw fields", () => {
+    const s = toParentSummary({
+      roleKind: "generator", backend: "claude", model: "m", ok: true, errors: [], tokens: 1, costUsd: 0,
+      reviewPath: "/r.review.md", generatorReportPath: "/g.report.md", reportPathSource: "loop-ledger", selfAgreementStripped: true,
+      resultText: "raw", resultDigest: "d", traceDir: "/t",
+    } as any);
+    expect(s).toMatchObject({ reviewPath: "/r.review.md", generatorReportPath: "/g.report.md", reportPathSource: "loop-ledger", selfAgreementStripped: true });
+    for (const k of ["resultText", "resultDigest", "traceDir"]) expect(s).not.toHaveProperty(k);
   });
 });

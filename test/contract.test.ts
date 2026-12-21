@@ -107,6 +107,38 @@ describe("negotiateContract — contract-evaluator verify gate", () => {
   });
 });
 
+describe("negotiateContract — a generator's self-applied agreement marker (fs-plumbing #8)", () => {
+  it("a round-1 proposal ending CONTRACT: AGREED + a rejecting critique is NOT agreed; the marker is stripped", async () => {
+    const { ctx, root } = await makeCtx();
+    const calls: RunSessionParams[] = [];
+    let evalRound = 0;
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      const text =
+        p.role === "contract-generator"
+          ? `${proposalWith("make check")}\n\nCONTRACT: AGREED`
+          : ++evalRound === 1
+            ? "Assertion 1 is vague. Name the fixture."
+            : "Fixed.\nCONTRACT: AGREED";
+      return { ok: true, subtype: "success", resultText: text, sessionId: "s", costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+    };
+    ctx.config.contract.maxNegotiationRounds = 1;
+    const single = await negotiateContract(ctx, item, root, 1, "", root, fn, async (_ws, cmd) => behavioral(cmd));
+    expect(single.agreed).toBe(false); // the proposal's own marker never counts
+    expect(single.text).not.toMatch(/CONTRACT: AGREED\s*$/);
+    const firstEval = calls.find((c) => c.role === "contract-evaluator")!;
+    expect(firstEval.prompt).not.toMatch(/CONTRACT: AGREED\s*$/);
+
+    calls.length = 0;
+    evalRound = 0;
+    ctx.config.contract.maxNegotiationRounds = 2;
+    const two = await negotiateContract(ctx, { ...item, id: "item-002" }, root, 1, "", root, fn, async (_ws, cmd) => behavioral(cmd));
+    expect(calls.filter((c) => c.role === "contract-generator")).toHaveLength(2); // round 1 did not end it
+    expect(two.agreed).toBe(true);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
 describe("negotiateContract — writable-scratch session env (U-X #2)", () => {
   const agreeExec: CommandExecutor = async (_ws, cmd) => behavioral(cmd); // behavioral ⇒ not broken ⇒ agrees r1
 

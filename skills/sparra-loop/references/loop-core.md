@@ -51,12 +51,19 @@ changed-file judgments to `<base>..HEAD` plus WIP. These controls are not replac
 re-grade, pass accepted prior redacted verdict files, including `verdictPath`, in
 `priorBlockingPaths` so settled blocking ground is verified rather than re-litigated.
 
-Pass the generator's report through `reportPath` (a FILE path) rather than hand-inlining it into the
-brief. The runner reads it, applies the verdict-persistence holdout scrub, and inlines it under a
-generator-report label — the durable channel that lets a *"X ran, or a deviation note explains why"*
-contract clause be satisfied through the deviations report (the evaluator otherwise never sees the
-report JSON). It is evaluator-only; a non-evaluator role or a missing path is rejected before any
-backend call, and its contents are never returned.
+The generator's report reaches the evaluator automatically in a loop: every generator run persists it
+to `.sparra/gen-reports/` (`generatorReportPath` on the result, recorded in the ledger), and an
+evaluator run with `loop` and no `reportPath` grades against the unit's newest one
+(`reportPathSource: "loop-ledger"`). Do not save the report by hand. An explicit `reportPath` (a FILE
+path) is the override (`reportPathSource: "explicit"`). Either way the runner applies the
+verdict-persistence holdout scrub and inlines it under a generator-report label — the channel that
+lets a *"X ran, or a deviation note explains why"* clause be satisfied. It is evaluator-only; a
+non-evaluator `reportPath` or a missing explicit path is rejected before any backend call, and its
+contents are never returned.
+
+Give a one-off per-run note ("use simulator B", "never bind port 8787") as `addendum` (CLI
+`--addendum`, max 4096 bytes) — the runner appends it to the brief under
+`CONDUCTOR ADDENDUM (this run only):`. Side text to the worker is not passed to the role.
 
 `evaluatorMode` (`inspect | evidence | exercise | auto`, evaluator-only) picks how the judge gets
 its evidence; the default comes from `evaluator.mode` (`auto`). Under `auto` a Codex/agy evaluator

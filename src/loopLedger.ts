@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -46,6 +47,12 @@ export interface LoopLedgerRecord {
   verdictPath?: string;
   critiquePath?: string;
   outPath?: string;
+  /** Generator only: the runner-persisted report under gen-reports/. A loop evaluator run with no
+   *  explicit `reportPath` defaults to the unit's newest one ({@link newestGeneratorReportPath}). */
+  generatorReportPath?: string;
+  /** The run carried a non-blank conductor `addendum` — its PRESENCE and sha256 only, never its text. */
+  addendum?: true;
+  addendumSha256?: string;
   contractPath?: string;
   /** `contractHashOf` of the contract's bytes after the run (`contract sha256:<hash>` grammar). */
   contractHash?: string;
@@ -106,6 +113,8 @@ export function validateLoopRef(loop: unknown): LoopRef | undefined {
  *  nothing else (brief, holdout path, result text) is even in reach. */
 export interface LoopRunInputs {
   contractPath?: string;
+  /** Only HASHED into the record (`addendumSha256`); the text never rides into the ledger. */
+  addendum?: string;
 }
 export interface LoopRunOutcome {
   ok: boolean;
@@ -117,6 +126,7 @@ export interface LoopRunOutcome {
   verdictPath?: string;
   critiquePath?: string;
   outPath?: string;
+  generatorReportPath?: string;
   verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
   sameModelGrade?: boolean;
   evaluatorMode?: LoopEvaluatorMode;
@@ -149,6 +159,11 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
   if (res.verdictPath) rec.verdictPath = path.resolve(res.verdictPath);
   if (res.critiquePath) rec.critiquePath = path.resolve(res.critiquePath);
   if (res.outPath) rec.outPath = path.resolve(res.outPath);
+  if (res.generatorReportPath) rec.generatorReportPath = path.resolve(res.generatorReportPath);
+  if (typeof req.addendum === "string" && req.addendum.trim()) {
+    rec.addendum = true;
+    rec.addendumSha256 = createHash("sha256").update(req.addendum, "utf8").digest("hex");
+  }
   if (req.contractPath) {
     rec.contractPath = path.resolve(req.contractPath);
     const bytes = (deps.readBytes ?? readBytesSync)(rec.contractPath);
@@ -207,6 +222,16 @@ export function newestContractPath(records: readonly LoopLedgerRecord[], unit: s
   for (let i = records.length - 1; i >= 0; i--) {
     const r = records[i]!;
     if (r.unit === unit && typeof r.contractPath === "string" && r.contractPath) return r.contractPath;
+  }
+  return null;
+}
+
+/** The `generatorReportPath` of the newest record for `unit` that carries one, or null. Later records
+ *  without one (the unit's evaluator/reviewer runs) are skipped, never read as "no report". */
+export function newestGeneratorReportPath(records: readonly LoopLedgerRecord[], unit: string): string | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i]!;
+    if (r.unit === unit && typeof r.generatorReportPath === "string" && r.generatorReportPath) return r.generatorReportPath;
   }
   return null;
 }

@@ -22,6 +22,12 @@ degrade to an unavailable note rather than laundering a generator claim.
 `--json` emits one canonical payload on stdout while human logs go to stderr. It includes the
 auto-persisted redacted `verdictPath`; evaluator JSON omits `traceDir` and `resultText`.
 
+With `--loop <id> --loop-unit <unit>` and no `--report`, the evaluator grades against the unit's
+newest generator report from the loop ledger (each generator run persists one under
+`.sparra/gen-reports/` → `generatorReportPath`); the payload says `reportPathSource: "loop-ledger"`.
+`--report <file>` is the explicit override (`reportPathSource: "explicit"`). Pass a one-off note for
+this run with `--addendum "<text>"` (MCP `addendum`, max 4096 bytes); it is appended to the brief.
+
 ## Full-engine checkpoints
 
 Run `sparra build --step=contract,round,commit,item`; at a pause, inspect

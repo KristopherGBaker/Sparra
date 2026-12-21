@@ -139,7 +139,10 @@ export class AgyBackend implements AgentBackend {
           if (!line.trim()) continue;
           const ev = parseAgyStreamLine(line);
           if (!ev) continue;
-          traceQueue.push(trace.write("```json\n" + JSON.stringify(ev).slice(0, 1500) + "\n```\n\n"));
+          // The final `result` event carries the whole response: traced IN FULL (a truncated one left
+          // reviewer findings as torn JSON). Streamed step/tool events keep the short slice.
+          const evJson = JSON.stringify(ev);
+          traceQueue.push(trace.write("```json\n" + (ev.event === "result" ? evJson : evJson.slice(0, 1500)) + "\n```\n\n"));
 
           if (ev.event === "init") {
             const init = asObj(ev.init);

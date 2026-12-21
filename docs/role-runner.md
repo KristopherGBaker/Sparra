@@ -194,7 +194,7 @@ session never launches on a mismatch), on both the `worktree` and in-place paths
   An unresolvable ref aborts pre-launch. Both are rejected on a writer / contract-generator.
 
 **Generator report (`reportPath`, evaluator-only).** On an interactive `run_role` evaluation the
-evaluator sees only the brief + contract + artifact — the generator's report JSON never reaches it,
+evaluator sees only the brief + contract + artifact unless a generator report is inlined for it,
 so a contract clause of the form *"X ran, or a deviation note explains why"* can't be satisfied
 through the designed deviations channel unless the report is durable in the artifact tree. `reportPath`
 closes that: pass the generator's report FILE and the **runner** (trusted, unlike the role) reads it
@@ -207,6 +207,23 @@ artifact, never ground truth, and its contents are **never returned** to the con
 **before any backend call**; a missing/unreadable path likewise fails **before any backend call**
 (consistent with `priorBlockingPaths`). CLI: `--report <file>` on `role run --kind evaluator` and
 `eval`. MCP: the `reportPath` field.
+
+**The report flows automatically in a loop.** Every generator run persists its final report (when it
+produced text) to `.sparra/gen-reports/` and returns it as **`generatorReportPath`**; with `loop` set the
+ledger records it. An evaluator run carrying `loop: { id, unit }` and **no** `reportPath` defaults
+`reportPath` to the newest `generatorReportPath` the ledger recorded for that unit — if that file still
+exists (a deleted newest report means no default; older reports are never used) — and the result
+carries **`reportPathSource: "loop-ledger"`**. An explicit `reportPath` always wins
+(`reportPathSource: "explicit"`, the ledger is not read) and a missing explicit path still fails before
+launch. The defaulted path goes through the same evaluator-only check, holdout scrub and label.
+
+**Conductor addendum (`addendum`, every role).** A one-off instruction for THIS run ("use simulator B",
+"never bind port 8787") — MCP `addendum`, CLI `--addendum <text>` on `role run` and `eval`. The runner
+appends it after the brief (a defaulted brief too) under `CONDUCTOR ADDENDUM (this run only):`, so it
+goes through the same holdout prompt-leak check as the brief for the forbid roles. Capped at **4096
+UTF-8 bytes**, rejected before launch (core `runRole`, and early in the MCP handler and the CLI flag
+validator). A blank addendum is absent. The loop ledger records only `addendum: true` +
+`addendumSha256`, never the text.
 
 **Verified baseline (`baselineCommand`, evaluator-only, opt-in).** When a generator's report (surfaced
 to the evaluator via `reportPath`, above) claims "N tests are pre-existing failures", the evaluator
@@ -403,6 +420,16 @@ the run ended**, and every writer result carries:
   (`evaluatorMode` / `evaluator.mode`), the one the final attempt ran in, and — for `auto` — why it
   resolved that way. Kept in the parent summary; also on the verdict's `- evaluator mode:` line and
   the loop ledger.
+- **`reviewPath`** (`reviewer` only) — the runner-persisted, holdout-redacted review findings under
+  `.sparra/reviews/role-run-reviewer-<token>.review.md`, set whenever the reviewer produced text.
+- **`generatorReportPath`** (`generator` only) — the runner-persisted final report under
+  `.sparra/gen-reports/`; a loop evaluator for the unit picks it up as its `reportPath` automatically.
+- **`reportPathSource`** (evaluator only) — `explicit` or `loop-ledger`: where the inlined generator
+  report came from. Absent when no report was inlined.
+- **`selfAgreementStripped`** (`contract-generator` only) — the draft ended with a self-applied
+  `CONTRACT: AGREED` (either form); the runner stripped that trailing marker before writing
+  `contractPath` and added a warning to `errors`. Not agreement — only the contract-evaluator agrees.
+  A marker quoted inside the contract body is left untouched.
 - **`critiquePath`** (`contract-evaluator` only) — where the runner **auto-persisted** the critique,
   set whenever the role produced one, independent of `out`. The critique exists nowhere else: the
   trace records the inlined prompt and short progress notes, not the critique body, so before this
@@ -661,7 +688,8 @@ skill's `references/loop-plan.md`) and the runner writes `ledger.jsonl`.
 - **One line per role-run** is appended to `<project root>/.sparra/loop/<loop-id>/ledger.jsonl` —
   under the project root also when the role ran in a `worktree` snapshot or a `unitWorktree`:
   `v`, `at`, `loop`, `unit`, `role`, `backend`, `model`, `sessionId`, `ok`, `costUsd`, and when
-  present `verdictPath` / `critiquePath` / `outPath`, `contractPath` + `contractHash` (the
+  present `verdictPath` / `critiquePath` / `outPath` / `generatorReportPath`, `addendum` +
+  `addendumSha256` (presence + hash only), `contractPath` + `contractHash` (the
   `contract sha256:` hash of its bytes after the run), the evaluator's `pass` / `score`, and
   `sameModelGrade`.
 - **Paths and metadata only.** Never verdict, contract, brief, report or holdout text, and never a

@@ -64,7 +64,8 @@ import { mergedBuildEnv } from "./env.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
-import { appendLoopLedger, loopLedgerRecord, validateLoopRef } from "../loopLedger.ts";
+import { appendLoopLedger, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef } from "../loopLedger.ts";
+import { stripTrailingAgreementMarker } from "../roleEnvelope.ts";
 import { contractHashOf } from "../lineage.ts";
 
 /**
@@ -414,6 +415,10 @@ export interface RoleRunRequest {
    *  (throws, naming it) before any backend call, consistent with `priorBlockingPaths`. Absent →
    *  today's behavior, byte-for-byte. */
   reportPath?: string;
+  /** A one-off conductor instruction for THIS run ("use simulator B"), appended to the brief under
+   *  `CONDUCTOR ADDENDUM (this run only):` for every role. Leak-checked with the brief for the forbid
+   *  roles; over {@link ADDENDUM_MAX_BYTES} UTF-8 bytes is rejected pre-launch. Blank → absent. */
+  addendum?: string;
   /** Holdout file (evaluator-only). Defaults to the project holdout. Pass a PATH, never contents.
    *  If given and missing, the run FAILS CLOSED (throws) rather than silently running without it. */
   holdoutPath?: string;
@@ -626,6 +631,18 @@ export interface RoleRunResult {
    *  round's critique by PATH (`priorCritiquePaths`), and the critique exists nowhere else: the trace
    *  holds the inlined prompt and progress notes, not the critique body. */
   critiquePath?: string;
+  /** `reviewer` only: the AUTO-PERSISTED, holdout-redacted review findings (`.sparra/reviews/`). Set
+   *  whenever the reviewer produced text — the findings otherwise live only in `resultText`. */
+  reviewPath?: string;
+  /** `generator` only: the AUTO-PERSISTED final report (`.sparra/gen-reports/`), set whenever the run
+   *  produced text. Recorded in the loop ledger, where a loop evaluator run picks it up. */
+  generatorReportPath?: string;
+  /** Evaluator only: where the inlined generator report came from — the caller's `reportPath`
+   *  (`explicit`) or the loop ledger's newest report for the unit (`loop-ledger`). Absent → none. */
+  reportPathSource?: "explicit" | "loop-ledger";
+  /** `contract-generator` only: a trailing self-applied agreement marker was stripped from the
+   *  persisted contract (only the contract-evaluator can agree). Absent when nothing was stripped. */
+  selfAgreementStripped?: boolean;
   /** Path the AUTO-PERSISTED, holdout-redacted verdict was written to (evaluator role only). Always
    *  set for an evaluator run — independent of `out` — so an interactive/loop cycle leaves
    *  evaluator-side evidence (scores, failed assertions, blocking reasons) on disk for `sparra
@@ -1269,6 +1286,54 @@ export function validateReportPath(req: RoleRunRequest): void {
   }
 }
 
+/** The cap on a conductor `addendum`, in UTF-8 bytes: room for a few one-off notes, not a second brief. */
+export const ADDENDUM_MAX_BYTES = 4096;
+export const ADDENDUM_HEADING = "CONDUCTOR ADDENDUM (this run only):";
+
+/** VALIDATE `addendum` pre-launch: a string of at most {@link ADDENDUM_MAX_BYTES} UTF-8 bytes. Called by
+ *  the `runRole` choke point AND early by the MCP/CLI adapters (before the auto-probe). No-op when absent. */
+export function validateAddendum(req: Pick<RoleRunRequest, "addendum">): void {
+  if (req.addendum === undefined) return;
+  if (typeof req.addendum !== "string") throw new Error("addendum: expected a string");
+  const bytes = Buffer.byteLength(req.addendum, "utf8");
+  if (bytes > ADDENDUM_MAX_BYTES) {
+    throw new Error(
+      `addendum is ${bytes} bytes — over the ${ADDENDUM_MAX_BYTES}-byte cap (UTF-8). Keep it to one-off run notes; put longer guidance in the brief.`
+    );
+  }
+}
+
+/** The brief with the conductor addendum appended under its heading; the brief unchanged when the
+ *  addendum is absent or blank. */
+export function appendAddendum(brief: string, addendum: string | undefined): string {
+  const note = addendum?.trim();
+  return note ? `${brief.trim()}\n\n${ADDENDUM_HEADING}\n${note}` : brief;
+}
+
+/**
+ * Default an in-loop EVALUATOR's `reportPath` to the newest `generatorReportPath` the loop ledger
+ * recorded for its unit, so the generator's report reaches the judge without the conductor saving and
+ * passing it. An explicit `reportPath` always wins (and the ledger is not read). The newest record's
+ * file must still exist; if it was deleted there is NO default (older reports describe older work).
+ * Returns the request to run (unchanged when nothing applies) and the report's source.
+ */
+async function defaultReportPathFromLoop(
+  req: RoleRunRequest,
+  loop: { id: string; unit: string } | undefined
+): Promise<{ req: RoleRunRequest; source?: "explicit" | "loop-ledger" }> {
+  if (req.roleKind !== "evaluator") return { req };
+  if (req.reportPath) return { req, source: "explicit" };
+  if (!loop) return { req };
+  const records = parseLoopLedger(await readText(loopLedgerPath(req.ctx.root, loop.id)));
+  const newest = records ? newestGeneratorReportPath(records, loop.unit) : null;
+  if (!newest) return { req };
+  if (!exists(newest)) {
+    warn(`role-run-evaluator: the loop ledger's newest generator report for ${loop.unit}@${loop.id} is gone (${newest}) — grading without a report.`);
+    return { req };
+  }
+  return { req: { ...req, reportPath: newest }, source: "loop-ledger" };
+}
+
 /** VALIDATE `harnessEvidence` pre-launch: evaluator-only (it injects runner-run gate results into a
  *  GRADER's task). Called by the `runRole` choke point before any worktree or session. No-op when unset. */
 export function validateHarnessEvidence(req: RoleRunRequest): void {
@@ -1513,11 +1578,17 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateHarnessEvidence(req);
   // Pre-launch evaluator-mode guard (evaluator-only, known value): same placement.
   validateEvaluatorMode(req);
+  // Pre-launch addendum guard (size cap): same placement.
+  validateAddendum(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
+  // In a loop, an evaluator with no explicit `reportPath` grades against the unit's newest
+  // ledger-recorded generator report. Resolved here, before any route, so the defaulted path goes
+  // through the unchanged `resolveReportBlock` (evaluator-only, fail-closed read, holdout scrub).
+  const reported = await defaultReportPathFromLoop(req, loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
   // context whose config differs from the loaded one in that one field only.
-  const run = withExerciseMechanism(req);
+  const run = withExerciseMechanism(reported.req);
 
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
@@ -1528,6 +1599,7 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
       : run.useWorktree
         ? await runRoleInTempWorktree(run)
         : await runRoleInPlace(run);
+  if (reported.source) res.reportPathSource = reported.source;
   // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
   // returns here exactly once. Best-effort: a write failure is logged, the result is unchanged.
   if (loop) {
@@ -1849,6 +1921,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       brief = `Critique the proposed "done" contract for fidelity, proportionality, satisfiability, and gameability.`;
     } else throw new Error(`runRole(${roleKind}) requires a non-empty brief (brief or briefPath).`);
   }
+  // The conductor's one-off note rides AFTER the brief (a defaulted one too), so it goes through the
+  // same remap and the forbid roles' `assertNoHoldoutLeak` below. Re-checked here for direct callers.
+  validateAddendum(req);
+  brief = appendAddendum(brief, req.addendum);
 
   // Remap conductor-authored brief paths to the run's workspace — rewrite <root>/... tokens to
   // <workspace>/..., and neutralize .sparra/... refs (contract is already inlined in the prompt).
@@ -2657,6 +2733,27 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         result.critiquePath = critiquePath;
       }
     }
+    // Runner-owned REVIEW and GENERATOR-REPORT persistence, the same pattern as the critique: the
+    // reviewer's findings and the generator's report otherwise exist only in `resultText` (and a
+    // possibly truncated trace), so the runner leaves a uniquely-named file and returns its path. The
+    // report is what a loop evaluator is defaulted to (`reportPath`, via the ledger). Both roles are
+    // forbid roles (holdout-free by construction); redacted anyway — defense in depth.
+    if (roleKind === "reviewer" || roleKind === "generator") {
+      const text = normalizeOutCapture(result.resultText).text.trim();
+      if (text) {
+        const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
+        const safe = holdoutLines(holdoutText).length ? redactHoldout(text, holdoutText) : text;
+        if (roleKind === "reviewer") {
+          const reviewPath = ctx.paths.roleRunReviewFile(roleKind, token);
+          await writeText(reviewPath, `${safe}\n`);
+          result.reviewPath = reviewPath;
+        } else {
+          const generatorReportPath = ctx.paths.roleRunGeneratorReportFile(roleKind, token);
+          await writeText(generatorReportPath, `${safe}\n`);
+          result.generatorReportPath = generatorReportPath;
+        }
+      }
+    }
     if (req.out) {
       // `result.resultText` (not the raw `res.resultText`) so a report recovered by the cap-death
       // re-ask above is what lands in the --out file; identical to `res.resultText` otherwise.
@@ -2679,7 +2776,19 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       const cleanRun = result.ok && !result.limitHit && !result.hitMaxTurns && !res.hitBudget && !res.refused;
       const usable = cleanRun && looksLikeContract(produced);
       if (usable) {
-        await writeText(req.contractPath, `${produced}\n`);
+        // Only the contract-EVALUATOR can agree. A drafter that signs its own draft `CONTRACT: AGREED`
+        // was read as agreement downstream, so the trailing marker line(s) are stripped before the
+        // write and reported; a marker quoted inside the contract body is left untouched.
+        const signed = stripTrailingAgreementMarker(produced);
+        if (signed.stripped) {
+          result.selfAgreementStripped = true;
+          const msg =
+            `contract-generator ended its draft with a self-applied agreement marker — stripped it before persisting ${req.contractPath}. ` +
+            `Only the contract-evaluator can agree; run it to get a real verdict.`;
+          if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+          warn(msg);
+        }
+        await writeText(req.contractPath, `${signed.text}\n`);
         result.outPath = req.contractPath;
       } else if (exists(req.contractPath)) {
         // The role produced nothing usable, but a contract already exists on disk (e.g. the prior

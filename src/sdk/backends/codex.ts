@@ -115,7 +115,11 @@ class CodexBackend implements AgentBackend {
       if (wantStream) {
         const { events } = await thread.runStreamed(input, turnOptions);
         for await (const ev of events as AsyncIterable<any>) {
-          await trace.write("```json\n" + JSON.stringify(ev).slice(0, 1500) + "\n```\n\n");
+          // A completed `agent_message` carries the response text (the last one IS the final answer):
+          // traced in full. Every other streamed event keeps the short slice.
+          const evJson = JSON.stringify(ev);
+          const responseBearing = ev?.type === "item.completed" && ev.item?.type === "agent_message";
+          await trace.write("```json\n" + (responseBearing ? evJson : evJson.slice(0, 1500)) + "\n```\n\n");
           if (ev?.type === "thread.started") {
             result.sessionId = ev.thread_id ?? result.sessionId;
             emit(req.onEvent, { kind: "init", sessionId: result.sessionId, model: req.model });

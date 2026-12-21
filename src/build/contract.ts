@@ -18,7 +18,7 @@ import { getBackend } from "../sdk/session.ts";
 import { createSandboxSessionEnv, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { isLinkedWorktree } from "../util/git.ts";
 
-import { parseContractAgreement } from "../roleEnvelope.ts";
+import { parseContractAgreement, stripTrailingAgreementMarker } from "../roleEnvelope.ts";
 const SECTION = "## AGREED CONTRACT";
 
 /** The contract's assertion-count guide (an upper guide, scaled down per item), filled into both
@@ -190,7 +190,12 @@ export async function negotiateContract(
       traceDir,
       traceSeq: seq++,
     });
-    proposal = normalizeOutCapture(genRes.resultText).text.trim();
+    // Agreement is read ONLY from the critique below, so a drafter's self-applied trailing
+    // `CONTRACT: AGREED` can't decide the round — but it would still ride into the evaluator's
+    // PROPOSED CONTRACT and the final AGREED CONTRACT section as an apparent sign-off. Strip it here.
+    const drafted = stripTrailingAgreementMarker(normalizeOutCapture(genRes.resultText).text.trim());
+    if (drafted.stripped) warn(`Contract ${item.id} round ${round}: stripped the generator's self-applied agreement marker (only the evaluator agrees).`);
+    proposal = drafted.text;
     await appendText(file, `### Round ${round} — proposal\n\n${proposal}\n\n`);
 
     // Runner-side assertion-DROP guard (round>1): a revision must PATCH, not rewrite from the

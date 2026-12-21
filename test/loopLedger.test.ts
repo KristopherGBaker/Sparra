@@ -9,7 +9,7 @@ import { runRole } from "../src/build/roleRun.ts";
 import { cmdRoleRun, validateRoleRunFlags } from "../src/phases/role.ts";
 import { handleRunRole, toRunRoleRequest } from "../src/mcp/runRoleServer.ts";
 import { loopLedgerPath, parseLoopLedger, validateLoopRef, type LoopLedgerRecord } from "../src/loopLedger.ts";
-import { loopLedgerRecord } from "../src/loopLedger.ts";
+import { loopLedgerRecord, newestGeneratorReportPath } from "../src/loopLedger.ts";
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
@@ -428,5 +428,37 @@ describe("loop ledger — evaluatorMode metadata", () => {
     );
     expect(rec.evaluatorMode).toEqual({ requested: "auto", effective: "evidence", reason: "r" });
     expect(JSON.stringify(rec)).not.toContain(CONTRACT_MARK);
+  });
+});
+
+describe("loop ledger — generator reports and addendum (fs-plumbing)", () => {
+  const base = { v: 1 as const, at: "t", loop: "L", role: "generator", backend: "b", model: "m", sessionId: "s", ok: true, costUsd: 0 };
+
+  it("newestGeneratorReportPath takes the unit's newest record WITH a report, skipping later ones without", () => {
+    const records: LoopLedgerRecord[] = [
+      { ...base, unit: "U", generatorReportPath: "/u-old" },
+      { ...base, unit: "U", generatorReportPath: "/u-new" },
+      { ...base, unit: "V", generatorReportPath: "/v" },
+      { ...base, unit: "U", role: "evaluator", verdictPath: "/e" },
+    ];
+    expect(newestGeneratorReportPath(records, "U")).toBe("/u-new");
+    expect(newestGeneratorReportPath(records, "V")).toBe("/v");
+    expect(newestGeneratorReportPath(records, "W")).toBeNull();
+  });
+
+  it("records an absolute generatorReportPath and only the addendum's presence + sha256", () => {
+    const rec = loopLedgerRecord(
+      { id: "L", unit: "U" },
+      { addendum: "ADDENDUM-TEXT-XYZ" },
+      { ok: true, roleKind: "generator", backend: "b", model: "m", sessionId: "s", costUsd: 0, generatorReportPath: "rel/r.report.md" },
+      { hash: () => "h" }
+    );
+    expect(rec.generatorReportPath).toBe(path.resolve("rel/r.report.md"));
+    expect(rec.addendum).toBe(true);
+    expect(rec.addendumSha256).toBe(createHash("sha256").update("ADDENDUM-TEXT-XYZ").digest("hex"));
+    expect(JSON.stringify(rec)).not.toContain("ADDENDUM-TEXT-XYZ");
+    const none = loopLedgerRecord({ id: "L", unit: "U" }, { addendum: "  " }, { ok: true, roleKind: "generator", backend: "b", model: "m", sessionId: "s", costUsd: 0 }, { hash: () => "h" });
+    expect(none).not.toHaveProperty("addendum");
+    expect(none).not.toHaveProperty("addendumSha256");
   });
 });
