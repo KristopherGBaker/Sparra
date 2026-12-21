@@ -664,3 +664,76 @@ describe("summarizePromptDrift — buckets / actionable / line", () => {
     expect(s.line).toBeNull();
   });
 });
+
+describe("fs-prompts — field-use role-prompt fixes (#6 judge writes, #7 critic sandbox, #10 precondition)", () => {
+  const cg = DEFAULT_PROMPTS["contract-generator"]!;
+  const ce = DEFAULT_PROMPTS["contract-evaluator"]!;
+  const rv = DEFAULT_PROMPTS["reviewer"]!;
+  const count = (s: string, needle: string) => s.split(needle).length - 1;
+  const lineWith = (s: string, needle: string) => s.split("\n").find((l) => l.includes(needle)) ?? "";
+  /** A `- LABEL:` section's text, up to the next top-level `- X` bullet. */
+  const section = (s: string, label: string) => {
+    const start = s.indexOf(`- ${label}`);
+    const next = s.slice(start + 2).search(/\n- [A-Z]/);
+    return next < 0 ? s.slice(start) : s.slice(start, start + 2 + next);
+  };
+
+  it("contract-generator: the judge-write ban lives once, in the JUDGE-RUNNABLE FORM bullet, naming the integrity guard", () => {
+    expect(count(cg, "integrity guard")).toBe(1);
+    expect(count(cg, "The judge may not add or edit source/test files")).toBe(1);
+    expect(lineWith(cg, "- JUDGE-RUNNABLE FORM:")).toContain(
+      "The judge may not add or edit source/test files (the integrity guard reverts the write and voids the verdict)"
+    );
+  });
+
+  it("contract-generator: routes checks through existing surfaces; an untested edge case is a GENERATOR test or a baseline finding, never a judge probe file", () => {
+    const bullet = lineWith(cg, "- JUDGE-RUNNABLE FORM:");
+    expect(bullet).toContain("route checks through existing tests, configured gates, the generator's own tests, and reading source");
+    expect(bullet).toContain("an edge case nothing tests is a test the GENERATOR must write");
+    expect(bullet).toContain("in a no-generator/baseline contract, a finding the judge records");
+    expect(bullet).toContain("never a probe file the judge writes");
+    // A scratch probe is allowed only under an ignored path (integrity.ts snapshots `--exclude-standard`).
+    expect(count(cg, "scratch probe")).toBe(1);
+    expect(bullet).toContain("a scratch probe only under a gitignored path");
+  });
+
+  it("contract-evaluator: SATISFIABILITY rejects a contract needing the judge to write a tracked or new non-ignored file, once", () => {
+    const clause = "REJECT a contract whose verification needs the judge to write a tracked or new non-ignored file";
+    expect(count(ce, clause)).toBe(1);
+    expect(section(ce, "SATISFIABILITY:")).toContain(clause);
+  });
+
+  it("contract-evaluator: a gate its own sandbox can't run is checked from source, reported not run, not rejected — VERIFY sentences intact", () => {
+    const verify = section(ce, "VERIFY AGAINST REAL SURFACE:");
+    const clause = "When a configured gate can't run in YOUR sandbox";
+    expect(count(ce, clause)).toBe(1);
+    expect(verify).toContain(clause);
+    expect(verify).toContain(
+      "check from source that it exists and is correctly formed (Makefile target, script, test names), say it was not run, and don't reject over it"
+    );
+    for (const kept of [
+      "EXECUTE it verbatim once",
+      'NEVER report a command you could not execute as "confirmed runnable"',
+      "the harness probes runnable-ness on agreement",
+    ])
+      expect(verify).toContain(kept);
+  });
+
+  it("reviewer: security findings state a precondition, severity weighs it, the JSON shape carries the key — each once", () => {
+    const enumText = "(`none` / `authenticated` / `local access` / `operator config`)";
+    expect(count(rv, enumText)).toBe(1);
+    expect(lineWith(rv, "- Security (HIGH-severity)")).toContain(`Each security finding states its precondition ${enumText}`);
+    const rule = "an issue needing credentials the attacker would already have is advisory unless it escalates privilege";
+    expect(count(rv, rule)).toBe(1);
+    expect(lineWith(rv, "Severity: blocking =")).toContain(rule);
+    expect(count(rv, '"precondition":')).toBe(1);
+    expect(lineWith(rv, '"severity": "blocking" | "advisory"')).toContain('"precondition":');
+  });
+
+  it("adds no section heading to the three edited roles", () => {
+    const headings = (s: string) => s.split("\n").filter((l) => l.startsWith("#")).length;
+    expect(headings(cg)).toBe(4); // the contract's own ## Item / I will build / I will verify by / Assertions
+    expect(headings(ce)).toBe(0);
+    expect(headings(rv)).toBe(0);
+  });
+});
