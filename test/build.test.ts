@@ -953,6 +953,32 @@ describe("cmdBuild — flakiness RERUN gate (Q3)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("fv-evidence A22: the gate reruns only real commands — prose and a lone workspace file path are not rerun", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+    fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "notes", "plan.md"), "plan\n");
+    const exec = scriptedExec([]); // every rerun exits 0
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      negotiateContract: async () => ({
+        text: "## Item\nthing\n## I will verify by\n- backs up the files the patch touches and applies it;\n- `notes/plan.md`\n- `npm test`\n## Assertions\n1. works",
+        agreed: true,
+        tracesUsed: 0,
+      }),
+      decompose: async () => one,
+      generateItem: async () => genOut(),
+      evaluateItem: async () => evalOut(true),
+      execVerifyCommand: exec.fn,
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(exec.calls.length).toBeGreaterThan(0);
+    expect(new Set(exec.calls)).toEqual(new Set(["npm test"]));
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(st.status).toBe("passed"); // not demoted
+    expect(st.round).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("(b) deterministic nonzero across ALL reruns → demoted as failing-as-shipped", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
     const exec = scriptedExec([1, 1]);

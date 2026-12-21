@@ -91,12 +91,15 @@ From the project root (the dir you ran `sparra` in):
    **`.sparra/evidence/<run>/<id>.r<n>.evidence.json`** / **`.sparra/evidence/role-run-evaluator-<stamp>.evidence.json`**
    — the **harness evidence bundle**, present when the evaluator ran in `evidence` mode
    (`evaluator.mode`, or `auto` on a Codex/agy evaluator; the verdict's `- evidence:` line / the
-   envelope's `evidencePath` point at it; the `- evaluator mode:` line says which mode ran and why). The runner (no model) ran the contract's verify commands (+ the existing-suite command)
-   ONCE in the graded workspace: per command `exitCode`, `timedOut`, `unsafeReason`/`error` for a
-   not-run entry, and a bounded output tail; plus the graded `headSha`/`dirty` and a `status`
+   envelope's `evidencePath` point at it; the `- evaluator mode:` line says which mode ran and why). The runner (no model) ran the contract's verify commands (+ the `build.verifyCommands` entries the
+   verify section names, + the existing-suite command)
+   ONCE in the graded workspace: per command `exitCode`, `timedOut`, `unsafeReason`/`error`/`skipped`
+   (`script block`) for a not-run entry, and a bounded output tail; plus the graded `headSha`/`dirty`,
+   `gatesObserved` (entries that ran to an exit code) and a `status`
    (`ran` = every command observed — a non-zero exit is evidence of FAILURE, not a block; `mixed`;
-   `blocked` = nothing observed). Read it to tell an artifact failure (non-zero exit) from an
-   environment block (timeout, 127, refused command) without re-running the gates.
+   `blocked` = nothing observed, with an `evidence mode observed no gate:` note). Read it to tell an
+   artifact failure (non-zero exit) from an environment block (timeout, 127, refused command) without
+   re-running the gates.
 
    **`.sparra/reviews/<id>.r<n>.review.md`** — if `review.enabled`, the code-review findings
    (blocking vs advisory, with `blockOn`). An item that passes the exercise but isn't accepted
@@ -169,6 +172,7 @@ check the latest trace and the contract file for an error (often a session-level
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| **An evaluator result has `gatesObserved: 0` and `errors` says `evidence mode observed no gate: N command(s) refused/skipped`** (bundle `status: blocked`, every entry `NOT RUN`) | The harness evidence bundle ran no gate to an exit code: the contract's *"I will verify by"* lines were prose list items, bold labels, chained/unknown-runner commands, a heredoc/loop fence (`skipped: script block`), or every command timed out / was not found. Extraction takes only backtick spans and shell-fence lines | Rewrite the verify lines as single allowlisted commands, each backticked or one per line of a `bash` fence (the second `errors` line names what was refused and why); put shell-only checks under a separate heading. Re-grade — don't treat the verdict as evidence. A `build.verifyCommands` gate the section names (e.g. "run make test") is run too |
 | **A verify command reads "TIMED OUT after 300s"** (rerun status `timeout`, evidence "not observed") | The suite outlasts `build.verifyTimeoutSeconds` (default 300) — a timeout, NOT a failing exit | Raise `build.verifyTimeoutSeconds` (e.g. 900 for Swift/Xcode); a nonzero exit is the real failure case |
 | **A result carries `staleServer`** | The `sparra-run` MCP server runs older code than its install checkout's HEAD | Restart the MCP server / start a fresh Claude Code session |
 | **A generator stopped by the usage limit came back `ok: true`** | Fixed: a completed Claude session ending on a limit notice now returns `ok: false` + `limitHit` (completed-session `limitHit`) | If still seen, the server is stale (`staleServer`) — restart it. `promptDrift` now also rides on every result of a role that is itself stale |

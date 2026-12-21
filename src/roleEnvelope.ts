@@ -126,6 +126,10 @@ export interface RunRolePayload {
    *  (the gates the harness ran once in the graded workspace) persisted as JSON under
    *  `.sparra/evidence/`. Holdout-safe (a path; commands come from the contract/config only). */
   evidencePath?: string;
+  /** Evaluator only, whenever the final attempt graded from the evidence bundle (also when its write
+   *  failed): how many bundle entries ran to an exit code. 0 ⇒ `errors` carries the "evidence mode
+   *  observed no gate" lines. Holdout-safe (a number). */
+  gatesObserved?: number;
   /** Evaluator only: HOW the final attempt obtained its evidence — the `requested` mode (`evaluator.mode`
    *  or the per-call override), the `effective` one it ran in, and why `auto` chose it (`reason`).
    *  Holdout-safe (mode names + a fixed reason line). */

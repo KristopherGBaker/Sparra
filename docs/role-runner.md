@@ -226,8 +226,12 @@ validator). A blank addendum is absent. The loop ledger records only `addendum: 
 `addendumSha256`, never the text.
 
 **Verify lint (`verifyLint`).** After a `contract-generator` persists its contract, and after a
-`contract-evaluator` run, the runner statically lints the contract's "I will verify by" lines — each
-through the executor's own `unsafeExecReason` with `build.verifyCommands`, no spawn. Findings come
+`contract-evaluator` run, the runner statically lints the contract's "I will verify by" lines — the
+commands the shared extractor takes (backtick spans and shell fences only; lone paths resolve in the
+run's `workspace`), each through the executor's own `unsafeExecReason` with `build.verifyCommands`,
+no spawn. A command with a `.sparra/` operand (`test -f .sparra/reports/x.md`, `cat ./.sparra/…`,
+`--file=.sparra/…`) is flagged first, even when the allowlist admits it: `.sparra/` is gitignored, so
+its files are not in the evaluator's worktree snapshot and the check can never see them. Findings come
 back as `verifyLint: [{ command, reason }]` (≤20, command ≤160 chars). A contract-generator stays
 `ok: true` with one `errors` warning. A contract-evaluator that AGREED (either form) over a contract
 with findings is downgraded: `contractAgreed: false`, `contractStatus: "rejected"`, no `caveats`, and
@@ -447,11 +451,19 @@ the run ended**, and every writer result carries:
   warning stays worth reading). Advisory, not a failure: commit the file in the source, or drop it
   from the contract, before the round.
 - **`evidencePath`** (evaluator only) — the runner-owned **harness evidence** bundle: the
-  contract's verify commands (+ the existing-suite command) the runner ran ONCE in the graded
-  workspace before the session, as JSON under `.sparra/evidence/` (see
-  [build-loop](build-loop.md#evaluator-modes)). Present only when the FINAL attempt ran in `evidence`
-  mode (`evaluatorMode`, or `auto` on Codex/agy) and the write succeeded. Holdout-safe (a path;
-  commands come from the contract/config only).
+  contract's verify commands (+ the `build.verifyCommands` entries the verify section names, + the
+  existing-suite command) the runner ran ONCE in the graded workspace before the session, as JSON
+  under `.sparra/evidence/` (see [build-loop](build-loop.md#evaluator-modes)). Present only when the
+  FINAL attempt ran in `evidence` mode (`evaluatorMode`, or `auto` on Codex/agy) and the write
+  succeeded. Holdout-safe (a path; commands come from the contract/config only).
+- **`gatesObserved`** (evaluator only) — how many bundle entries ran to an exit code. Same gate as
+  `evidencePath` but also set when the bundle write failed; absent on an `exercise`/`inspect` run.
+  Kept in the parent summary. When it is **0** the evaluator graded without a single observed gate,
+  and `errors` gets `evidence mode observed no gate: N command(s) refused/skipped — fix the
+  contract's "I will verify by" lines`, then (when N > 0) one summary line naming up to 5 entries
+  with their reason (`refused: …`, `skipped: script block`, `timed out`, `exit 127`, `runner error`)
+  plus `(+K more)`. Fix the verify lines (backticked or shell-fenced single commands) and re-run;
+  the verdict alone is not evidence.
 - **`evaluatorMode`** (evaluator only) — `{ requested, effective, reason? }`: the mode asked for
   (`evaluatorMode` / `evaluator.mode`), the one the final attempt ran in, and — for `auto` — why it
   resolved that way. Kept in the parent summary; also on the verdict's `- evaluator mode:` line and

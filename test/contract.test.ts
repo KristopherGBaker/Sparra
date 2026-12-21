@@ -367,6 +367,29 @@ describe("negotiateContract — harness verify-probe on agreement", () => {
     fs.rmSync(wt, { recursive: true, force: true });
   });
 
+  it("fv-evidence A7: the probe runs the shared extractor — a prose list item is not probed and does not bounce", async () => {
+    const { ctx, root, wt } = await makeCtx();
+    // A planted non-executable file in the WORKSPACE: a lone span naming it is not a command there.
+    fs.mkdirSync(path.join(wt, "notes"));
+    fs.writeFileSync(path.join(wt, "notes", "plan.md"), "plan\n");
+    const calls: RunSessionParams[] = [];
+    const fn = async (p: RunSessionParams): Promise<RunResult> => {
+      calls.push(p);
+      const text =
+        p.role === "contract-generator"
+          ? "## Item\nA thing.\n## I will verify by\n- backs up the files the patch touches and applies it;\n- `notes/plan.md`\n- `npm test`\n## Assertions\n1. works"
+          : "CONTRACT: AGREED";
+      return { ok: true, subtype: "success", resultText: text, sessionId: "s", costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+    };
+    const exec = vi.fn<CommandExecutor>(async (_ws, cmd) => behavioral(cmd));
+    const res = await negotiateContract(ctx, item, wt, 1, "", wt, fn, exec);
+    expect(res.agreed).toBe(true);
+    expect(exec.mock.calls.map((c) => c[1])).toEqual(["npm test"]);
+    expect(calls.filter((c) => c.role === "contract-generator")).toHaveLength(1); // no bounce
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(wt, { recursive: true, force: true });
+  });
+
   it("a contract with NO verify commands probes nothing and agrees", async () => {
     const { ctx, root, wt } = await makeCtx();
     const calls: RunSessionParams[] = [];

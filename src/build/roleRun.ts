@@ -23,7 +23,7 @@ import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { lintVerifyCommands, runVerifyCommand, timedOutText, verifyTimeoutMs, type VerifyLintFinding } from "./exec.ts";
-import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceBundle, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
+import { assembleEvidenceCommands, noGateErrors, prepareHarnessEvidence, type EvidenceBundle, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
 import {
   evaluatorModeClause,
   evaluatorModeLine,
@@ -687,6 +687,9 @@ export interface RoleRunResult {
    *  set): the persisted runner-owned evidence bundle (JSON under `.sparra/evidence/`). Absent
    *  otherwise or when the write failed. */
   evidencePath?: string;
+  /** Evaluator only, same gate as {@link evidencePath} but set even when the bundle write failed:
+   *  how many bundle entries ran to an exit code. 0 ⇒ `errors` carries the "observed no gate" lines. */
+  gatesObserved?: number;
   /** Evaluator only: the FINAL attempt's requested / effective evaluator mode and the `auto` reason. */
   evaluatorMode?: EvaluatorModeResolution;
   /** Dir the run streamed its transcript to (`NN-role.md` inside). For a non-evaluator role this
@@ -2076,7 +2079,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const requestedMode: EvaluatorMode | undefined = evaluator ? (req.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto") : undefined;
   const inspectRun = requestedMode === "inspect";
   // A pure read of the contract + config (nothing runs): `auto` with nothing to run stays `exercise`.
-  const evidenceCommandCount = evaluator ? assembleEvidenceCommands(ctx, contract).length : 0;
+  const evidenceCommandCount = evaluator ? assembleEvidenceCommands(ctx, contract, workspace).length : 0;
   const exerciseMode = exerciseSandboxMode({
     judge: isSandboxedJudge(roleKind) && !inspectRun,
     sandbox: ctx.config.exercise.sandbox,
@@ -2572,11 +2575,23 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     remapCount: remapCount > 0 ? remapCount : undefined,
     // The bundle is this result's evidence only when the FINAL attempt graded from it (or the seam).
     ...(evidence?.evidencePath && (ranMode?.effective === "evidence" || req.harnessEvidence) ? { evidencePath: evidence.evidencePath } : {}),
+    // Same gate minus the path: a bundle whose write failed still graded the attempt, so its count
+    // (and the no-gate errors below) must still reach the conductor.
+    ...(evidence && (ranMode?.effective === "evidence" || req.harnessEvidence) ? { gatesObserved: evidence.bundle.gatesObserved } : {}),
     ...(ranMode ? { evaluatorMode: ranMode } : {}),
     // Inputs the guard refused this role (see `degraded`). Only READ tools count: a refused write or
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
   };
+  // Evidence that observed NO gate is loud: a `status: blocked` bundle alone read like any other
+  // grade, while every contracted command had been refused or skipped. The fix is in the contract.
+  if (result.gatesObserved === 0 && evidence) {
+    const lines = noGateErrors(evidence.bundle).filter((l) => !result.errors.includes(l));
+    if (lines.length) {
+      result.errors = [...result.errors, ...lines];
+      warn(`role-run-${roleKind}: ${lines[0]}`);
+    }
+  }
   if (res.limitHit?.kind === "auth") {
     // The chain stopped on this attempt (see the fallback loop): name whose login failed + the fix.
     const hint = authRemediationHint(ranBackend);
@@ -2872,7 +2887,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       // Static verify lint (T2): the agreement is decided HERE, once, so no surface re-derives it
       // from `resultText`. An agreement over verify lines the harness executor would refuse is void —
       // the same rule the build loop's verify-probe applies, minus the spawn.
-      const lint = lintVerifyCommands(contract, ctx.config.build.verifyCommands);
+      const lint = lintVerifyCommands(contract, ctx.config.build.verifyCommands, { root: workspace });
       const agreement = parseContractAgreement(result.resultText);
       const downgraded = lint.length > 0 && agreement.status !== "rejected";
       result.contractAgreement = downgraded ? { status: "rejected", caveats: [] } : agreement;
@@ -2947,7 +2962,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         result.outPath = req.contractPath;
         // Static verify lint over the text just persisted: advisory for the drafter (still ok) —
         // the contract-evaluator run is where an agreement over these lines is downgraded.
-        const lint = lintVerifyCommands(signed.text, ctx.config.build.verifyCommands);
+        const lint = lintVerifyCommands(signed.text, ctx.config.build.verifyCommands, { root: workspace });
         if (lint.length) {
           result.verifyLint = lint;
           const msg =

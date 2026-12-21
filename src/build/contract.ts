@@ -257,7 +257,7 @@ export async function negotiateContract(
       // A BEHAVIORAL failure is expected pre-build and does not bounce; neither does a TIMEOUT
       // (a slow suite under `build.verifyTimeoutSeconds` says nothing about the command as written).
       const brokenCommands: string[] = [];
-      for (const cmd of extractVerifyCommands(proposal)) {
+      for (const cmd of extractVerifyCommands(proposal, { root: workspaceDir ?? ctx.root })) {
         // build.verifyCommands = the explicit opt-in past the executor's argv[0] allowlist.
         const o = await exec(workspaceDir ?? ctx.root, cmd, {
           allowPrefixes: ctx.config.build.verifyCommands,

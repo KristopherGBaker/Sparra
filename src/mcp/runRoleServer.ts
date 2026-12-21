@@ -177,6 +177,9 @@ export function buildRunRolePayload(
         ...(r.reportPathSource ? { reportPathSource: r.reportPathSource } : {}),
         // The runner-owned evidence bundle, only when the evaluator ran with harness evidence.
         ...(r.evidencePath ? { evidencePath: r.evidencePath } : {}),
+        // How many bundle entries ran to an exit code (0 included — that is the loud case, with
+        // "observed no gate" lines in `errors`). A number, holdout-safe.
+        ...(r.gatesObserved !== undefined ? { gatesObserved: r.gatesObserved } : {}),
         // The final attempt's requested / effective evaluator mode (+ the `auto` reason). Metadata only.
         ...(r.evaluatorMode ? { evaluatorMode: r.evaluatorMode } : {}),
         outPath: r.outPath,
