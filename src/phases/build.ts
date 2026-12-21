@@ -1557,7 +1557,7 @@ export async function cmdBuild(
         const rerunBad = (
           await rerunVerifyCommands(
             workspaceDir,
-            extractVerifyCommands(contract.text),
+            extractVerifyCommands(contract.text, { root: workspaceDir }),
             FLAKINESS_RERUNS,
             d.execVerifyCommand,
             ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist

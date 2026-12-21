@@ -40,6 +40,12 @@ Classify from the canonical summary before changing the artifact:
 - **Timeout vs failure** — "TIMED OUT after Ns" (rerun status `timeout`, evidence "not observed") is
   the executor's bound, not a failing exit: raise `build.verifyTimeoutSeconds` or speed the suite up;
   only a real nonzero exit is a failure to send back to the generator.
+- **`gatesObserved: 0` / `errors` says "evidence mode observed no gate: N command(s) refused/skipped"**
+  — the evaluator graded without one runner-observed exit code: every verify line was refused,
+  skipped as a script block, timed out or not found (the next `errors` line names them). Don't send
+  this back to the generator. Fix the contract's "I will verify by" lines: one allowlisted command per
+  backtick span or per line of a `bash` fence — no prose list items, labels or heredoc/loop scripts —
+  then re-grade. A gate listed in `build.verifyCommands` also runs when the section names it.
 - A judge reporting an empty submodule folder or a build missing a vendored package: worktrees
   initialize submodules during provisioning (`git.provisionDeps.submodules`, default on), offline
   from your checkout's own module repos when they hold the pinned commit. A failed init is logged

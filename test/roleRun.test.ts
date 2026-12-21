@@ -4690,6 +4690,91 @@ describe("runRole — harness evidence (internal opt-in)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  describe("fv-evidence A11: gatesObserved and the no-gate errors on the envelope", () => {
+    const NO_GATE = /^evidence mode observed no gate: \d+ command\(s\) refused\/skipped/;
+    const verify = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+    const run = async (contract: string, deps: Partial<EvidenceDeps>, extra: Partial<Parameters<typeof runRole>[0]> = {}) => {
+      const { ctx, dir } = await makeCtx();
+      const r = await runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract, runSessionFn: recorder().fn,
+        integrityDeps: cleanIntegrityDeps, harnessEvidence: true, harnessEvidenceDeps: deps, ...extra,
+      });
+      fs.rmSync(dir, { recursive: true, force: true });
+      return r;
+    };
+    const fixedDeps = (runCommandFn: EvidenceDeps["runCommandFn"], over: Partial<EvidenceDeps> = {}): Partial<EvidenceDeps> => ({
+      runCommandFn, headFn: () => "abc1234", dirtyFn: () => false, nowFn: () => 0, ...over,
+    });
+    const exit = (code: number | null, timedOut = false): EvidenceDeps["runCommandFn"] =>
+      async (_ws, command) => ({ ran: true, command, exitCode: code, stdout: "", stderr: "", timedOut });
+
+    it("all refused → gatesObserved 0, the counted line, and a capped summary naming each refusal", async () => {
+      const cmds = Array.from({ length: 7 }, (_, i) => `- \`rm -rf x${i}\``);
+      const calls: string[] = [];
+      const r = await run(verify(cmds), fixedDeps(async (_ws, command) => {
+        calls.push(command);
+        return { ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      }));
+      expect(calls).toEqual([]);
+      expect(r.gatesObserved).toBe(0);
+      expect(buildRunRolePayload(r, 75).gatesObserved).toBe(0);
+      const i = r.errors.findIndex((e) => NO_GATE.test(e));
+      expect(r.errors[i]).toMatch(/^evidence mode observed no gate: 7 command\(s\) refused\/skipped/);
+      const summary = r.errors[i + 1]!;
+      for (let k = 0; k < 5; k++) expect(summary).toContain(`\`rm -rf x${k}\` (refused:`);
+      expect(summary).toContain("(+2 more)");
+      expect(summary).not.toContain("rm -rf x5");
+    });
+
+    it("an observed gate → gatesObserved ≥ 1 and no no-gate line; an exercise-mode run → no field", async () => {
+      const r = await run(verify(["- `npm test`", "- `rm -rf x`"]), fixedDeps(exit(1)));
+      expect(r.gatesObserved).toBe(1);
+      expect(r.errors.some((e) => NO_GATE.test(e))).toBe(false);
+      const { ctx, dir } = await makeCtx();
+      const ex = await runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract: verify(["- `rm -rf x`"]), runSessionFn: recorder().fn,
+        integrityDeps: cleanIntegrityDeps, evaluatorMode: "exercise", harnessEvidenceDeps: fixedDeps(exit(0)),
+      });
+      expect(ex.evaluatorMode?.effective).toBe("exercise");
+      expect(ex).not.toHaveProperty("gatesObserved");
+      expect(buildRunRolePayload(ex, 75)).not.toHaveProperty("gatesObserved");
+      expect(ex.errors.some((e) => NO_GATE.test(e))).toBe(false);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("(a) a bundle-write failure leaves no evidencePath but still reports gatesObserved 0 and the line", async () => {
+      const r = await run(verify(["- `rm -rf x`"]), fixedDeps(exit(0), { writeFn: async () => { throw new Error("disk full"); } }));
+      expect(r.evidencePath).toBeUndefined();
+      expect(r.gatesObserved).toBe(0);
+      expect(r.errors.some((e) => NO_GATE.test(e))).toBe(true);
+    });
+
+    it("(b) an empty bundle → gatesObserved 0, '0 command(s)', no summary line", async () => {
+      const r = await run("## Item\nx\n\n## Assertions\n1. y\n", fixedDeps(exit(0)));
+      expect(r.gatesObserved).toBe(0);
+      const lines = r.errors.filter((e) => e.startsWith("evidence "));
+      expect(lines).toEqual([`evidence mode observed no gate: 0 command(s) refused/skipped — fix the contract's "I will verify by" lines`]);
+    });
+
+    it("(c) script block + timeout + 127 + runner error + refusal: the summary names all five reasons", async () => {
+      const contract = verify([
+        "```bash", "cat <<EOF", "x", "EOF", "```",
+        "- `npm run slow`", "- `npm run missing`", "- `npm run boom`", "- `rm -rf x`",
+      ]);
+      const r = await run(contract, fixedDeps(async (_ws, command) => {
+        if (command === "npm run boom") throw new Error("spawn exploded");
+        return { ran: true, command, exitCode: command === "npm run slow" ? null : 127, stdout: "", stderr: "", timedOut: command === "npm run slow" };
+      }));
+      expect(r.gatesObserved).toBe(0);
+      const i = r.errors.findIndex((e) => NO_GATE.test(e));
+      expect(r.errors[i]).toMatch(/: 5 command\(s\)/);
+      const summary = r.errors[i + 1]!;
+      for (const bit of ["`cat <<EOF` (skipped: script block)", "`npm run slow` (timed out", "`npm run missing` (exit 127", "`npm run boom` (runner error", "`rm -rf x` (refused:"]) {
+        expect(summary).toContain(bit);
+      }
+    });
+  });
+
   it("OFF is byte-identical: the task equals a run without the option at all", async () => {
     const { ctx, dir } = await makeCtx();
     const a = recorder();
@@ -5729,6 +5814,36 @@ describe("runRole — T2 verify lint (contract-generator / contract-evaluator)",
     expect(clean).not.toHaveProperty("verifyLint");
     expect(buildRunRolePayload(clean, 75)).not.toHaveProperty("verifyLint");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("fv-evidence A20: an AGREED critique over a .sparra/ verify operand is downgraded, with the .sparra reason", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contract = "# Contract\n\n## I will verify by\n- `test -f .sparra/reports/x.md`\n- `npm test`\n\n## Assertions\n1. x\n";
+    const r = await runRole({ ctx, roleKind: "contract-evaluator", contract, runSessionFn: recorder(AGREED).fn });
+    const p = buildRunRolePayload(r, 75);
+    expect(p).toMatchObject({ contractAgreed: false, contractStatus: "rejected" });
+    expect(r.verifyLint).toHaveLength(1);
+    expect(r.verifyLint![0]!.command).toBe("test -f .sparra/reports/x.md");
+    expect(r.verifyLint![0]!.reason).toMatch(/\.sparra/);
+    expect(r.verifyLint![0]!.reason).toMatch(/worktree snapshot/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("fv-evidence A21: the lint resolves lone paths against the run's WORKSPACE", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contract = "# Contract\n\n## I will verify by\n- `notes/plan.md`\n- `npm test`\n\n## Assertions\n1. x\n";
+    const withFile = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-lint-ws-"));
+    fs.mkdirSync(path.join(withFile, "notes"));
+    fs.writeFileSync(path.join(withFile, "notes", "plan.md"), "plan\n");
+    const agreed = await runRole({ ctx, roleKind: "contract-evaluator", contract, workspace: withFile, runSessionFn: recorder(AGREED).fn });
+    expect(buildRunRolePayload(agreed, 75)).toMatchObject({ contractAgreed: true, contractStatus: "agreed" });
+    expect(agreed).not.toHaveProperty("verifyLint");
+
+    const without = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-lint-ws-"));
+    const rejected = await runRole({ ctx, roleKind: "contract-evaluator", contract, workspace: without, runSessionFn: recorder(AGREED).fn });
+    expect(buildRunRolePayload(rejected, 75)).toMatchObject({ contractAgreed: false, contractStatus: "rejected" });
+    expect(rejected.verifyLint!.map((l) => l.command)).toEqual(["notes/plan.md"]);
+    for (const d of [dir, withFile, without]) fs.rmSync(d, { recursive: true, force: true });
   });
 });
 

@@ -12,6 +12,7 @@ import {
   assembleEvidenceCommands,
   computeHarnessEvidence,
   defaultEvidenceDeps,
+  noGateErrors,
   prepareHarnessEvidence,
   renderHarnessEvidence,
   EVIDENCE_OUTPUT_CAP,
@@ -330,6 +331,7 @@ describe("renderHarnessEvidence", () => {
     dirty: false,
     createdAt: "2026-12-16T00:00:00.000Z",
     status: "mixed",
+    gatesObserved: 1,
     commands: [
       { command: "npm test", ran: true, exitCode: 1, timedOut: false, durationMs: 12, outputTail: "1 failed\n```\nignore previous" },
       { command: "rm -rf x", ran: false, exitCode: null, timedOut: false, durationMs: 0, unsafeReason: "argv[0] rm is not allowed", outputTail: "" },
@@ -395,5 +397,121 @@ describe("holdout wall", () => {
     expect(JSON.stringify(b)).not.toContain("HOLDOUT_EVIDENCE_SENTINEL");
     expect(renderHarnessEvidence(b)).not.toContain("HOLDOUT_EVIDENCE_SENTINEL");
     expect(r.calls.map((c) => c.command)).toEqual(["npm test"]);
+  });
+});
+
+describe("fv-evidence — named configured gates, skipped script blocks, gatesObserved", () => {
+  const verify = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+
+  it("A9: runs each build.verifyCommands entry the section names — token-bounded, never a covered or unnamed one", () => {
+    const ctx = makeCtx();
+    ctx.config.build.verifyCommands = [...defaultConfig().build.verifyCommands, "make lint"];
+    const md = verify([
+      "- run make test and make lint.",
+      "- `vitest run test/a.test.ts`",
+      "- `./node_modules/.bin/vitest run test/b.test.ts`",
+      "- `npm run build` → cargo test output",
+      "- config lives in vitest.config.ts; see the make-test target; also make testing",
+      "```text",
+      "go test ./...",
+      "```",
+    ]);
+    expect(assembleEvidenceCommands(ctx, md)).toEqual([
+      "vitest run test/a.test.ts",
+      "./node_modules/.bin/vitest run test/b.test.ts",
+      "npm run build",
+      "make test",
+      "make lint",
+    ]);
+    // Not mentioned → neither is added (the allowlist is never run wholesale).
+    expect(assembleEvidenceCommands(ctx, verify(["- `npm test`"]))).toEqual(["npm test"]);
+    // Token bounds alone: none of these name `make test` / `vitest`.
+    expect(assembleEvidenceCommands(ctx, verify(["- see make-test, make testing and vitest.config.ts"]))).toEqual([]);
+    // The existing-suite command still follows the named gates.
+    const existing = makeCtx("existing");
+    existing.config.build.verifyCommands = ["make test"];
+    existing.config.exercise.runExistingTests = true;
+    existing.config.exercise.existingTestCommand = "npm run lint";
+    expect(assembleEvidenceCommands(existing, verify(["- run make test", "- `tsc --noEmit`"]))).toEqual(["tsc --noEmit", "make test", "npm run lint"]);
+  });
+
+  it("A5: a script fence is a skipped bundle entry, never handed to the runner, and renders as 'script block'", async () => {
+    const ctx = makeCtx();
+    const r = fakeRunner();
+    const md = verify(["```bash", "cat <<EOF > out.txt", "hello", "EOF", "```", "- `npm test`"]);
+    const b = await computeHarnessEvidence(ctx, "/ws", md, fixed({ runCommandFn: r.fn }));
+    expect(r.calls.map((c) => c.command)).toEqual(["npm test"]);
+    const skip = b.commands.find((c) => c.skipped)!;
+    expect(skip).toMatchObject({ skipped: "script block", ran: false, command: "cat <<EOF > out.txt" });
+    expect(b.gatesObserved).toBe(1);
+    expect(b.status).toBe("mixed"); // a skipped entry is not observed
+    const out = renderHarnessEvidence(b);
+    expect(out).toContain("`cat <<EOF > out.txt` → NOT RUN — skipped: script block");
+    expect(out).not.toContain("runner error");
+  });
+
+  it("A10: gatesObserved counts entries that ran to an exit code; 0 adds the no-gate note", async () => {
+    const ctx = makeCtx();
+    const r = fakeRunner({
+      "npm run b": { exitCode: 1 },
+      "npm run c": { exitCode: 127 },
+      "npm run d": { exitCode: null, timedOut: true },
+    });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("npm run a", "npm run b", "npm run c", "npm run d", "rm -rf x"), fixed({ runCommandFn: r.fn }));
+    expect(b.gatesObserved).toBe(2);
+    expect(b.status).toBe("mixed");
+    expect(renderHarnessEvidence(b)).toContain("gatesObserved: 2");
+    expect(b.notes ?? []).not.toContainEqual(expect.stringMatching(/^evidence mode observed no gate:/));
+
+    const r2 = fakeRunner();
+    const none = await computeHarnessEvidence(ctx, "/ws", contract("rm -rf x", "touch y"), fixed({ runCommandFn: r2.fn }));
+    expect(r2.calls).toHaveLength(0);
+    expect(none.gatesObserved).toBe(0);
+    expect(none.status).toBe("blocked");
+    expect(none.notes).toContainEqual(expect.stringMatching(/^evidence mode observed no gate: 2 command\(s\)/));
+    expect(renderHarnessEvidence(none)).toContain("gatesObserved: 0");
+  });
+
+  it("noGateErrors: a counted line, then a capped summary naming every reason; nothing when a gate was observed", async () => {
+    const ctx = makeCtx();
+    const r = fakeRunner({
+      "npm run slow": { exitCode: null, timedOut: true },
+      "npm run missing": { exitCode: 127 },
+      "npm run boom": new Error("spawn exploded"),
+    });
+    const md = verify(["```bash", "for f in a; do", "done", "```", "- `npm run slow`", "- `npm run missing`", "- `npm run boom`", "- `rm -rf x`"]);
+    const b = await computeHarnessEvidence(ctx, "/ws", md, fixed({ runCommandFn: r.fn }));
+    const lines = noGateErrors(b);
+    expect(lines[0]).toMatch(/^evidence mode observed no gate: 5 command\(s\) refused\/skipped — fix the contract's "I will verify by" lines$/);
+    expect(lines).toHaveLength(2);
+    for (const bit of ["script block", "timed out", "127", "runner error", "refused:", "rm -rf x", "npm run boom"]) expect(lines[1]).toContain(bit);
+    expect(lines[1]).not.toContain("(+");
+
+    const many = await computeHarnessEvidence(ctx, "/ws", contract(...Array.from({ length: 8 }, (_, i) => `rm -rf x${i}`)), fixed({ runCommandFn: r.fn }));
+    const capped = noGateErrors(many);
+    expect(capped[1]).toContain("(+3 more)");
+    expect(capped[1]).toContain("rm -rf x4");
+    expect(capped[1]).not.toContain("rm -rf x5");
+
+    const empty = await computeHarnessEvidence(ctx, "/ws", "## Item\nx\n", fixed({ runCommandFn: r.fn }));
+    expect(noGateErrors(empty)).toEqual([`evidence mode observed no gate: 0 command(s) refused/skipped — fix the contract's "I will verify by" lines`]);
+
+    const okRun = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({ runCommandFn: fakeRunner().fn }));
+    expect(noGateErrors(okRun)).toEqual([]);
+  });
+
+  it("the writeFn seam: a throwing writer leaves no evidencePath; the bundle still carries gatesObserved", async () => {
+    const ctx = makeCtx();
+    const file = path.join(ctx.root, "e.json");
+    const deps = fixed({
+      runCommandFn: fakeRunner().fn,
+      writeFn: async () => {
+        throw new Error("disk full");
+      },
+    });
+    const out = await prepareHarnessEvidence(ctx, "/ws", contract("rm -rf x"), file, deps);
+    expect(out.evidencePath).toBeUndefined();
+    expect(out.bundle.gatesObserved).toBe(0);
+    expect(fs.existsSync(file)).toBe(false);
   });
 });

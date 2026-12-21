@@ -8,6 +8,8 @@ import {
   runVerifyCommand,
   unsafeExecReason,
   extractVerifyCommands,
+  extractVerifyEntries,
+  SCRIPT_BLOCK,
   classifyExec,
   rerunVerifyCommands,
   spawnCpuLoad,
@@ -300,7 +302,7 @@ describe("classifyExec — usage vs behavioral vs ok", () => {
 });
 
 describe("extractVerifyCommands — bounded to the 'I will verify by' section", () => {
-  it("extracts backticked-in-prose AND plain list-item commands (exactly those 3)", () => {
+  it("extracts backticked commands only — a plain list item is NOT a command (back-compat, fv-evidence A6)", () => {
     const md = [
       "# Contract — x",
       "## I will build",
@@ -313,7 +315,7 @@ describe("extractVerifyCommands — bounded to the 'I will verify by' section", 
       "1. `some-other-command --flag` exits 0.",
       "- assertion list item command",
     ].join("\n");
-    expect(extractVerifyCommands(md)).toEqual(["npm run typecheck", "npm test", "mytool add 2 3"]);
+    expect(extractVerifyCommands(md)).toEqual(["npm run typecheck", "mytool add 2 3"]);
   });
 
   it("yields [] when the section is absent (no probe)", () => {
@@ -322,6 +324,108 @@ describe("extractVerifyCommands — bounded to the 'I will verify by' section", 
 
   it("yields [] for an empty section (stops at the immediately-following heading)", () => {
     expect(extractVerifyCommands("## I will verify by\n## Assertions\n- `npm test`\n")).toEqual([]);
+  });
+});
+
+describe("extractVerifyEntries — backtick spans and shell fences only (fv-evidence)", () => {
+  const REPO = path.resolve(__dirname, "..");
+  const section = (lines: string[]) => `# C\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. \`npm run never\` exits 0\n`;
+
+  it("A1: the Silverpoint shapes extract exactly the four real commands", () => {
+    const md = section([
+      "- **Suite:** make test",
+      "- **Touched suites:**",
+      "- `**Suite:**`",
+      "- `**Lint:**` `npm run lint`",
+      "- **Build:** `tsc`",
+      "- backs up the files the patch touches and applies it;",
+      "  then compare each with `cmp` against the backup",
+      "  → `RED refusal`",
+      "- `src/build/exec.ts`",
+      "- `make build`",
+      "Run `npm run typecheck` first",
+    ]);
+    expect(fs.statSync(path.join(REPO, "src/build/exec.ts")).isFile()).toBe(true); // the fixture's premise
+    expect(extractVerifyCommands(md, { root: REPO })).toEqual(["npm run lint", "tsc", "make build", "npm run typecheck"]);
+  });
+
+  it("A2: lone-path contrast — a non-file span, an executable script and a line-leading token are kept", () => {
+    expect(extractVerifyCommands(section(["- `src/build/exec.ts`"]), { root: REPO, isFile: () => false })).toEqual(["src/build/exec.ts"]);
+    expect(fs.statSync(path.join(REPO, "scripts/bump-version.sh")).mode & 0o111).not.toBe(0);
+    expect(extractVerifyCommands(section(["- `./scripts/bump-version.sh`"]), { root: REPO })).toEqual(["./scripts/bump-version.sh"]);
+    expect(extractVerifyCommands(section(["- `tsc`"]), { root: REPO })).toEqual(["tsc"]);
+    // No root ⇒ the lone-path rule is off (nothing to resolve against).
+    expect(extractVerifyCommands(section(["- `src/build/exec.ts`"]))).toEqual(["src/build/exec.ts"]);
+  });
+
+  it("A3: a bash fence splits per line ($ stripped, # skipped) and its # line does not end the section; a text fence gives nothing", () => {
+    const md = section(["```bash", "npm test", "# comment", "", "$ npm run lint", "```", "- `swift build`"]);
+    expect(extractVerifyCommands(md)).toEqual(["npm test", "npm run lint", "swift build"]);
+    for (const info of ["text", "json"]) {
+      const e = extractVerifyEntries(section([`\`\`\`${info}`, "npm test", "```"]));
+      expect(e.commands).toEqual([]);
+      expect(e.skipped).toEqual([]);
+    }
+    expect(extractVerifyCommands(section(["~~~sh", "make test", "~~~"]))).toEqual(["make test"]);
+    expect(extractVerifyCommands(section(["```console", "$ go test ./...", "```"]))).toEqual(["go test ./..."]);
+  });
+
+  it("A4: heredoc, line-continuation and control-construct fences are one 'script block' skip each", () => {
+    const fences = [
+      ["```bash", "cat <<EOF > x.txt", "hello", "EOF", "```"],
+      ["```sh", "npm test -- \\", "  --reporter dot", "```"],
+      ["```", "for f in a b; do", "  echo $f", "done", "```"],
+      ["```bash", "if true; then", "  npm test", "fi", "```"],
+      ["```bash", "{", "  npm test", "}", "```"],
+    ];
+    for (const f of fences) {
+      const e = extractVerifyEntries(section(f));
+      expect(e.commands).toEqual([]);
+      expect(e.skipped).toHaveLength(1);
+      expect(e.skipped[0]!.reason).toBe(SCRIPT_BLOCK);
+      expect(e.skipped[0]!.text).toBe(f[1]!.trim());
+    }
+    expect(SCRIPT_BLOCK).toBe("script block");
+  });
+
+  it("adversaries: arrows, spans after the arrow, mid-prose tokens, label prefixes, checkboxes, numbered lists", () => {
+    expect(extractVerifyCommands(section(["- `npm test` → `exit 0`"]))).toEqual(["npm test"]);
+    expect(extractVerifyCommands(section(["- expect -> `npm test`"]))).toEqual([]); // the span is output
+    expect(extractVerifyCommands(section(["- `echo a->b` prints it"]))).toEqual(["echo a->b"]); // arrow inside the span
+    expect(extractVerifyCommands(section(["- then run `tsc` again"]))).toEqual([]);
+    expect(extractVerifyCommands(section(["- then run `tsc --noEmit` again"]))).toEqual(["tsc --noEmit"]);
+    expect(extractVerifyCommands(section(["- **Types**: `tsc`"]))).toEqual(["tsc"]);
+    expect(extractVerifyCommands(section(["- `**Types:**` `tsc`"]))).toEqual(["tsc"]);
+    expect(extractVerifyCommands(section(["- [ ] `tsc`"]))).toEqual(["tsc"]);
+    expect(extractVerifyCommands(section(["1. `make`", "2) `cargo test`"]))).toEqual(["make", "cargo test"]);
+    // A lone path to an existing file is skipped wherever it is; the next qualifying span still counts.
+    expect(extractVerifyCommands(section(["- `package.json` `npm test`"]), { root: REPO })).toEqual(["npm test"]);
+    // A lone path to a DIRECTORY is not a "file" — kept as written (the executor/lint judges it).
+    expect(extractVerifyCommands(section(["- `src`"]), { root: REPO })).toEqual(["src"]);
+    // A path WITH arguments is a command, never the lone-path rule.
+    expect(extractVerifyCommands(section(["- `package.json --x`"]), { root: REPO })).toEqual(["package.json --x"]);
+  });
+
+  it("fence adversaries: a heading inside a fence, an unclosed fence, a longer closing marker, an empty fence", () => {
+    const inFence = section(["```bash", "## not a heading", "npm test", "```", "- `npm run lint`"]);
+    expect(extractVerifyCommands(inFence)).toEqual(["npm test", "npm run lint"]);
+    // An unclosed fence runs to the end of the document: nothing in it (or after it) is a command.
+    const unclosed = extractVerifyEntries("## I will verify by\n```bash\nnpm test\n## Assertions\n1. `npm run x`\n");
+    expect(unclosed.commands).toEqual([]);
+    expect(unclosed.skipped.map((s) => s.reason)).toEqual(["unclosed fence"]);
+    expect(extractVerifyCommands(section(["```bash", "npm test", "````", "- `tsc --noEmit`"]))).toEqual(["npm test", "tsc --noEmit"]);
+    expect(extractVerifyEntries(section(["```bash", "", "# only a comment", "```"]))).toMatchObject({ commands: [], skipped: [] });
+  });
+
+  it("scanText drops non-shell fences, script fences and post-arrow text, keeps prose and shell lines", () => {
+    const e = extractVerifyEntries(
+      section(["- run make test → then cargo test", "```text", "go test ./...", "```", "```bash", "cat <<EOF", "EOF", "```", "```bash", "npm run lint", "```"])
+    );
+    expect(e.scanText).toContain("run make test");
+    expect(e.scanText).toContain("npm run lint");
+    expect(e.scanText).not.toContain("cargo test");
+    expect(e.scanText).not.toContain("go test");
+    expect(e.scanText).not.toContain("cat <<EOF");
   });
 });
 
@@ -624,5 +728,37 @@ describe("lintVerifyCommands (T2: static verify-line lint, no spawn)", () => {
 
   it("a contract without a verify section lints clean", () => {
     expect(lintVerifyCommands("# C\n\n## Assertions\n1. x\n", [])).toEqual([]);
+  });
+
+  it("fv-evidence A8: a verify section of only prose list items lints clean (prose is not a command)", () => {
+    const md = "# C\n\n## I will verify by\n- backs up the files the patch touches and applies it;\n- **Suite:** make test\n- npm test → exit 0\n\n## Assertions\n1. x\n";
+    expect(lintVerifyCommands(md, [])).toEqual([]);
+  });
+
+  it("fv-evidence A13: a .sparra/ operand is flagged with the worktree-snapshot reason, under any allowlist", () => {
+    const two = verify(["test -f .sparra/reports/x.md", "cat .sparra/contracts/a.md"]);
+    const lint2 = lintVerifyCommands(two, ["test -f", "cat"]);
+    expect(lint2).toHaveLength(2);
+    for (const l of lint2) {
+      expect(l.reason).toContain(".sparra/");
+      expect(l.reason).toMatch(/worktree snapshot/);
+    }
+    expect(lintVerifyCommands(verify(["test -f docs/x.md"]), ["test -f", "cat"])).toEqual([]);
+
+    const shapes = ["test -f .sparra/reports/x.md", "cat ./.sparra/contracts/a.md", "ls .sparra", "node scripts/check.mjs --file=.sparra/reports/x.md"];
+    for (const allow of [defaultConfig().build.verifyCommands, ["test -f", "cat", "ls"]]) {
+      const lint = lintVerifyCommands(verify(shapes), allow);
+      expect(lint.map((l) => l.command)).toEqual(shapes);
+      for (const l of lint) {
+        expect(l.reason).toMatch(/\.sparra/);
+        expect(l.reason).toMatch(/worktree snapshot/);
+        expect(l.reason).not.toContain("is not a known build/test runner");
+      }
+    }
+    // Near misses: `sparra` without the leading-dot path segment.
+    expect(lintVerifyCommands(verify(["test -f docs/sparra-notes.md", "cat foo.sparra.txt"]), ["test -f", "cat", "ls"])).toEqual([]);
+    // Quoted operands and an allowlisted runner are flagged too; `.sparra-old/` is not `.sparra/`.
+    expect(lintVerifyCommands("## I will verify by\n```bash\nnpm test -- \".sparra/x\"\n```\n", [])).toHaveLength(1);
+    expect(lintVerifyCommands(verify(["ls docs/.sparra-old/x"]), ["ls"])).toEqual([]);
   });
 });

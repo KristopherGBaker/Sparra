@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
@@ -14,13 +15,17 @@ import { stringProcessEnv } from "./env.ts";
  *     executor-only rejections (shell metacharacters; argv[0] ALLOWLIST — unknown tools
  *     are rejected by default): a command that fails any rule is REPORTED as unsafe and
  *     never spawned.
- *   - `extractVerifyCommands` — pull the commands out of a contract's
- *     "## I will verify by" section (backticked or plain list items), bounded to that
- *     section (stops at the next heading).
+ *   - `extractVerifyEntries` / `extractVerifyCommands` — pull the commands out of a
+ *     contract's "## I will verify by" section: inline backtick spans and shell fences
+ *     only (prose list items, bold labels, lone file paths and post-arrow output are not
+ *     commands; a script fence is skipped as a "script block"), bounded to that section.
+ *   - `lintVerifyCommands` — the static (no-spawn) lint of those commands.
  *   - `classifyExec` — usage error (command not found / unknown flag / usage text)
  *     vs. behavioral failure vs. ok.
- * Consumers: the contract verify-PROBE (src/build/contract.ts) and the flakiness
- * RERUN gate (src/phases/build.ts). Both take the executor as an injectable dep.
+ * Consumers: the contract verify-PROBE (src/build/contract.ts), the flakiness RERUN gate
+ * (src/phases/build.ts), the harness evidence bundle (src/build/evidence.ts) and the
+ * run_role lint (src/build/roleRun.ts). The probe and the gate take the executor as an
+ * injectable dep; all of them share the one extractor.
  */
 
 /** Outcome of one executor invocation. `ran: false` ⇒ the safety rule rejected it (never spawned). */
@@ -254,35 +259,165 @@ export async function runVerifyCommand(
   });
 }
 
+/** Options for {@link extractVerifyEntries}. `root` is the workspace the commands run in — the lone
+ *  path rule resolves against it (absent ⇒ that rule is off). `isFile` is the seam for that rule:
+ *  true when the absolute path is an existing, regular, NON-executable file (real fs by default). */
+export interface VerifyExtractOptions {
+  root?: string;
+  isFile?: (absPath: string) => boolean;
+}
+
+/** A verify-section block the extractor recognised but will not hand to the executor. */
+export interface VerifySkip {
+  text: string;
+  reason: string;
+}
+
+/** What {@link extractVerifyEntries} found. `scanText` is the section's text with non-shell fences,
+ *  script fences and every post-arrow annotation removed — what a configured gate may be NAMED in. */
+export interface VerifyEntries {
+  commands: string[];
+  skipped: VerifySkip[];
+  scanText: string;
+}
+
+/** Skip reason for a fence that only makes sense as one shell script (see {@link isScriptFence}). */
+export const SCRIPT_BLOCK = "script block";
+const SKIP_TEXT_CAP = 80;
+
+function realIsDataFile(absPath: string): boolean {
+  try {
+    const st = fs.statSync(absPath);
+    return st.isFile() && (st.mode & 0o111) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Fence info strings whose lines are shell commands. Anything else (`text`, `json`, …) is output or
+ *  data shown for the reader, never a command. */
+const SHELL_FENCE_INFO = new Set(["", "sh", "bash", "shell", "zsh", "console"]);
+/** First words that mark a line as part of a multi-line control construct. */
+const CONTROL_KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac"]);
+
+/** A fence is a SCRIPT when its lines cannot run one-by-one as separate argv commands: a heredoc
+ *  (`<<`), a line continuation (trailing `\`), or a control construct spread over lines. Splitting it
+ *  would run fragments (`EOF`, `done`) as commands, so the whole fence is skipped instead. */
+function isScriptFence(lines: string[]): boolean {
+  return lines.some((l) => {
+    const t = l.trim();
+    if (t.includes("<<") || t.endsWith("\\") || t === "{" || t === "}") return true;
+    const first = t.split(/[\s;]+/)[0] ?? "";
+    return CONTROL_KEYWORDS.has(first);
+  });
+}
+
+/** Masks every backtick span with spaces, so an arrow INSIDE a span (`a -> b`) is not an annotation. */
+function maskSpans(line: string): string {
+  return line.replace(/`[^`]*`/g, (m) => " ".repeat(m.length));
+}
+
+/** Index of the first `→`/`->` outside backtick spans, or the line length when there is none. */
+function arrowIndex(line: string): number {
+  const m = maskSpans(line).match(/→|->/);
+  return m?.index ?? line.length;
+}
+
+const BOLD_LABEL = /^\*\*[^*]+\*\*:?$/;
+
+/** True when the text before a span is only list scaffolding — a list marker, a checkbox, bold
+ *  labels (plain or backticked). A single-token span counts as a command only there: mid-prose, a
+ *  one-word span (`cmp`, `tsc`) is a mention, not an instruction. */
+function isLeadingPosition(prefix: string): boolean {
+  let rest = prefix.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s*/, "");
+  for (;;) {
+    const next = rest.replace(/^\s*(?:\*\*[^*]+\*\*:?|`\*\*[^`]*\*\*:?`:?)\s*/, "");
+    if (next === rest) break;
+    rest = next;
+  }
+  return rest.trim() === "";
+}
+
 /**
- * Extract the runnable commands from a contract's "## I will verify by" section — and ONLY
- * that section (stops at the next heading of any level). Two shapes per line:
- *   - a backticked command (in prose or a list item): the FIRST backtick span is the command
- *     (later spans are expected outputs, e.g. "prints \`5\`");
- *   - a plain list item with no backticks: the item text up to a "→"/"->" annotation.
- * A contract without the section (or with no commands) yields [] — no probe, no gate.
+ * Extract the runnable commands from a contract's "## I will verify by" section — and ONLY that
+ * section (it ends at the next heading; a `#` line inside a fence is not a heading). Commands come
+ * from two places only, because everything else in the section is prose a model wrote for a reader
+ * and the executor refusing 13 "commands" of it hides the real gates:
+ *   - inline lines: the FIRST qualifying backtick span before any `→`/`->` annotation (later spans
+ *     are expected outputs, e.g. "prints \`5\`"). Not qualifying: a span that is only a bold label,
+ *     a lone path to an existing non-executable file, and a single-token span after prose words.
+ *     A line with no backtick span — an unbackticked list item included — is never a command;
+ *   - shell fences (no info string, or sh/bash/shell/zsh/console): each non-empty, non-`#` line is
+ *     one command, a leading `$ ` stripped. A script fence ({@link isScriptFence}) gives no
+ *     commands and one {@link SCRIPT_BLOCK} skip; any other fence gives nothing and is not recorded.
+ * A contract without the section (or with no commands) yields no commands — no probe, no gate.
  */
-export function extractVerifyCommands(contractMd: string): string[] {
+export function extractVerifyEntries(contractMd: string, opts: VerifyExtractOptions = {}): VerifyEntries {
+  const out: VerifyEntries = { commands: [], skipped: [], scanText: "" };
   const lines = contractMd.split("\n");
   const start = lines.findIndex((l) => /^#{1,6}\s+I will verify by\b/i.test(l.trim()));
-  if (start < 0) return [];
-  const out: string[] = [];
+  if (start < 0) return out;
+  const isFile = opts.isFile ?? realIsDataFile;
+  const isLonePath = (span: string) => opts.root !== undefined && !/\s/.test(span) && isFile(path.resolve(opts.root, span));
+  const scan: string[] = [];
+  let fence: { marker: string; shell: boolean; body: string[] } | undefined;
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i]!;
-    if (/^#{1,6}\s/.test(line.trim())) break; // next heading → section over
-    const backtick = line.match(/`([^`]+)`/);
-    if (backtick) {
-      const cmd = backtick[1]!.trim();
-      if (cmd) out.push(cmd);
+    const t = line.trim();
+    if (fence) {
+      const close = t.match(/^(`{3,}|~{3,})$/);
+      if (close && close[1]![0] === fence.marker[0] && close[1]!.length >= fence.marker.length) {
+        const body = fence.body.filter((l) => l.trim() && !l.trim().startsWith("#"));
+        if (!fence.shell || !body.length) {
+          // output/data fence, or an empty one: contributes nothing
+        } else if (isScriptFence(body)) {
+          out.skipped.push({ text: clipSkip(body[0]!.trim()), reason: SCRIPT_BLOCK });
+        } else {
+          for (const l of body) {
+            const cmd = l.trim().replace(/^\$\s+/, "").trim();
+            if (cmd) out.commands.push(cmd);
+          }
+          scan.push(...body);
+        }
+        fence = undefined;
+      } else {
+        fence.body.push(line);
+      }
       continue;
     }
-    const listItem = line.match(/^\s*(?:[-*+]|\d+\.)\s+(.*)$/);
-    if (listItem) {
-      const cmd = listItem[1]!.split(/→|->/)[0]!.trim();
-      if (cmd) out.push(cmd);
+    const open = t.match(/^(`{3,}|~{3,})\s*([^\s`]*)/);
+    if (open) {
+      fence = { marker: open[1]!, shell: SHELL_FENCE_INFO.has(open[2]!.toLowerCase()), body: [] };
+      continue;
+    }
+    if (/^#{1,6}\s/.test(t)) break; // next heading → section over
+    const cut = arrowIndex(line);
+    scan.push(line.slice(0, cut));
+    for (const m of line.matchAll(/`([^`]+)`/g)) {
+      if (m.index! >= cut) break;
+      const span = m[1]!.trim();
+      if (!span || BOLD_LABEL.test(span)) continue;
+      if (isLonePath(span)) continue;
+      if (!/\s/.test(span) && !isLeadingPosition(line.slice(0, m.index))) continue;
+      out.commands.push(span);
+      break;
     }
   }
+  // An unclosed fence runs to the end of the document in markdown, so none of it is verify prose.
+  if (fence?.shell && fence.body.some((l) => l.trim())) {
+    out.skipped.push({ text: clipSkip(fence.body.find((l) => l.trim())!.trim()), reason: "unclosed fence" });
+  }
+  out.scanText = scan.join("\n");
   return out;
+}
+
+function clipSkip(text: string): string {
+  return text.length > SKIP_TEXT_CAP ? `${text.slice(0, SKIP_TEXT_CAP - 1)}…` : text;
+}
+
+/** The commands of {@link extractVerifyEntries} — what the probe, the rerun gate and the lint run on. */
+export function extractVerifyCommands(contractMd: string, opts: VerifyExtractOptions = {}): string[] {
+  return extractVerifyEntries(contractMd, opts).commands;
 }
 
 /** One "I will verify by" line the harness executor would refuse, and why. */
@@ -295,16 +430,32 @@ export interface VerifyLintFinding {
 export const VERIFY_LINT_MAX = 20;
 export const VERIFY_LINT_COMMAND_LEN = 160;
 
+/** A `.sparra` path operand: `.sparra/x`, `./.sparra/x`, bare `.sparra`, `--file=.sparra/x`. */
+const SPARRA_OPERAND = /(?:^|[=/])\.sparra(?:\/|$)/;
+
+/** The reason a verify command reads a `.sparra/` path, or null. Checked BEFORE the executor rule:
+ *  such a command may be allowlisted and still prove nothing, because `.sparra/` is gitignored and so
+ *  absent from the worktree snapshot the evaluator grades — the file is simply not there. */
+function sparraOperandReason(cmd: string): string | null {
+  const hit = cmd.split(/\s+/).map((t) => t.replace(/^['"]+|['"]+$/g, "")).some((t) => SPARRA_OPERAND.test(t));
+  return hit
+    ? `reads a .sparra/ path — .sparra/ is gitignored, so its files are not in the evaluator's worktree snapshot ` +
+        `and this check cannot see them; verify a tracked file or the command's own output instead`
+    : null;
+}
+
 /**
  * STATIC lint of a contract's verify lines — no spawn. Each {@link extractVerifyCommands} command
- * goes through the executor's own {@link unsafeExecReason} with the same allowlist
- * (`build.verifyCommands`), so a line flagged here is exactly one the harness would refuse to run.
- * Capped at {@link VERIFY_LINT_MAX} findings, each command cut to {@link VERIFY_LINT_COMMAND_LEN}.
+ * (extracted against `opts.root`, the workspace the commands run in) is checked for a `.sparra/`
+ * operand first, then goes through the executor's own {@link unsafeExecReason} with the same
+ * allowlist (`build.verifyCommands`), so a line flagged there is exactly one the harness would refuse
+ * to run. One finding per command. Capped at {@link VERIFY_LINT_MAX} findings, each command cut to
+ * {@link VERIFY_LINT_COMMAND_LEN}.
  */
-export function lintVerifyCommands(contractMd: string, allowPrefixes: string[] = []): VerifyLintFinding[] {
+export function lintVerifyCommands(contractMd: string, allowPrefixes: string[] = [], opts: VerifyExtractOptions = {}): VerifyLintFinding[] {
   const out: VerifyLintFinding[] = [];
-  for (const cmd of extractVerifyCommands(contractMd)) {
-    const reason = unsafeExecReason(cmd, allowPrefixes);
+  for (const cmd of extractVerifyCommands(contractMd, opts)) {
+    const reason = sparraOperandReason(cmd) ?? unsafeExecReason(cmd, allowPrefixes);
     if (reason) out.push({ command: cmd.slice(0, VERIFY_LINT_COMMAND_LEN), reason });
     if (out.length >= VERIFY_LINT_MAX) break;
   }

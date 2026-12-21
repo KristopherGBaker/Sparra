@@ -13,6 +13,7 @@ import {
   type RunRolePayload,
 } from "../src/mcp/runRoleServer.ts";
 import { z } from "zod";
+import { PARENT_SAFE_FIELDS, toParentSummary } from "../conductors/core/summary.ts";
 
 // The MCP server class is replaced by a recorder so a test can read the REAL registered `run_role`
 // input shape (it is an inline literal in `startRunRoleServer`). No transport is ever connected;
@@ -98,7 +99,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       fallbackFrom: true, sameModelGrade: true, verifyGateWarning: true, remapCount: true,
       degraded: true, deniedInputs: true, critiquePath: true, wipGapWarning: true, endReason: true,
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
-      evidencePath: true, evaluatorMode: true,
+      evidencePath: true, gatesObserved: true, evaluatorMode: true,
       reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
       verifyLint: true, contractAgreement: true,
     };
@@ -118,6 +119,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       authFailure: { backend: "codex", model: "gpt-complete", hint: "run `codex logout && codex login`" },
       sessionCostUsd: 15.06, sessionTokens: 4321, budgetExceeded: true,
       evidencePath: "/p/.sparra/evidence/role-run-evaluator-x.evidence.json",
+      gatesObserved: 3,
       evaluatorMode: { requested: "auto", effective: "evidence", reason: "r" },
       reviewPath: "/p/.sparra/reviews/role-run-reviewer-x.review.md",
       generatorReportPath: "/p/.sparra/gen-reports/role-run-generator-x.report.md",
@@ -136,7 +138,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
-      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "evaluatorMode",
+      "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "gatesObserved", "evaluatorMode",
       "reportPathSource",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
@@ -166,6 +168,18 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
     expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, evidencePath }), 75).evidencePath).toBe(evidencePath);
     expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict }), 75)).not.toHaveProperty("evidencePath");
     expect(buildRunRolePayload(baseResult({ roleKind: "generator", evidencePath }), 75)).not.toHaveProperty("evidencePath");
+  });
+
+  it("gatesObserved rides the EVALUATOR payload (0 included) and the parent summary; absent when the envelope lacks it", () => {
+    const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
+    const zero = buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, gatesObserved: 0 }), 75);
+    expect(zero.gatesObserved).toBe(0);
+    expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, gatesObserved: 2 }), 75).gatesObserved).toBe(2);
+    expect(toParentSummary(zero).gatesObserved).toBe(0);
+    expect(PARENT_SAFE_FIELDS).toContain("gatesObserved");
+    const none = buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict }), 75);
+    expect(none).not.toHaveProperty("gatesObserved");
+    expect(toParentSummary(none)).not.toHaveProperty("gatesObserved");
   });
 
   it("the EVALUATOR payload OMITS traceDir (its trace is holdout-bearing) and carries the verdict", () => {

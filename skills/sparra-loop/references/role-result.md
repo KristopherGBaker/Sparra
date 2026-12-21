@@ -23,6 +23,7 @@ reviewPath: string? # reviewer only: the runner-persisted, holdout-redacted find
 generatorReportPath: string? # generator only: the runner-persisted final report (.sparra/gen-reports/); a loop evaluator picks it up automatically
 selfAgreementStripped: true? # contract-generator only: it signed its own draft "CONTRACT: AGREED"; stripped before persisting — NOT agreement
 evidencePath: string? # evaluator only, final attempt in `evidence` mode: the runner-run gate bundle (.sparra/evidence/*.json)
+gatesObserved: number? # evaluator only, same gate (also when the bundle write failed): bundle entries that ran to an exit code; 0 → `errors` has "evidence mode observed no gate: …" + what was refused/skipped — fix the contract's verify lines, don't trust the grade
 evaluatorMode: object? # evaluator only: { requested, effective, reason? } — how the final attempt got its evidence (inspect|evidence|exercise; auto's reason)
 outPath: string?
 traceDir: string?

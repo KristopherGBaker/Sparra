@@ -122,4 +122,11 @@ describe("toParentSummary — evaluatorMode", () => {
     expect(kept.staleServer).toEqual(staleServer);
     expect(Object.keys(toParentSummary(fullEnvelope()))).not.toContain("staleServer");
   });
+
+  it("fv-evidence: gatesObserved is allowlisted — kept (0 included) when present, no key when absent", () => {
+    expect(PARENT_SAFE_FIELDS).toContain("gatesObserved");
+    expect(toParentSummary({ ...fullEnvelope(), gatesObserved: 0 }).gatesObserved).toBe(0);
+    expect(toParentSummary({ ...fullEnvelope(), gatesObserved: 3 }).gatesObserved).toBe(3);
+    expect(Object.keys(toParentSummary(fullEnvelope()))).not.toContain("gatesObserved");
+  });
 });

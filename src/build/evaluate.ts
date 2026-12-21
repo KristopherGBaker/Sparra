@@ -236,7 +236,7 @@ export async function evaluateItem(args: {
     requested: args.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto",
     inProcessMcp,
     mechanism: ctx.config.exercise.mechanism,
-    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText).length,
+    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText, workspaceDir).length,
   });
   const mode = modeRes.effective;
   const inspect = mode === "inspect";
