@@ -213,11 +213,25 @@ export interface BuildResult {
   runCap?: { cap: RunCapKnob; haltedItem: string };
 }
 
-export async function cmdBuild(
-  ctx: Ctx,
-  opts: { fresh?: boolean; only?: string; workspaceOverride?: string; quiet?: boolean; step?: Step[] } = {},
-  depOverrides: Partial<BuildDeps> = {}
-): Promise<BuildResult> {
+type BuildOpts = { fresh?: boolean; only?: string; workspaceOverride?: string; quiet?: boolean; step?: Step[] };
+
+/**
+ * Run the autonomous build. While it runs, `state.build.activeBuild` marks it live on disk (set and
+ * saved at entry, cleared and saved on every return and on a throw) — the one signal that tells a
+ * running build apart from a state.json some role run, plan or freeze rewrote.
+ */
+export async function cmdBuild(ctx: Ctx, opts: BuildOpts = {}, depOverrides: Partial<BuildDeps> = {}): Promise<BuildResult> {
+  ctx.store.data.build.activeBuild = { pid: process.pid, startedAt: new Date().toISOString() };
+  await ctx.store.save();
+  try {
+    return await runBuild(ctx, opts, depOverrides);
+  } finally {
+    delete ctx.store.data.build.activeBuild;
+    await ctx.store.save();
+  }
+}
+
+async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDeps>): Promise<BuildResult> {
   const d: BuildDeps = { ...defaultDeps, ...depOverrides };
   // Active wall-clock accounting starts at process entry — the idle gap since a prior process is
   // never counted. `foldElapsed` (below) folds each segment into the run + the active item.

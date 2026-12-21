@@ -183,6 +183,11 @@ export interface SparraState {
     /** Set when a RUN cap stopped the build (see phases/build.ts); cleared when `sparra build` next
      *  starts. Drives the "stopped by run cap" line in `sparra status`. */
     runStop?: RunStop;
+    /** Set (and saved) by `cmdBuild` at entry and cleared on every exit, so a reader can tell a
+     *  build that is RUNNING from a state.json a role run / plan / freeze merely rewrote (the
+     *  `sparra-loop-discipline` git guard counts a build as live only with this AND a fresh mtime).
+     *  Only `sparra build` sets it; a build killed by a signal leaves it until the next build. */
+    activeBuild?: { pid: number; startedAt: string };
   };
   /** Last SDK session id per role, for resume/fork. */
   sessions: Record<string, string>;

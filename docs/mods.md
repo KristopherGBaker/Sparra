@@ -99,11 +99,43 @@ They load in a fresh session. Because the marketplace is this checkout, edits ar
 - **Git guard.**
   - **Always refused:** `git checkout --ours/--theirs`, which drops the auto-merged regions of a
     conflicted file, and switching a worktree to main.
-  - **What counts as live:** a `sparra-role` worker is in flight, or `.sparra/state.json` was
-    written in the last 2 minutes.
-  - **Refused while live:** `reset --hard`, checking out or restoring files, `clean -f`, and `stash`.
-  - **Allowed with a note while live:** commit, merge and push. The note says to check
-    `.sparra/state.json` and the worker status rather than `ps`.
+  - **Scoped to the tree the command touches.** Each git segment of the line (split on `&&`, `||`,
+    `;`, `|`, newline) is judged against its own target: the session cwd, then any `cd <dir>`
+    earlier on the line, then that segment's `-C <dir>` (or `--work-tree`). Quotes, `.`, `..` and a
+    trailing `/` are normalized. A target is in a tree when it is the tree or below it. This is a
+    path-boundary match, so `/proj-unit-qs-2` is not in `/proj-unit-qs`. A discard in any segment
+    refuses the whole line. A `cd`/`-C` the mod can't resolve without a shell (`~`, `$VAR`) counts as
+    every live writer's tree.
+  - **Who writes where.** Each in-flight `sparra-role` worker is attributed from its `run_role`
+    args, else from its `Agent` launch prompt (matched to `agent.list()` by description), else from
+    that listed description itself (`roleKind`, `unitWorktree:`, `worktree: true`, `workspace:`):
+
+    | Live worker | Tree it writes (blocks) |
+    | --- | --- |
+    | generator with `unitWorktree: <n>` | `<dirname(root)>/<basename(root)>-unit-<n>` |
+    | generator without it | its `workspace`, else the main checkout |
+    | judge (evaluator / reviewer / contract roles) in place | its `workspace`, else the main checkout |
+    | judge with `worktree: true` | nothing: it writes only its own throwaway snapshot and never blocks |
+    | a worker nothing attributes | the main checkout only |
+
+  - **A live `sparra build`** blocks the main checkout and its recorded `build.workspaceDir`. It
+    counts as live only when `.sparra/state.json` changed in the last 2 minutes AND its
+    `build.activeBuild` is set. `cmdBuild` sets `{ pid, startedAt }` at entry and clears it on every
+    exit, including a throw. A build killed by a signal leaves it set until the next build. Why not
+    the mtime alone: `state.json` is also rewritten outside a build. Role runs save the unit-worktree
+    registry on create, repair and remove (`src/build/unitWorktree.ts`), and `ensureAutoProbed`
+    persists `autoSupported` when a role run loads. Plan, freeze, init, orient and finish write it
+    too. A fresh mtime alone was a false positive.
+  - **Refused in a live writer's tree:** `reset --hard`, checking out or restoring files (not
+    `restore --staged`), `clean -f`, and `stash` (not `list`/`show`/`apply`). The message names the
+    blocking worker(s), e.g. `live: 1 sparra-role worker(s) (U1 gen)`, or the build.
+  - **Allowed with a note in a live writer's tree:** commit, merge and push. The note says to check
+    `.sparra/state.json` and the worker status rather than `ps`. The same command in another tree
+    gets no note.
+  - **Tripwire link:** a refused discard in unit U's worktree records U as guard-blocked by those
+    writers. A guard-blocked unit is left out of the tripwire's idle list (note and toast). The note
+    says `U blocked by the live-run git guard`, and `/sparra-units list` shows it. The entry clears
+    once none of its blockers is in flight. A new session and `/sparra-units reset` clear it too.
 - **Brief and contract lint.**
   - Flags suite-count floors (judge-sandbox skips make the evaluator's count lower, so a floor can't
     be met), `echo $?` used as an exit check, and host-only or post-merge steps in a contract
@@ -203,6 +235,8 @@ Instead, `make setup-agy` bundles `PreToolUse` and `PostToolUse` command hooks
     `.sparra/state.json` mtime within 2 minutes.
   - While live, denies `git reset --hard`, file `checkout`, `restore` (without `--staged`),
     `clean -f`, and destructive `stash`.
+  - The agy port (`conductors/agy/hooks/guard.mjs`) keeps its own marker + mtime liveness, unchanged. It does not use the Claude
+    mod's per-tree scoping or `build.activeBuild`.
 
 ### Skipped on `agy` (optional UI / stateful conveniences)
 

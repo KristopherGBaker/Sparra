@@ -2,6 +2,7 @@ import type { HookCallbackMatcher, HookEvent, PreToolUseHookInput } from "@anthr
 import {
   allowReadInScope,
   allowUnitWorktreeGit,
+  allowUnitWorktreeGitApply,
   allowVerifyBash,
   denyAmbientMcp,
   denyAnyWrite,
@@ -125,8 +126,9 @@ export function mergeHooks(...configs: HookConfig[]): HookConfig {
  *  `verifyCommands` is non-empty, also AUTO-APPROVES those self-contained verification commands
  *  (typecheck/test/build) so the generator can verify its own work — the caller gates this to a
  *  worktree/branch boundary. `unitWorktreeGit` (a generator in a Sparra unit worktree ONLY — the
- *  caller gates it) also auto-approves plain `git add <paths>` / `git commit -m <msg>` and DENIES
- *  one naming a `.sparra/` control file (see `allowUnitWorktreeGit`). */
+ *  caller gates it) also auto-approves plain `git add <paths>` / `git commit -m <msg>` and a
+ *  read-only `git apply --numstat|--stat|--check <patch>`, and DENIES an add/commit naming a
+ *  `.sparra/` control file (see `allowUnitWorktreeGit`, `allowUnitWorktreeGitApply`). */
 export function scopedWriterHooks(
   writeRoots: string[],
   denyBashContains: string[],
@@ -145,7 +147,10 @@ export function scopedWriterHooks(
   const allow: Decider[] = [];
   if (readScopes.length) allow.push((t, i) => allowReadInScope(t, i, readScopes));
   if (verifyCommands.length) allow.push((t, i) => allowVerifyBash(t, i, verifyCommands, denyBashContains));
-  if (opts.unitWorktreeGit) allow.push((t, i) => allowUnitWorktreeGit(t, i));
+  if (opts.unitWorktreeGit) {
+    allow.push((t, i) => allowUnitWorktreeGit(t, i));
+    allow.push((t, i) => allowUnitWorktreeGitApply(t, i));
+  }
   return makeGuardHook(deny, allow, onDeny);
 }
 

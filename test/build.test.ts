@@ -19,6 +19,7 @@ import type { Ctx } from "../src/context.ts";
 import type { WorkItem, Verdict } from "../src/build/types.ts";
 import { generateItem, type GenerateOutput } from "../src/build/generate.ts";
 import { writeRunStopReport } from "../src/stopReport.ts";
+import { ensureUnitWorktree } from "../src/build/unitWorktree.ts";
 import { readAttemptLedger, buildAttemptLedgerPath } from "../src/build/attemptLedger.ts";
 import type { EvalOutput } from "../src/build/evaluate.ts";
 import type { CommandExecutor, ExecOutcome } from "../src/build/exec.ts";
@@ -3746,5 +3747,65 @@ describe("cmdBuild — run-level budgets (U5)", () => {
 
     fs.rmSync(usd.dir, { recursive: true, force: true });
     fs.rmSync(tok.dir, { recursive: true, force: true });
+  });
+});
+
+describe("cmdBuild — state.build.activeBuild marks a RUNNING build on disk (fv-guard)", () => {
+  type OnDisk = { activeBuild?: { pid: number; startedAt: string }; unitWorktrees?: Record<string, unknown> };
+  const onDisk = (ctx: Ctx) => (JSON.parse(fs.readFileSync(ctx.paths.state, "utf8")) as { build: OnDisk }).build;
+
+  it("is on disk with this pid while the build runs, and gone once it resolves", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1 });
+    let during: OnDisk["activeBuild"];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => [items[0]!],
+      generateItem: async () => {
+        during = onDisk(ctx).activeBuild; // a stubbed dep reads state.json from disk mid-run
+        return genOut();
+      },
+      evaluateItem: async () => evalOut(true),
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(during?.pid).toBe(process.pid);
+    expect(Number.isNaN(Date.parse(during!.startedAt))).toBe(false);
+    expect(onDisk(ctx).activeBuild).toBeUndefined();
+    expect(ctx.store.data.build.activeBuild).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is cleared on disk when a dep throws", async () => {
+    const { ctx, dir } = await makeCtx();
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => {
+        throw new Error("decompose blew up");
+      },
+    };
+    await expect(cmdBuild(ctx, { workspaceOverride: dir }, deps)).rejects.toThrow(/decompose blew up/);
+    expect(onDisk(ctx).activeBuild).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is cleared on an early return (no frozen plan)", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.phase = "plan";
+    await cmdBuild(ctx, { workspaceOverride: dir }, baseDeps());
+    expect(onDisk(ctx).activeBuild).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a unit-worktree registry save (the role-run path) never adds it", async () => {
+    const { ctx, dir } = await makeCtx();
+    await ctx.store.save();
+    await ensureUnitWorktree(ctx, "u1", dir, {
+      existsFn: () => false,
+      branchExistsFn: () => false,
+      addWorktreeFn: () => ({ ok: true, out: "" }),
+    });
+    const build = onDisk(ctx);
+    expect(build.activeBuild).toBeUndefined();
+    expect(Object.keys(build.unitWorktrees ?? {})).toEqual(["u1"]);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

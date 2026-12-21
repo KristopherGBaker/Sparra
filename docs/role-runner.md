@@ -256,7 +256,46 @@ pipes, redirects, any `$`/backtick, global options (`-c`, `-C`, `--git-dir`), `-
 `--no-verify`/`-n`, `-a`, `-F`, clustered flags, bare forms, sweeps (`-A`, `-u`, `.`, `:/`, globs),
 absolute or `../` paths; `git push` stays denied. A pathspec naming a `.sparra/` control file
 (`isSparraControlPath`) is DENIED. The repo's git hooks run: a generator's own commit is its work and
-meets the repo's commit policy, unlike the harness-authored `hooklessCommit`.
+meets the repo's commit policy, unlike the harness-authored `hooklessCommit`. The allow is gated only
+on generator + `viaUnitWorktree` + a linked worktree (`roleRun.ts` `unitWorktreeGit`). There is no
+`git.agentCommits` condition, so it covers `git.agentCommits: agent` too. The same gate also
+auto-approves a read-only `git apply --numstat|--stat|--check <patch>…` (`allowUnitWorktreeGitApply`).
+Its grammar is closed: one or more flags, all from those three; one or more operands, each an explicit
+relative in-workspace path (not absolute, no `..`, no glob, not under `.sparra/`). No global options,
+no other flag, no quoting, no shell syntax.
+
+**What a unit-worktree generator can run (the Silverpoint matrix).** The setup is a generator with
+`unitWorktree`, `allowVerify: true` and `git.agentCommits: agent`, here with `build.verifyCommands`
+`npm test` and `make test`. `test/unitWorktreeGenMatrix.test.ts` pins every row against the real
+layout (`<root>-unit-<name>` beside the root). "Allowed" means auto-approved. "Refused" means denied
+or left to the permission mode, which refuses headless.
+
+| Command | Result | Why |
+| --- | --- | --- |
+| `git add Sources/A.swift`, `git commit -m "wip" Sources/A.swift` | allowed | the unit-worktree git allow (explicit paths) |
+| `swift build`, `swift test --filter Foo` | refused | not in that project's `build.verifyCommands` (add them there) |
+| `git apply --numstat p.diff`, `--stat p.diff`, `--check p.diff` | allowed | read-only `git apply` |
+| `git apply p.diff`, `git apply -R p.diff`, `git apply --stat --apply p.diff`, `git apply --numstat --index p.diff`, `git apply --numstat p.diff --apply` | refused | applies the patch, or a flag outside the read-only set |
+| `git apply --numstat` (no operand), `git -C /other apply --numstat p.diff` | refused | no patch named / a global option |
+| `git apply --numstat ../outside.diff`, `/abs/p.diff`, `*.diff`, `.sparra/config.yaml` | refused | operand leaves the workspace, is a glob, or is a control file |
+| `git apply --numstat p.diff; touch x` | refused | shell syntax |
+| `make test FILTER='a\|b'`, `make test FILTER="a\|b"`, `make test FILTER='a;b&c'`, `make test 'a\|b'` | allowed | `\|`/`;`/`&` inside one fully-quoted word (the quoted-argument shape below) |
+| `make test FILTER=a\|b` | refused | an unquoted pipe |
+| `make test FILTER='a\|b'; touch x`, `… && echo x`, `… > out`, `… \| sh` | refused | a chain / redirect / pipe outside the quotes |
+| `make test FILTER="a\|$(id)"`, ``make test FILTER="a\|`id`"``, `make test FILTER="a\|${IFS}"` | refused | expansion inside double quotes |
+| `make test FILTER="a\" ; touch x"`, `make test FILTER="a\\b"` | refused | a backslash beside quoting (the allow-hook never reasons about escapes) |
+| `make test FILTER='a\|b` (unbalanced), `make test FILTER='a` + newline + `b'` | refused | unbalanced quote / a control character |
+| `make test FILTER=a'\|'b`, `make test FILTER='a\|b'tail`, `make test FILTER='a\|b''c'` | refused | the quoted span is not one whole word |
+| `rm FILTER='a\|b'` | refused | not a configured verify command |
+| `make test FILTER='rm -rf x'`, `make test FILTER='curl http://evil'` | refused | a forbidden token stays forbidden inside quotes |
+| `set -e; npm test`, `trap 'rm -f x' EXIT`, `out=$(mktemp)`, `cmp a b` | refused | red-run shell frames |
+| Read `<unit worktree>/.sparra/reports/r1.md` | allowed | in the read scope; the holdout wall guards the ROOT `.sparra` |
+| Read `<root>/.sparra/reports/r1.md` | refused | the holdout wall (evaluator-only artifacts) |
+| Glob `.sparra/reports/*.md` under the unit worktree, Bash `cat .sparra/reports/r1.md` | refused | a pattern / operand naming `.sparra` |
+
+Shell frames stay refused, and contracts must not need them. A red run belongs in a configured
+verify command, not a `set -e` / `trap` / `$(…)` / `mktemp` / `cmp` wrapper. The harness executor
+(probe, rerun, measure) stays strict on the quoted-argument shape too: it spawns argv with no shell.
 
 **Failing gates at base (`baselineFailingGates`, evaluator-only, opt-in).** With `evalBaseRef` and
 the evaluator in `evidence` mode, the first 3 harness-evidence gates that ran and failed are rerun
@@ -324,7 +363,7 @@ i.e. the interactive `/sparra-loop` path — auto-run its project's `build.verif
 (typecheck/test/build) through the same **strict** allow-hook the build loop uses on a worktree,
 so each self-verify gate isn't blocked by the permission wall on a hooks-only backend (Claude
 without `auto`). It reuses the existing `allowVerifyBash` decider unchanged — the opt-in only drops the branch
-precondition. The allow-hook auto-approves three shapes (allow-hook only; the harness executor
+precondition. The allow-hook auto-approves four shapes (allow-hook only; the harness executor
 stays strict on all of them):
 
 This opt-in remains generator-only. Separately, `role run --kind contract-evaluator --worktree`
@@ -345,6 +384,13 @@ claim hook enforcement.
   is validated **argument-by-argument against a per-tool allowlist** (default-deny): non-flag
   operands are capped (a file path is rejected) and only known output-shaping flags are accepted,
   so a file-reading/writing arg (`sort -o out`, `cat /etc/passwd`, `grep -f pat.txt`) is rejected.
+- **Quoted argument:** a `|`, `;` or `&` inside ONE fully-quoted argument of a configured command,
+  e.g. `make test FILTER='a|b'` or `make test 'a;b'`. Every quoted span must be a whole word (`'…'`,
+  `"…"`, `KEY='…'` or `KEY="…"`), balanced, with nothing glued before or after it. A double-quoted
+  span holds no `$`, backtick or `\`. Only those three characters inside the spans are masked, then
+  the full plain rule and the allow-prefix match re-check the command. So a chain, redirect or pipe
+  outside the quotes, and any other forbidden token (`rm `, `curl`, …), still disqualifies it. A
+  command that mixes quotes with a backslash is never auto-approved.
 
 The env-var-prefix and filter-pipe shapes compose freely: `TMPDIR=/x npm test | tail -20` strips
 the prefix then routes the core through the filter-pipe check. The harness executor spawns argv

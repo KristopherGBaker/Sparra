@@ -20,15 +20,28 @@ const RUN_ROLE = 'mcp__sparra-run__run_role'
 const why = (r: { deny?: string; isError?: boolean; text?: string }) => r.deny ?? (r.isError ? r.text : undefined)
 
 type Agent = { id: string; description: string; type: string; status: 'running' | 'completed' }
+type File = { text: string; mtimeMs: number }
 
-function base(on: On, opts: { agents?: Agent[] } = {}) {
+const NOW = Date.parse('2026-10-09T12:00:00Z')
+
+function base(on: On, opts: { agents?: Agent[]; cwd?: () => string; files?: Record<string, File> } = {}) {
   on('session.root', () => ({ value: '/proj' }))
-  on('session.cwd', () => ({ value: '/proj' }))
-  on('clock.now', () => ({ value: Date.parse('2026-10-09T12:00:00Z') }))
-  on('fs.exists', () => ({ value: false }))
+  on('session.cwd', () => ({ value: opts.cwd?.() ?? '/proj' }))
+  on('clock.now', () => ({ value: NOW }))
+  on('fs.exists', (_$, e) => ({ value: !!opts.files && e.path in opts.files }))
+  if (opts.files) {
+    const files = opts.files
+    on('fs.read', (_$, e) => (e.path in files ? { value: files[e.path]!.text } : { deny: 'missing' }))
+    on('fs.stat', (_$, e) =>
+      e.path in files ? { value: { kind: 'file' as const, size: 1, mtimeMs: files[e.path]!.mtimeMs, isLink: false } } : { deny: 'missing' },
+    )
+  }
   on('agent.list', () => ({ value: opts.agents ?? [] }))
   on('ui.toast', () => ({ value: undefined }))
 }
+
+const running = (id: string, description: string): Agent => ({ id, description, type: 'sparra:sparra-role', status: 'running' })
+const launch = (description: string, prompt: string) => ({ tool: 'Agent' as const, description, prompt, subagent_type: 'sparra:sparra-role' })
 
 describe('pure', () => {
   test('unitOf / unitKey', () => {
@@ -294,6 +307,120 @@ describe('git guard + lint hooks', () => {
     on('tool.call', () => ({ result: { stdout: '', stderr: '' }, text: 'ok' }))
     const r = await $.tool.call({ tool: 'Bash', command: 'git reset --hard HEAD' })
     expect(r.text).toBe('ok')
+  })
+
+  test('A1: a worktree:true evaluator for another unit does not block a discard in a unit worktree', async ($, on) => {
+    const at = { cwd: '/proj-unit-quoted-styles' }
+    base(on, { agents: [running('e1', 'mcp-document evaluator')], cwd: () => at.cwd })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call(
+      launch('mcp-document evaluator', 'run_role { roleKind: "evaluator", worktree: true, contractPath: ".sparra/contracts/mcp-document.md" }'),
+    )
+    const r = await $.tool.call({ tool: 'Bash', command: 'git checkout -- golden.txt' })
+    expect(why(r)).toBeUndefined()
+    expect(r.text).toBe('ok')
+    // It writes only its throwaway snapshot, so it blocks the main checkout no more than any other tree.
+    at.cwd = '/proj'
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toBeUndefined()
+  })
+
+  test('A2: a unit-worktree generator blocks discards in its own tree only', async ($, on) => {
+    const at = { cwd: '/proj' }
+    base(on, { agents: [running('g1', 'quoted-styles generator')], cwd: () => at.cwd })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call(launch('quoted-styles generator', 'run_role { roleKind: "generator", unitWorktree: "quoted-styles" }'))
+    const bash = async (cwd: string, command: string) => {
+      at.cwd = cwd
+      return $.tool.call({ tool: 'Bash', command })
+    }
+    const own = await bash('/proj-unit-quoted-styles', 'git checkout -- golden.txt')
+    expect(why(own)).toMatch(/discard uncommitted work in \/proj-unit-quoted-styles .*live: 1 sparra-role worker\(s\) \(quoted-styles generator\)/)
+    expect(why(await bash('/proj-unit-quoted-styles/Sources', 'git checkout -- golden.txt'))).toMatch(/discard uncommitted work/)
+    expect(why(await bash('/proj-unit-other', 'git checkout -- golden.txt'))).toBeUndefined()
+    expect(why(await bash('/proj-unit-quoted-styles-2', 'git checkout -- golden.txt'))).toBeUndefined()
+    expect(why(await bash('/proj', 'cd ../proj-unit-quoted-styles && git reset --hard'))).toMatch(/discard uncommitted work/)
+    expect(why(await bash('/proj', 'git -C /proj-unit-other status && git -C /proj-unit-quoted-styles reset --hard'))).toMatch(/discard uncommitted work/)
+    expect(why(await bash('/proj', 'git reset --hard'))).toBeUndefined()
+    const commitOwn = await bash('/proj-unit-quoted-styles', 'git commit -m wip')
+    expect((commitOwn.context ?? []).join('\n')).toMatch(/still live in \/proj-unit-quoted-styles .*live: 1 sparra-role worker\(s\) \(quoted-styles generator\)/)
+    const commitOther = await bash('/proj-unit-other', 'git commit -m wip')
+    expect(commitOther.context ?? []).toEqual([])
+  })
+
+  test('A3: a root-writing generator or in-place judge blocks root; an unattributable worker blocks root only', async ($, on) => {
+    const at = { cwd: '/proj' }
+    const agents = [running('g1', 'U1 generator')]
+    base(on, { agents, cwd: () => at.cwd })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    await $.tool.call(launch('U1 generator', 'run_role { roleKind: "generator", contractPath: ".sparra/contracts/u1.md" }'))
+    await $.tool.call(launch('U2 evaluator', 'run_role { roleKind: "evaluator", contractPath: ".sparra/contracts/u2.md" }'))
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toMatch(/discard uncommitted work.*\(U1 generator\)/)
+    agents.splice(0, 1, running('e2', 'U2 evaluator'))
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toMatch(/discard uncommitted work.*\(U2 evaluator\)/)
+    at.cwd = '/proj-unit-x'
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toBeUndefined()
+    agents.splice(0, 1, running('w1', 'mystery worker'))
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toBeUndefined()
+    at.cwd = '/proj'
+    expect(why(await $.tool.call({ tool: 'Bash', command: 'git reset --hard' }))).toMatch(/discard uncommitted work.*live: 1 sparra-role worker\(s\) \(mystery worker\)/)
+  })
+
+  const STATE = '/proj/.sparra/state.json'
+  const ACTIVE = { pid: 4242, startedAt: '2026-10-09T11:59:00Z' }
+  for (const c of [
+    { name: 'no activeBuild, fresh mtime: allowed', state: { build: {} }, age: 30_000, cwd: '/proj', denied: false },
+    { name: 'activeBuild, fresh: denied at root', state: { build: { activeBuild: ACTIVE } }, age: 30_000, cwd: '/proj', denied: true },
+    { name: 'activeBuild, fresh: allowed in a unit worktree', state: { build: { activeBuild: ACTIVE } }, age: 30_000, cwd: '/proj-unit-x', denied: false },
+    {
+      name: 'activeBuild + workspaceDir: denied in the build worktree',
+      state: { build: { activeBuild: ACTIVE, workspaceDir: '/proj-build-wt' } },
+      age: 30_000,
+      cwd: '/proj-build-wt',
+      denied: true,
+    },
+    { name: 'activeBuild, mtime 5 min: allowed', state: { build: { activeBuild: ACTIVE } }, age: 300_000, cwd: '/proj', denied: false },
+  ])
+    test(`A4: a live sparra build — ${c.name}`, async ($, on) => {
+      base(on, { cwd: () => c.cwd, files: { [STATE]: { text: JSON.stringify(c.state), mtimeMs: NOW - c.age } } })
+      on('tool.call', () => ({ result: { stdout: '', stderr: '' }, text: 'ok' }))
+      const r = await $.tool.call({ tool: 'Bash', command: 'git reset --hard' })
+      if (c.denied) expect(why(r)).toMatch(/discard uncommitted work.*live: a `sparra build` run/)
+      else expect(why(r)).toBeUndefined()
+    })
+
+  // U1 (u1-a), U2 (u2-b), U3 (u3-c) are known; an in-place judge (j1) writes U1's worktree.
+  const JUDGE = 'in-place judge roleKind: evaluator workspace: /proj-unit-u1-a'
+  const UNITS = ['u1-a', 'u2-b', 'u3-c']
+  const DISCARD_U1 = 'cd /proj-unit-u1-a && git checkout -- golden.txt'
+
+  test('A5: a guard-blocked unit is not reported idle; /sparra-units reset clears it', async ($, on) => {
+    base(on, { agents: [running('j1', JUDGE)] })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    for (const u of UNITS) await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: u })
+    expect(why(await $.tool.call({ tool: 'Bash', command: DISCARD_U1 }))).toMatch(/discard uncommitted work in \/proj-unit-u1-a/)
+    const r = await $.tool.call(launch('U2 gen', 'unitWorktree: u2-b'))
+    const note = (r.context ?? []).join('\n')
+    expect(note).toMatch(/tripwire — this step launched ONE sparra-role worker while U3 has no worker in flight/)
+    expect(note).toMatch(/U1 blocked by the live-run git guard/)
+    const list = (await $.command.run({ command: 'sparra-units', args: 'list' } as never)) as { text?: string }
+    expect(list.text).toMatch(/U1: blocked by the live-run git guard/)
+    await $.command.run({ command: 'sparra-units', args: 'reset' } as never)
+    await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: 'u1-a' })
+    const after = (await $.command.run({ command: 'sparra-units', args: 'list' } as never)) as { text?: string }
+    expect(after.text).toBe('sparra units:\n  U1: idle')
+  })
+
+  test('A6: once its blocker is no longer in flight, the unit is idle again', async ($, on) => {
+    const agents = [running('j1', JUDGE)]
+    base(on, { agents })
+    on('tool.call', () => ({ result: { content: [] }, text: 'ok' }))
+    for (const u of UNITS) await $.tool.call({ tool: RUN_ROLE, roleKind: 'generator', unitWorktree: u })
+    expect(why(await $.tool.call({ tool: 'Bash', command: DISCARD_U1 }))).toMatch(/discard uncommitted work in \/proj-unit-u1-a/)
+    agents[0]!.status = 'completed'
+    const r = await $.tool.call(launch('U2 gen', 'unitWorktree: u2-b'))
+    const note = (r.context ?? []).join('\n')
+    expect(note).toMatch(/while U1, U3 have no worker in flight/)
+    expect(note).not.toMatch(/blocked by the live-run git guard/)
   })
 
   test('an inline run_role brief with a suite-count floor is refused before spending', async ($, on) => {
