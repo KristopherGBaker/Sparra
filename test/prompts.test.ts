@@ -161,8 +161,10 @@ describe("U3 four-finding folds — present exactly once in the corresponding ro
     expect(once(cg, cgClause)).toBe(1);
   });
 
-  it("fold 3 — verify-command form (rg over grep; exit-status ends in a `test`) in contract-generator, once", () => {
-    const clause = /an exit-status assertion must END in a `test` carrying the status/g;
+  it("fold 3 — verify-command form (rg over grep; expected exit status stated as the outcome) in contract-generator, once", () => {
+    // fl-prompts replaced the old "END in a `test` carrying the status" (`cmd; rc=$?; test …`)
+    // recipe: verify lines are bare argv now, so an expected status is stated as the outcome.
+    const clause = /state an expected exit status as the check's expected outcome/g;
     expect(cg).toMatch(clause);
     expect(cg).toContain("Prefer `rg` over `grep` for doc/long-line sweeps");
     expect(cg).toContain("a trailing `; echo $?` always exits 0 and voids the gate");
@@ -735,5 +737,156 @@ describe("fs-prompts — field-use role-prompt fixes (#6 judge writes, #7 critic
     expect(headings(cg)).toBe(4); // the contract's own ## Item / I will build / I will verify by / Assertions
     expect(headings(ce)).toBe(0);
     expect(headings(rv)).toBe(0);
+  });
+});
+
+describe("fl-prompts — Touchstone/Silverpoint field findings (T2 verify form, T6 CHANGELOG, T8 load attribution, T5 refusals, S1 one command per call)", () => {
+  const cg = DEFAULT_PROMPTS["contract-generator"]!;
+  const ce = DEFAULT_PROMPTS["contract-evaluator"]!;
+  const gen = DEFAULT_PROMPTS.generator!;
+  const ev = DEFAULT_PROMPTS.evaluator!;
+  const rv = DEFAULT_PROMPTS.reviewer!;
+  const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
+  const lineWith = (s: string, needle: string) => s.split("\n").find((l) => l.includes(needle)) ?? "";
+  /** A `- LABEL` bullet's text, up to the next top-level `- X` bullet. */
+  const section = (s: string, label: string) => {
+    const start = s.indexOf(`- ${label}`);
+    const next = s.slice(start + 2).search(/\n- [A-Z]/);
+    return next < 0 ? s.slice(start) : s.slice(start, start + 2 + next);
+  };
+  const notInOtherRoles = (re: RegExp, owners: string[]) => {
+    for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
+      if (!owners.includes(role)) expect(text, `unexpected restatement in role "${role}"`).not.toMatch(re);
+    }
+  };
+
+  it("T2 contract-generator: ONE bare command per line, inside the EVERY VERIFY COMMAND bullet, with the full form rules", () => {
+    const re = /one bare command per line/i;
+    expect(count(cg, re)).toBe(1);
+    const bullet = lineWith(cg, "- EVERY VERIFY COMMAND MUST RUN AS WRITTEN.");
+    expect(bullet).toMatch(re);
+    for (const forbidden of ["`&&`", "`;`", "`|`", "redirects", "subshells", "env-var prefixes", "shell variables"])
+      expect(bullet).toContain(forbidden);
+    expect(bullet).toContain('a repeat is "run it twice", not a chain');
+    expect(bullet).toMatch(/each must exit 0 when done/);
+    expect(bullet).toMatch(/Shell-only checks \([^)]*expected-nonzero checks\) go under a separate subheading AFTER the verify list/);
+    expect(bullet).toContain("extraction stops at the next heading");
+    // Shell-portability rules stay, now scoped to the shell-only checks.
+    expect(bullet).toContain("zsh-reserved names");
+    expect(bullet).toContain("MAIN checkout");
+    notInOtherRoles(re, ["contract-generator"]);
+  });
+
+  it("T2 contract-generator: the contradicting chain advice is gone (no fail-fast, no rc=$? recipe)", () => {
+    expect(cg).not.toMatch(/fail-fast/i);
+    expect(cg).not.toContain("rc=$?");
+  });
+
+  it("T2 contract-evaluator: VERIFY AGAINST REAL SURFACE rejects a chain/pipe/shell-form or non-allowlisted argv[0] verify line, once; fail-fast gone", () => {
+    const re = /REJECT a verify-section line that is a chain, pipe or other shell form[^.]*argv\[0\] is not an allowlisted build\/test runner/;
+    expect(count(ce, re)).toBe(1);
+    expect(section(ce, "VERIFY AGAINST REAL SURFACE:")).toMatch(re);
+    expect(ce).not.toMatch(/fail-fast/i);
+    notInOtherRoles(/REJECT a verify-section line/, ["contract-evaluator"]);
+  });
+
+  it("T6 generator: the blanket CHANGELOG ban is replaced by one contract-conditional rule", () => {
+    expect(gen).not.toContain("Do NOT edit CHANGELOG.md or proposals yourself");
+    const re = /Edit CHANGELOG\.md or a proposals file only when the agreed contract names it as a deliverable; otherwise REPORT deviations in the JSON block/;
+    expect(count(gen, re)).toBe(1);
+    expect(count(gen, /CHANGELOG/)).toBe(1);
+  });
+
+  it("T6 contract-generator: MANDATED SIDE-EFFECTS names CHANGELOG.md as a deliverable once; no other CHANGELOG rule in the role", () => {
+    const re = /When conventions require a changelog entry, name CHANGELOG\.md explicitly as a deliverable/;
+    expect(count(cg, re)).toBe(1);
+    expect(lineWith(cg, "- MANDATED SIDE-EFFECTS UP FRONT")).toMatch(re);
+    expect(count(cg, /CHANGELOG/)).toBe(1);
+  });
+
+  it("T8 evaluator: the load-attribution bullet carries the pre-existing load-sensitivity clause once, in no other role", () => {
+    const re = /pre-existing load-sensitivity finding/i;
+    expect(count(ev, re)).toBe(1);
+    const bullet = lineWith(ev, "- Attribute a load-only failure to the ARTIFACT");
+    expect(bullet).toMatch(re);
+    expect(bullet).toContain("the change touches that test or what it exercises");
+    expect(bullet).toContain("a `[VERIFIED BASELINE]` shows it passing at base");
+    expect(bullet).toContain("fails only under the concurrent run, passes rerun alone");
+    expect(bullet).toContain("in an untouched test with no such baseline");
+    expect(bullet).toContain("not a failed assertion");
+    expect(bullet).toMatch(/never run more than the one extra concurrent instance/i);
+    // The CPU-saturation / runner-timeout attribution and its isolated re-run confirmation survive.
+    expect(bullet).toContain("CPU saturation of the runner");
+    expect(bullet).toContain("Confirm by re-running the aborted file(s) in isolation");
+    notInOtherRoles(re, ["evaluator"]);
+  });
+
+  it("T8 evaluator: the concurrent-load probe is KEPT verbatim, and its ARTIFACT DEFECT verdict defers to the attribution bullet", () => {
+    for (const kept of ["once QUIETLY and once while ANOTHER suite instance runs CONCURRENTLY", "your concurrent probe", "concurrent-load repetition"])
+      expect(ev.split(kept).length - 1, kept).toBe(1);
+    const probe = lineWith(ev, "once QUIETLY and once while ANOTHER suite instance runs CONCURRENTLY");
+    expect(probe).toMatch(/ARTIFACT DEFECT \([^)]*\) when the next bullet attributes it to the artifact/);
+  });
+
+  it("T5 generator: a refused/approval-needing command is recorded and the task continues — never hold; the REQUIRED-input stop rule stays", () => {
+    const re = /If a command is refused or needs approval \(e\.g\. a denied `git commit`\), record it in `deviations` or the report and carry on with the rest of the task/;
+    expect(count(gen, re)).toBe(1);
+    const line = lineWith(gen, "If a command is refused or needs approval");
+    expect(line.startsWith("- ")).toBe(true); // a list item, not a new section
+    expect(line).toMatch(/never stop to wait or "hold" for a human or the conductor; the run is headless/);
+    expect(count(gen, /"hold"/)).toBe(1);
+    expect(gen).toContain("If a REQUIRED input is refused or missing");
+    expect(gen).toContain("report it and stop rather than reconstructing it");
+  });
+
+  it("S1: 'one command per Bash call' appears exactly once in each of the four read-only roles and in no other role", () => {
+    const re = /one command per Bash call/i;
+    const owners = ["contract-generator", "contract-evaluator", "reviewer", "evaluator"];
+    for (const role of owners) {
+      const text = DEFAULT_PROMPTS[role]!;
+      expect(count(text, re), role).toBe(1);
+      const line = lineWith(text, "ne command per Bash call");
+      const at = line.search(re);
+      const clause = line.slice(at, at + 160);
+      expect(clause, role).toContain("no shell variables");
+      expect(clause, role).toContain("`;`/`&&` chains or pipes");
+      expect(clause, role).toContain("prefer Read/Glob/Grep for reading");
+    }
+    // contract-evaluator folds it into the existing "run bare relative commands" sentence.
+    expect(ce).toMatch(/run bare relative commands, one command per Bash call/);
+    notInOtherRoles(re, owners);
+  });
+
+  it("each fold lands in existing structure: no new ALL-CAPS heading line", () => {
+    // Standalone new lines are a plain sentence / a `- ` list item, never an ALL-CAPS section label.
+    const capsHeading = /^[A-Z][A-Z0-9 &/'()-]{3,}[:.]/;
+    expect(lineWith(cg, "one command per Bash call")).toMatch(/^Run one command per Bash call/);
+    expect(lineWith(gen, "If a command is refused or needs approval")).toMatch(/^- If a command/);
+    for (const line of [lineWith(cg, "one command per Bash call"), lineWith(gen, "If a command is refused")])
+      expect(line).not.toMatch(capsHeading);
+    // The other folds extend a pre-existing line (its original opening survives on the same line).
+    expect(lineWith(ev, "one command per Bash call")).toMatch(/^ANCHOR ON THE ARTIFACT IN THE WORKING DIR\./);
+    expect(lineWith(rv, "one command per Bash call")).toMatch(/^Read the actual change/);
+    expect(lineWith(ce, "one command per Bash call")).toMatch(/^ANCHOR ON GIVEN INPUTS:/);
+    expect(lineWith(ce, "REJECT a verify-section line")).toMatch(/^- VERIFY AGAINST REAL SURFACE:/);
+    expect(lineWith(ev, "pre-existing load-sensitivity")).toMatch(/^- Attribute a load-only failure/);
+    expect(lineWith(cg, "name CHANGELOG.md explicitly")).toMatch(/^- MANDATED SIDE-EFFECTS UP FRONT:/);
+  });
+
+  it("docs/build-loop.md documents the verify-section form and the load-only attribution rule, once each, keeping the probe text", () => {
+    const doc = fs.readFileSync(path.join(process.cwd(), "docs/build-loop.md"), "utf8");
+    expect(count(doc, /one bare command per line/i)).toBe(1);
+    expect(count(doc, /pre-existing load-sensitivity finding/i)).toBe(1);
+    expect(doc).toContain("the concurrent-load repetition belongs on the focused / diff-touched suites");
+    for (const root of ["docs", "skills"]) {
+      const walk = (dir: string): string[] =>
+        fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+          e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith(".md") ? [path.join(dir, e.name)] : []
+        );
+      for (const f of walk(path.join(process.cwd(), root))) {
+        const body = fs.readFileSync(f, "utf8");
+        for (const stale of ["fail-fast", "rc=$?", "Do NOT edit CHANGELOG"]) expect(body, `${f}: ${stale}`).not.toContain(stale);
+      }
+    }
   });
 });

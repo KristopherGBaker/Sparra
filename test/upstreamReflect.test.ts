@@ -368,7 +368,17 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // clause for a gate its own sandbox can't run; reviewer gained the security `precondition` enum,
     // the advisory-unless-escalates severity rule and the optional JSON key. Three existing prompts
     // edited; no new prompt.
-    expect(h.digest("hex")).toBe("0728971db83b27cb9b2086c254d14883d49ae92b7bba01c0ccaeae76a6497239");
+    // Regenerated 2026-12-21 (fl-prompts Touchstone/Silverpoint field findings): contract-generator's
+    // EVERY VERIFY COMMAND bullet now requires one bare command per line exiting 0 (shell-only checks
+    // under a later subheading; the fail-fast / `rc=$?` chain advice dropped) and its MANDATED
+    // SIDE-EFFECTS bullet names CHANGELOG.md as a deliverable when conventions require it;
+    // contract-evaluator's VERIFY rejects a chained/shell-form or non-allowlisted verify line; the
+    // generator edits CHANGELOG/proposals only when the contract names them and carries on (never
+    // "holds") after a refused command; the evaluator's load-attribution bullet treats a load-only
+    // failure in an untouched test with no passing baseline as a pre-existing finding (probe kept);
+    // contract-generator, contract-evaluator, reviewer and evaluator gained "one command per Bash
+    // call". Five existing prompts edited; no new prompt.
+    expect(h.digest("hex")).toBe("0c6caa10b4f708bafc11efa7d64f7b08ad0530ae28a449db17ad73a261266234");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");
