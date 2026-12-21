@@ -186,8 +186,8 @@ reports tokens and often `costUsd: 0`, so a dollar cap alone can't bind.
 Needs the `codex` CLI (auth from `~/.codex`); the `@openai/codex-sdk` optional dependency installs with `npm install`.
 
 ### iOS / macOS
-`mechanism: ios` drives `xcodebuildmcp`; the multimodal evaluator screenshots the running
-app and reads it. Needs Xcode + `xcodebuildmcp` + `xcodegen` or `tuist` (detected at the workspace
+`mechanism: ios` drives `xcodebuildmcp` (or `mobilebuildmcp` if only that's on PATH); the
+multimodal evaluator screenshots the app and reads it. Needs Xcode + that CLI + `xcodegen` or `tuist` (detected at the workspace
 root: `Tuist/` / `Project.swift` / `Workspace.swift` → Tuist, `project.yml` → XcodeGen). Set **`exercise.ios.platform`**:
 - **`ios`** (default) — iOS Simulator; UI via simctl/ui-automation. The project MUST set a launch
   screen (`INFOPLIST_KEY_UILaunchScreen_Generation: YES`) or the app letterboxes at 320×480 and
@@ -223,7 +223,7 @@ Hand a role agent skills via `build.skills` (builders inherit) or `roles.<role>.
 `settingSources` stays `[]` (no ambient leak); **Codex** has no skill channel, so the
 `SKILL.md` is inlined into the input. A skill with a symlink resolving outside its dir is rejected
 (warned) before anything is read. Declared in config → reproducible. E.g.
-`roles.evaluator.skills: [xcodebuildmcp-cli]` to give the iOS grader your build/run skill.
+`roles.evaluator.skills: [xcodebuildmcp-cli]` (or `mobilebuildmcp-cli`) for the iOS grader.
 
 ## Diagnosing a run
 

@@ -74,7 +74,7 @@ Because skills are *declared in config*, a run reproduces on any machine with th
 build:
   skills: ["swiftui-design"]                      # builder roles inherit this
 roles:
-  evaluator: { skills: ["xcodebuildmcp-cli"] }    # grading role, opt-in
+  evaluator: { skills: ["xcodebuildmcp-cli"] }    # grading role, opt-in (or "mobilebuildmcp-cli" — the skill's MobileBuildMCP name)
 ```
 
 > Heads-up: decomposition is a *planning* act and reads best on a model that follows the decomposer prompt closely. If you put the builder on Codex, keep `decomposer` on Claude (Codex tends to over-split). That's why `decomposer` is its own role.

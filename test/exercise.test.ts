@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildExerciser, iosGuidance, nativeRunnerGuidance } from "../src/sdk/exercise.ts";
+import { buildExerciser, iosGuidance, nativeRunnerGuidance, resolveIosCli } from "../src/sdk/exercise.ts";
 import { defaultConfig } from "../src/config.ts";
 
 describe("buildExerciser — backend-aware exercise guidance (inProcessMcp)", () => {
@@ -46,7 +46,7 @@ describe("iosGuidance", () => {
     const cfg = defaultConfig();
     cfg.exercise.mechanism = "ios";
     cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "MyApp", simulator: "iPhone 16", platform: "ios" };
-    const g = iosGuidance(cfg);
+    const g = iosGuidance(cfg, undefined, () => true); // host-PATH independent
     expect(g).toContain("xcodebuildmcp --help"); // help-first discovery
     expect(g).toContain("MyApp");
     expect(g).toContain("iPhone 16");
@@ -92,9 +92,50 @@ describe("iosGuidance", () => {
     const cfg = defaultConfig();
     cfg.exercise.mechanism = "ios";
     cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "App", simulator: "iPhone 16", platform: "ios" };
-    const ex = buildExerciser(cfg, "/tmp/work");
+    const ex = buildExerciser(cfg, "/tmp/work", { onPath: (b) => b === "xcodebuildmcp" });
     expect(ex.guidance).toContain("xcodebuildmcp");
     expect(ex.allowedTools).toContain("mcp__exercise__run_command");
+  });
+
+  it("buildExerciser threads opts.onPath into the CLI resolution", () => {
+    const cfg = defaultConfig();
+    cfg.exercise.mechanism = "ios";
+    const ex = buildExerciser(cfg, "/tmp/work", { onPath: (b) => b === "mobilebuildmcp" });
+    expect(ex.guidance).toContain("mobilebuildmcp --help");
+    expect(ex.guidance).not.toContain("xcodebuildmcp --help");
+  });
+});
+
+describe("resolveIosCli — MobileBuildMCP fallback for the default CLI", () => {
+  const onlyMobile = (b: string) => b === "mobilebuildmcp";
+  it("swaps the default xcodebuildmcp for mobilebuildmcp only when xcodebuildmcp is missing and mobilebuildmcp is present", () => {
+    expect(resolveIosCli("xcodebuildmcp", onlyMobile)).toBe("mobilebuildmcp");
+    expect(resolveIosCli("xcodebuildmcp", () => true)).toBe("xcodebuildmcp");
+    expect(resolveIosCli("xcodebuildmcp", () => false)).toBe("xcodebuildmcp");
+    expect(resolveIosCli("xcodebuildmcp", (b) => b === "xcodebuildmcp")).toBe("xcodebuildmcp");
+  });
+
+  it("keeps an explicit non-default value and the raw-tooling empty string as written", () => {
+    expect(resolveIosCli("mytool", onlyMobile)).toBe("mytool");
+    expect(resolveIosCli("", onlyMobile)).toBe("");
+    expect(resolveIosCli("mobilebuildmcp", () => false)).toBe("mobilebuildmcp");
+  });
+
+  it("both the iOS and the macOS guidance drive the resolved name", () => {
+    const cfg = defaultConfig();
+    const ios = iosGuidance(cfg, undefined, onlyMobile);
+    expect(ios).toContain("mobilebuildmcp --help");
+    expect(ios).not.toContain("xcodebuildmcp --help");
+    cfg.exercise.ios.platform = "macos";
+    const mac = iosGuidance(cfg, undefined, onlyMobile);
+    expect(mac).toContain("mobilebuildmcp macos --help");
+    expect(mac).toContain("`mobilebuildmcp` macos workflow");
+  });
+
+  it("an empty cli still means raw xcrun/xcodebuild, whatever is installed", () => {
+    const cfg = defaultConfig();
+    cfg.exercise.ios.cli = "";
+    expect(iosGuidance(cfg, undefined, onlyMobile)).toMatch(/drive xcodebuild \+ xcrun simctl/);
   });
 });
 

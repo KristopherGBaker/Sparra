@@ -10,7 +10,7 @@ Two platforms, set by **`exercise.ios.platform`**:
 
 ## Prerequisites (macOS)
 - **Xcode** + an **iOS Simulator** (the evaluator's shell runs locally; in a container/CI without Xcode the mechanism degrades to a warning).
-- **`xcodebuildmcp`** CLI: `brew tap getsentry/xcodebuildmcp && brew install xcodebuildmcp` (or `npm i -g xcodebuildmcp@latest`).
+- **MobileBuildMCP** (`mobilebuildmcp`) CLI — the current name of xcodebuildmcp (MobileBuildMCP 2.7+ installs as `mobilebuildmcp`): `brew tap getsentry/xcodebuildmcp && brew install mobilebuildmcp`. The older **`xcodebuildmcp`** install (`brew tap getsentry/xcodebuildmcp && brew install xcodebuildmcp`, or `npm i -g xcodebuildmcp@latest`) works too. **Both names are accepted**: with the default `exercise.ios.cli: xcodebuildmcp`, the guidance switches to `mobilebuildmcp` when only that one is on `PATH`, and `sparra init` writes `exercise.ios.cli` with whichever it finds (`mobilebuildmcp` first) for an Apple project.
 - **XcodeGen** (`brew install xcodegen`) **or Tuist** (`brew install tuist`), whichever generates your project — the `.xcodeproj` comes from `project.yml` or the Tuist manifests, not a hand-authored `.pbxproj`. See [XcodeGen or Tuist](#xcodegen-or-tuist).
 - *(optional)* **SwiftFormat** + **SwiftLint** for format-on-write: `brew install swiftformat swiftlint`.
 - *(optional)* **ffmpeg**: `brew install ffmpeg`. Needed only for **animation** verification (the visual-verification recipe, always on) — the evaluator tiles a Simulator screen recording into one contact sheet with `ffmpeg`. Absent → the animation gate is **UN-RUN** (environment-blocked), never failed; static screenshots don't need it.
@@ -27,7 +27,7 @@ exercise:
   # longer be withheld. A Claude evaluator exercises in-process and ignores this.
   sandbox: danger-full-access
   ios:
-    cli: xcodebuildmcp     # default; "" → raw xcrun/xcodebuild
+    cli: xcodebuildmcp     # default (→ mobilebuildmcp when only that is on PATH); any other value is used as written; "" → raw xcrun/xcodebuild
     scheme: ""             # "" → the evaluator discovers it
     simulator: ""          # "" → auto-discover an available one (or pin e.g. "iPhone 17"); iOS only
     platform: ios          # "ios" (Simulator) or "macos" (run the .app on the host; verify via XCUITest)
@@ -109,7 +109,7 @@ the gate runs **as shipped** — no `--disable-sandbox` workaround baked into `p
 - **Builds are slow** — the exercise command timeout allows up to 10 minutes; building + booting a sim every round costs time/tokens.
 - **(XcodeGen) Local SwiftPM package in the project's own dir → use `path: .`, never `path: ./`.** When `project.yml` references a local package that lives in the same directory as the `.xcodeproj` (e.g. an engine package at the repo root), a trailing slash (`path: ./`) makes XcodeGen resolve it to the filesystem root `/`, emitting a folder reference. `xcodebuild` then recursively scans the whole disk on project load (stuck in `IDEContainer _locateFileReferencesRecursively`) — it pins a CPU, spawns **no** compiler workers, produces **zero** `.o` files, and "hangs" for many minutes. `path: .` (no slash) resolves correctly and builds in seconds. The generator is told this; see [diagnose](../skills/sparra/subskills/diagnose.md).
 - **Don't nest a Sparra work dir inside another Sparra project.** Run a standalone iOS project in its own directory; a parent project's stray `PLAN.md`/`.sparra/` can confuse a read-only role. (The evaluator prompts are anchored to ignore unrelated plans on disk, but a clean directory is best.)
-- **`settingSources: []`** means Sparra doesn't *ambiently* inherit your global Claude Code MCP/skill config — the `xcodebuildmcp` workflow is baked into the evaluator's guidance, so nothing to wire beyond the config above. To give the evaluator your actual build/run skill on top of that, declare it explicitly: `roles.evaluator.skills: ["xcodebuildmcp-cli"]` (see [backends — skills](backends.md#skills)). Skills are declared, not inherited, so the run stays reproducible.
+- **`settingSources: []`** means Sparra doesn't *ambiently* inherit your global Claude Code MCP/skill config — the `xcodebuildmcp` workflow is baked into the evaluator's guidance, so nothing to wire beyond the config above. To give the evaluator your actual build/run skill on top of that, declare it explicitly: `roles.evaluator.skills: ["xcodebuildmcp-cli"]` (or `["mobilebuildmcp-cli"]` if that's the name your skill is installed under; see [backends — skills](backends.md#skills)). Skills are declared, not inherited, so the run stays reproducible.
 
 ## Cross-backend (Codex builds, Claude judges)
 Apple builds pair well with [cross-backend evaluation](backends.md#cross-backend-evaluation) — e.g. Codex writes the Swift, an independent Claude/opus evaluator grades the running app:

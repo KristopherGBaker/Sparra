@@ -4,6 +4,7 @@ import { readText, writeText, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 import { warn } from "./util/log.ts";
 import { deniedBuildEnvKeyReason } from "./build/env.ts";
+import { deriveVerifyCommands, detectIosCli, type DerivedVerifyCommand } from "./detect.ts";
 
 /** Model alias accepted by the SDK ('opus' | 'sonnet' | 'haiku' | 'fable') or a full model id. */
 export type ModelRef = string;
@@ -996,21 +997,27 @@ function validateScriptHooks(parsed: unknown, configPath: string): void {
 export async function writeDefaultConfig(
   paths: Paths,
   mode: "greenfield" | "existing",
-  docsDir = ""
+  docsDir = "",
+  derived: { verifyCommands?: DerivedVerifyCommand[]; iosCli?: string } = {}
 ): Promise<void> {
   if (exists(paths.config)) return;
   // Only the settings a user is expected to edit, each at its default (`roles` in full so the model
   // split is visible). Everything else keeps its `defaultConfig()` value without being written, so
   // loading this file yields `defaultConfig()` plus the mode-dependent deviation and the docsDir.
+  // Two project-derived exceptions: `build.verifyCommands` (from the root's Makefile/package.json/
+  // manifests; the generic default list only when nothing derives) and, for an Apple project with
+  // the CLI installed, `exercise.ios.cli`. Callers that already derived them pass them in.
   const def = defaultConfig();
+  const verifyCommands = (derived.verifyCommands ?? deriveVerifyCommands(paths.root)).map((e) => e.command);
+  const iosCli = "iosCli" in derived ? derived.iosCli : detectIosCli(paths.root);
   const cfg = {
     roles: def.roles,
     build: {
-      verifyCommands: def.build.verifyCommands,
+      verifyCommands: verifyCommands.length ? verifyCommands : def.build.verifyCommands,
       maxBudgetUsdPerItem: def.build.maxBudgetUsdPerItem,
       maxTurnsPerSession: def.build.maxTurnsPerSession,
     },
-    exercise: { mechanism: def.exercise.mechanism },
+    exercise: { mechanism: def.exercise.mechanism, ...(iosCli ? { ios: { cli: iosCli } } : {}) },
     // Deviation default depends on mode.
     deviation: { strictness: mode === "greenfield" ? "free" : "moderate" },
     review: { enabled: def.review.enabled },

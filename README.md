@@ -114,7 +114,7 @@ wall. → [docs/http-bridge.md](docs/http-bridge.md)
 | [Role-runner](docs/role-runner.md) | `/sparra-loop`, MCP `run_role`, `sparra role run` / `eval`, the holdout wall |
 | [Backends](docs/backends.md) | Claude and Codex, per-role models, OpenAI-compatible endpoints, skills |
 | [Configuration](docs/configuration.md) | every setting and the `.sparra/` layout |
-| [iOS / macOS](docs/ios.md) | Simulator builds, `xcodebuildmcp`, XcodeGen or Tuist |
+| [iOS / macOS](docs/ios.md) | Simulator builds, `mobilebuildmcp` / `xcodebuildmcp`, XcodeGen or Tuist |
 | [Mods](docs/mods.md) | optional Claude Code mods and Antigravity (`agy`) safety hooks for `/sparra-loop` hosts |
 | [HTTP bridge](docs/http-bridge.md) | remote phases and role-runs |
 
@@ -124,7 +124,7 @@ wall. → [docs/http-bridge.md](docs/http-bridge.md)
 - At least one backend: an **Anthropic credential** (`ANTHROPIC_API_KEY` or a Claude Code login),
   a logged-in **Codex CLI** (its SDK installs with `npm install`), or a logged-in **Antigravity
   (`agy`) CLI** (for Gemini models on your `agy` subscription).
-- Optional: macOS, Xcode, `xcodebuildmcp` and `xcodegen` or `tuist` for iOS/macOS exercising.
+- Optional: macOS, Xcode, `mobilebuildmcp` (MobileBuildMCP; the older `xcodebuildmcp` name also works) and `xcodegen` or `tuist` for iOS/macOS exercising.
 
 There's no build step: the bins run the TypeScript directly through `tsx`, so a `git pull` takes
 effect immediately.

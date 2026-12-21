@@ -1,7 +1,7 @@
 import { loadConfig, readConfigSource, writeDefaultConfig } from "../config.ts";
 import { evaluateConfigTrust } from "../trust.ts";
 import { trustWrittenConfig } from "./trust.ts";
-import { detect } from "../detect.ts";
+import { deriveVerifyCommands, detect, detectIosCli } from "../detect.ts";
 import { Paths } from "../paths.ts";
 import { seedPrompts } from "../prompts.ts";
 import { StateStore, type Mode } from "../state.ts";
@@ -32,7 +32,14 @@ export async function cmdInit(root: string, opts: { mode?: Mode; force?: boolean
   // Auto-trust ONLY a config this init writes itself; a pre-existing (e.g. cloned) one stays
   // untrusted until the operator reviews it with `sparra trust`.
   const configPreexisted = exists(paths.config);
-  await writeDefaultConfig(paths, d.mode, docsDir);
+  if (!configPreexisted) {
+    const verifyCommands = deriveVerifyCommands(root);
+    const iosCli = detectIosCli(root);
+    if (verifyCommands.length) for (const v of verifyCommands) detail(`verify command: ${v.command}  (from ${v.source})`);
+    else detail("verify commands: nothing derivable from the project root — writing the generic defaults");
+    if (iosCli) detail(`exercise.ios.cli: ${iosCli}  (found on PATH)`);
+    await writeDefaultConfig(paths, d.mode, docsDir, { verifyCommands, iosCli });
+  }
   if (!configPreexisted && exists(paths.config)) {
     const trust = await trustWrittenConfig(paths);
     if (trust.hash) detail(`trusted the config init wrote (${trust.hash.slice(0, 19)}…) — edits to its command-bearing fields need \`sparra trust --yes\``);

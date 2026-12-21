@@ -26,8 +26,8 @@ judgment for each, not a second reference.
   (Claude Code: AskUserQuestion), with your recommendation first and marked. Batch only choices that
   don't depend on each other.
 - **Never invent model ids.** Offer only what this machine reports: `agy models` for Antigravity,
-  the Claude aliases `opus | sonnet | haiku | fable`, and Codex ids the user names (or ones already
-  in their config). If unsure whether an id exists, ask.
+  the Claude aliases `opus | sonnet | haiku | fable`, and Codex ids found as described in §1 (or that
+  the user names). If unsure whether an id exists, ask.
 - **Never approve trust on the user's behalf.** Writing a command-bearing field (`build.verifyCommands`,
   `build.env`, `scriptHooks`, `format.command`, `measure.command`, `exercise.existingTestCommand`,
   `exercise.web.startCommand`) means every `sparra` command refuses until the human runs
@@ -50,11 +50,18 @@ Run these and summarize in a few lines:
 - **Available backends:**
   - `claude` (this host, or the `claude` CLI)
   - `codex --version`, plus `~/.codex/auth.json` for auth
+  - **Codex model ids** (Codex has no list command): read `model` and each `[profiles.*] model`
+    from `~/.codex/config.toml` when present. Failing that, scan sibling projects'
+    `.sparra/config.yaml` files (`../*/.sparra/config.yaml`) for codex model ids already in use and
+    offer those labelled "in use elsewhere". Otherwise ask the user for the id.
   - `agy --version` and `agy models`
+  - **Apple projects:** check both `command -v mobilebuildmcp` and `command -v xcodebuildmcp`
+    (MobileBuildMCP installs as `mobilebuildmcp`); `exercise.ios.cli` is whichever exists,
+    `mobilebuildmcp` first (`sparra init` writes it the same way)
   - a local OpenAI-compatible server only if the user mentions one
 - **Sparra itself:** `command -v sparra` (in the Sparra repo, `npm link` puts it on PATH). If `.sparra/` is absent, ask before
   running `sparra init` (add `--docs <dir>` if they keep planning docs elsewhere). `init` writes a
-  minimal config and trusts the config it wrote.
+  minimal config (verify commands derived from the project's files) and trusts the config it wrote.
 
 ## 2. How Sparra will be used
 
@@ -122,6 +129,7 @@ One question each, with a recommendation:
 - **`build.verifyCommands`:** the project's real gates from §1 as separate bare entries (`npm test`,
   `npm run typecheck`, `swift test`, …). No `&&`, pipes or env prefixes. These feed the generator's
   self-verify and the evidence bundle. Command-bearing.
+- **Sibling path deps** (e.g. a Package.swift depending on `../Kits/...`): every Sparra worktree is a sibling of the repo, so `../sibling` paths resolve; add each one to `build.extraReadDirs` so sandboxed roles can read it.
 - **Budgets:**
   - API: `build.maxBudgetUsdPerItem` (default 5; raise for big items), optionally `maxBudgetUsdPerRun`.
   - Subscription: `build.maxTokensPerItem`.

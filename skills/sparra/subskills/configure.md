@@ -244,7 +244,10 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   `docs/configuration.md` → Retired settings). An old config carrying one at its fixed value loads
   silently; a different value is dropped and named in the same one warning. `sparra init` now writes
   a minimal config (roles, verify commands, per-item budget/turns, mechanism, strictness, review,
-  autoCommit).
+  autoCommit). It derives the verify commands from the project's root files (Makefile targets,
+  package.json scripts via npm/pnpm/yarn, Package.swift, Cargo.toml, go.mod, pytest config), with
+  the generic default list as the fallback when nothing derives, and for an Apple project writes
+  `exercise.ios.cli` (`mobilebuildmcp`, else `xcodebuildmcp`, when one is on PATH).
 - **`scriptHooks`** — user-configurable **external scripts** at harness lifecycle points
   (`onPhaseStart`/`onPhaseEnd`). `{}` (default) = no hooks, byte-identical to today. A config that sets hooks
   runs nothing until its hash is approved with `sparra trust --yes`. Each hook is a bare

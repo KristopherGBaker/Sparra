@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -189,6 +189,68 @@ describe("minimal sparra init config (simp-g1)", () => {
       });
     }
   }
+});
+
+describe("sparra init config: derived verifyCommands + exercise.ios.cli (fs-setup)", () => {
+  const dirs: string[] = [];
+  const savedPath = process.env.PATH;
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  });
+  const tmp = () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-init-cfg-"));
+    dirs.push(d);
+    return d;
+  };
+  /** A PATH holding only executable stubs for `bins` — the real default lookup reads it. */
+  const stubPath = (bins: string[]) => {
+    const bin = tmp();
+    for (const b of bins) {
+      fs.writeFileSync(path.join(bin, b), "#!/bin/sh\nexit 0\n");
+      fs.chmodSync(path.join(bin, b), 0o755);
+    }
+    process.env.PATH = bin;
+  };
+  const written = async (setup: (root: string) => void) => {
+    const root = tmp();
+    setup(root);
+    const paths = new Paths(root);
+    await paths.ensureScaffold();
+    await writeDefaultConfig(paths, "existing");
+    return YAML.parse(fs.readFileSync(paths.config, "utf8"));
+  };
+  const swiftPkg = (root: string) => fs.writeFileSync(path.join(root, "Package.swift"), "// swift-tools-version:5.9\n");
+
+  it("Apple project: both binaries → mobilebuildmcp; only xcodebuildmcp → xcodebuildmcp; neither → no exercise.ios", async () => {
+    stubPath(["mobilebuildmcp", "xcodebuildmcp"]);
+    expect((await written(swiftPkg)).exercise).toEqual({ mechanism: "cli", ios: { cli: "mobilebuildmcp" } });
+    stubPath(["xcodebuildmcp"]);
+    expect((await written(swiftPkg)).exercise.ios).toEqual({ cli: "xcodebuildmcp" });
+    stubPath([]);
+    expect((await written(swiftPkg)).exercise).toEqual({ mechanism: "cli" });
+  });
+
+  it("a project.yml-only or root App.xcodeproj/ (a directory) project gets the key; a non-Apple one doesn't", async () => {
+    stubPath(["mobilebuildmcp"]);
+    expect((await written((r) => fs.writeFileSync(path.join(r, "project.yml"), "name: App\n"))).exercise.ios).toEqual({ cli: "mobilebuildmcp" });
+    expect((await written((r) => fs.mkdirSync(path.join(r, "App.xcodeproj")))).exercise.ios).toEqual({ cli: "mobilebuildmcp" });
+    const plain = await written((r) => fs.writeFileSync(path.join(r, "package.json"), '{"scripts":{"test":"x"}}'));
+    expect(plain.exercise).toEqual({ mechanism: "cli" });
+    expect(plain.build.verifyCommands).toEqual(["npm test"]);
+  });
+
+  it("writes the derived verifyCommands; the generic default list only when nothing derives (defaultConfig unchanged)", async () => {
+    stubPath([]);
+    const cfg = await written((r) => {
+      fs.writeFileSync(path.join(r, "Makefile"), "test:\n\tswift test\nserver-test:\n");
+      swiftPkg(r);
+    });
+    expect(cfg.build.verifyCommands).toEqual(["make test", "make server-test", "swift build", "swift test"]);
+    const def = defaultConfig().build.verifyCommands;
+    expect(def).toHaveLength(23);
+    expect((await written(() => {})).build.verifyCommands).toEqual(def);
+  });
 });
 
 describe("git.provisionDeps knob", () => {

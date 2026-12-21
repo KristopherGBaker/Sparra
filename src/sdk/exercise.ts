@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createSdkMcpServer, tool, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { ExerciseMechanism, SparraConfig } from "../config.ts";
-import { detectAppleProject, type AppleProjectKind } from "../detect.ts";
+import { detectAppleProject, onPath, type AppleProjectKind } from "../detect.ts";
 import { mergedBuildEnv, stringProcessEnv } from "../build/env.ts";
 import type { ExerciseStatus } from "../build/types.ts";
 
@@ -108,16 +108,36 @@ function block(text: string) {
 const TUIST_GENERATE_STEP =
   "This is a Tuist project: run `tuist install` first if it has Tuist package dependencies (a `Tuist/Package.swift`), then `tuist generate --no-open` before building. Never hand-edit the generated .xcodeproj/.xcworkspace.";
 
+/** The default `exercise.ios.cli` and the name newer installs use (MobileBuildMCP, Homebrew). */
+const DEFAULT_IOS_CLI = "xcodebuildmcp";
+const MOBILE_IOS_CLI = "mobilebuildmcp";
+let defaultIosCliResolution: string | undefined;
+
 /**
- * Guidance for Apple-platform apps. Drives the `xcodebuildmcp` CLI (preferred over
+ * The Apple CLI the guidance should drive. Only the DEFAULT `xcodebuildmcp` is swapped — for
+ * `mobilebuildmcp`, when xcodebuildmcp is not on PATH but mobilebuildmcp is. An explicit other
+ * value is used as written, `""` keeps meaning raw xcrun/xcodebuild, and with neither installed it
+ * stays `xcodebuildmcp` (the guidance's missing-CLI fallback applies). `lookup` is injectable for
+ * tests; the default PATH scan (no subprocess) is resolved once per process.
+ */
+export function resolveIosCli(cli: string, lookup?: (bin: string) => boolean): string {
+  if (cli !== DEFAULT_IOS_CLI) return cli;
+  const pick = (has: (bin: string) => boolean) => (!has(DEFAULT_IOS_CLI) && has(MOBILE_IOS_CLI) ? MOBILE_IOS_CLI : DEFAULT_IOS_CLI);
+  if (lookup) return pick(lookup);
+  return (defaultIosCliResolution ??= pick((bin) => onPath(bin)));
+}
+
+/**
+ * Guidance for Apple-platform apps. Drives the `xcodebuildmcp`/`mobilebuildmcp` CLI (preferred over
  * raw xcodebuild/xcrun/simctl) and — crucially — exploits the fact that the
  * evaluator is multimodal: it screenshots the running UI and READS the image to
  * judge it, and uses the UI hierarchy for deterministic assertions. The CLI is
  * help-first, so we tell the evaluator to discover commands rather than guess
  * (Sparra runs with settingSources:[], so the user's own CLI skill is not loaded).
  */
-export function iosGuidance(config: SparraConfig, project?: AppleProjectKind): string {
-  const { cli, scheme, simulator, platform } = config.exercise.ios;
+export function iosGuidance(config: SparraConfig, project?: AppleProjectKind, lookup?: (bin: string) => boolean): string {
+  const { scheme, simulator, platform } = config.exercise.ios;
+  const cli = resolveIosCli(config.exercise.ios.cli, lookup);
   const schemeHint = scheme ? `"${scheme}"` : "(discover it with the CLI)";
   const simHint = simulator || "(pick an available simulator)";
   // macOS apps have NO simulator: build & run the .app on the host, and observe/drive the UI
@@ -188,7 +208,7 @@ function macosGuidance(cli: string, schemeHint: string, project?: AppleProjectKi
   const drive = cli.trim() ? `the \`${cli}\` macos workflow via run_command` : "xcodebuild + the macOS tools";
   return `This is a macOS app (no iOS Simulator — you build and run the real \`.app\` on THIS Mac). EXERCISE the running app — never grade the diff.
 
-Drive ${drive}. xcodebuildmcp's \`screenshot\`/\`ui-automation\` tools are SIMULATOR-ONLY and DO NOT work here; its \`macos\` workflow (build / build-and-run / launch / stop / test / get-app-path) does. It is HELP-FIRST — discover commands/args from the CLI (\`${cli || "xcodebuild"} --help\`, \`${cli} macos --help\`) rather than guessing; if \`${cli}\` is missing, fall back to raw \`xcodebuild\` and say so in notes (don't fail over tooling).
+Drive ${drive}. The xcodebuildmcp/mobilebuildmcp CLI's \`screenshot\`/\`ui-automation\` tools are SIMULATOR-ONLY and DO NOT work here; its \`macos\` workflow (build / build-and-run / launch / stop / test / get-app-path) does. It is HELP-FIRST — discover commands/args from the CLI (\`${cli || "xcodebuild"} --help\`, \`${cli} macos --help\`) rather than guessing; if \`${cli}\` is missing, fall back to raw \`xcodebuild\` and say so in notes (don't fail over tooling).
 
 Build & run (scheme: ${schemeHint}):
 ${project === "tuist" ? `- ${TUIST_GENERATE_STEP}` : "- If a project.yml is present (XcodeGen) and the .xcodeproj is missing/stale, run `xcodegen generate` first."}
@@ -261,7 +281,13 @@ export function nativeRunnerGuidance(guidance: string): string {
 export function buildExerciser(
   config: SparraConfig,
   artifactDir: string,
-  opts: { spawnFn?: typeof spawn; inProcessMcp?: boolean; detectAppleProjectFn?: (dir: string) => AppleProjectKind | undefined } = {}
+  opts: {
+    spawnFn?: typeof spawn;
+    inProcessMcp?: boolean;
+    detectAppleProjectFn?: (dir: string) => AppleProjectKind | undefined;
+    /** PATH lookup for resolving the Apple CLI (`resolveIosCli`); the real PATH scan by default. */
+    onPath?: (bin: string) => boolean;
+  } = {}
 ): Exerciser {
   const mech: ExerciseMechanism = config.exercise.mechanism;
   const env = mergedBuildEnv(config) ?? stringProcessEnv();
@@ -318,7 +344,7 @@ export function buildExerciser(
     cli: `This is a CLI tool. Exercise it with mcp__exercise__run_command: invoke the built binary/entrypoint with real arguments, assert on exit codes and stdout/stderr. Test the happy path AND error paths (bad flags, missing args, edge inputs). If it's a SwiftPM package, pipe \`swift build\`/\`swift test\` through \`xcbeautify -qq\` for concise logs — \`set -o pipefail; swift test … | xcbeautify -qq\` (pipefail so a failure still fails the command); re-run plain/verbose to diagnose, and use the plain command if xcbeautify isn't installed (don't fail over tooling).`,
     web: `This is a web app. If a server must be running, start it (config.exercise.web.startCommand: "${config.exercise.web.startCommand}") with run_command in the background, then probe ${config.exercise.web.baseUrl} via mcp__exercise__http_request. Assert on status codes and response bodies. (For richer UI flows, a Playwright/Chrome MCP can be wired in via config.)`,
     // The artifact root is probed for Tuist/XcodeGen only when this guidance is the one returned.
-    ios: mech === "ios" ? iosGuidance(config, (opts.detectAppleProjectFn ?? detectAppleProject)(artifactDir)) : "",
+    ios: mech === "ios" ? iosGuidance(config, (opts.detectAppleProjectFn ?? detectAppleProject)(artifactDir), opts.onPath) : "",
     "computer-use": `Exercise the artifact end-to-end as a user would, via run_command and any available automation. Assert on observable behavior, not source.`,
     custom: `Use this project-specific exercise recipe with run_command:\n${config.exercise.customRecipe || "(no customRecipe configured)"}`,
   };

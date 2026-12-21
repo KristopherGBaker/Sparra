@@ -52,7 +52,7 @@ How the evaluator exercises the artifact, set by `exercise.mechanism` (a role-ru
 
 - **`cli`** *(default)* — run the built tool with real args; assert on stdout/stderr/exit codes.
 - **`web`** — start the app, probe over HTTP; wire in Playwright/Chrome MCP for richer flows.
-- **`ios`** — Apple-platform apps via the `xcodebuildmcp` CLI; the multimodal evaluator screenshots the running UI and reads it, plus the `describe-ui` hierarchy for deterministic checks. XcodeGen and Tuist projects are both detected at the workspace root. See **[the iOS/macOS guide](ios.md)**.
+- **`ios`** — Apple-platform apps via the `xcodebuildmcp` CLI (or `mobilebuildmcp`, its MobileBuildMCP install name — used when only that is on PATH); the multimodal evaluator screenshots the running UI and reads it, plus the `describe-ui` hierarchy for deterministic checks. XcodeGen and Tuist projects are both detected at the workspace root. See **[the iOS/macOS guide](ios.md)**.
 - **`computer-use`** — exercise end-to-end as a user would.
 - **`custom`** — your own shell recipe.
 
