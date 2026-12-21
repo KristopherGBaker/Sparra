@@ -125,7 +125,10 @@ so it used to come back `blocked`/`mixed` on gates that were fine. Under the def
 and hands the judge a `[HARNESS EVIDENCE]` bundle. The judge grades from it plus the code, the bundle's
 status sets `exerciseStatus`, and an observed bundle satisfies the observed-run gate. `auto` keeps
 `exercise` for a `web`/`ios`/`computer-use` mechanism (only the judge can drive a browser, simulator
-or desktop) and when the contract has no commands to run. It re-resolves per fallback attempt, so a
+or desktop) and when the contract has no commands to run — **except** on a Swift/Xcode project
+without `exercise.sandbox: danger-full-access`, where an OS-sandboxed judge gets `evidence` even for
+`ios` (its sandbox can't build SwiftPM/Xcode; see
+[ios → Codex judge on Swift: what works](ios.md#codex-judge-on-swift-what-works)). It re-resolves per fallback attempt, so a
 Claude→Codex fallback switches to `evidence` for the Codex attempt. Set `evaluator.mode: exercise` to
 keep a Codex judge on its native runner (below), or `inspect` for a read-only judgment. See
 [build loop — evaluator modes](build-loop.md#evaluator-modes).
@@ -175,13 +178,19 @@ the **judge's exercise** (the evaluator + contract-evaluator), the same way `rol
 but with no sandbox left there is **no way to withhold the network** — Sparra therefore does not send an
 unenforceable `networkAccessEnabled: false`, and the isolated checkout is the only remaining boundary.
 
-**Swift/Xcode projects need it in practice.** Across past runs, 83% of Codex verdicts on Swift
-projects under `workspace-write` had un-run gates — `xcodebuild`/CoreSimulator, SwiftPM's own nested
-sandbox (`sandbox_apply`), and SwiftLint/clang cache writes are all refused — against 3% under
-`danger-full-access`. So when a Codex judge is about to exercise a Swift/Xcode project (a
-`Package.swift`, `project.yml`, `*.xcodeproj` or `*.xcworkspace` within two directory levels, or
-`exercise.mechanism: ios`) without full access, the runner warns at run start
-(`appleSandboxWarning`, `src/build/exerciseScratch.ts`).
+**Swift/Xcode projects: use `evaluator.mode: evidence`, or full access.** Across past runs, 83% of
+Codex verdicts on Swift projects under `workspace-write` had un-run gates — `xcodebuild`/CoreSimulator,
+SwiftPM's own nested sandbox (`sandbox_apply`), and SwiftLint/clang cache writes are all refused —
+against 3% under `danger-full-access`. The first choice is **`evaluator.mode: evidence`** (the harness
+runs the gates outside the judge sandbox; `auto` picks it there when the contract has a command to
+run); `danger-full-access` in a linked worktree is the alternative. So when a Codex judge is about to
+EXERCISE (effective mode `exercise`) a Swift/Xcode project (a `Package.swift`, `project.yml`,
+`*.xcodeproj` or `*.xcworkspace` within two directory levels, or `exercise.mechanism: ios`) without
+full access, the runner warns once before the session, naming both fixes (`appleSandboxWarning`,
+`src/build/exerciseScratch.ts`) — in the log, the role-run `errors`, and as a `- warning:` line in the
+verdict header. A verdict that still comes back mostly un-run is forced to `fail` as
+`ungraded: N/M assertions un-run (> 50%)` (`evaluator.maxUnrunFraction`). Root cause and the SwiftPM
+flags: [ios → Codex judge on Swift: what works](ios.md#codex-judge-on-swift-what-works).
 
 **Same safety gate as the write-role knob:** full access is honored **only when the judge's own
 workspace is a linked git worktree** (git ground truth) — a Sparra build branch alone (possibly stale
@@ -242,7 +251,9 @@ that redirects `TMPDIR`, `CLANG_MODULE_CACHE_PATH`, and `SWIFTPM_CACHE_DIR` into
 read-only sandbox / unwritable `$HOME` otherwise EPERMs *before any Sparra code runs*: Vitest's
 `/var/folders` temp writes, the **tsx** IPC socket **PATH** (derived from `os.tmpdir()` — `tsx-<uid>`
 then `<pid>.pipe`), and clang's `~/.cache/clang/ModuleCache`. `TMPDIR` + `CLANG_MODULE_CACHE_PATH`
-point at a **fresh per-run scratch dir** (regenerable caches), while **`SWIFTPM_CACHE_DIR`** points at
+point at a **fresh per-run scratch dir** (regenerable caches; the clang cache sits *inside* `TMPDIR`,
+because Codex's `workspace-write` sandbox makes the process's `$TMPDIR` — not its siblings — a
+writable root), while **`SWIFTPM_CACHE_DIR`** points at
 a **durable, worktree-local** cache (keyed on the workspace path) so an **offline** `swift build`
 reuses the dependencies the provisioning-time **SwiftPM prewarm** resolved (see
 [SwiftPM prewarm](ios.md#swiftpm-dependency-prewarm)). Precedence is `process.env` → scratch defaults

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { failReason, failReasonLine, type FailReasonInput } from "../src/build/failReason.ts";
+import { unrunShare, unrunShareFromCounts } from "../src/build/unrunShare.ts";
+import { SILVERPOINT, unrunVerdictJson } from "./helpers/unrunFixture.ts";
 import { evaluateItem } from "../src/build/evaluate.ts";
 import { runRole } from "../src/build/roleRun.ts";
 import { buildRunRolePayload, handleRunRole } from "../src/mcp/runRoleServer.ts";
@@ -210,4 +212,99 @@ describe("envelope — one optional failReason, allowlisted, holdout-free", () =
     expect(PARENT_SAFE_FIELDS.filter((f) => f === "failReason")).toHaveLength(1);
     expect(PARENT_SAFE_FIELDS.indexOf("failReason")).toBe(PARENT_SAFE_FIELDS.indexOf("verdict") + 1);
   });
+});
+
+// ── Mostly-unrun verdicts are ungraded (evaluator.maxUnrunFraction) ─────────────────────────────
+
+describe("unrunShare — the one all-/mostly-un-run rule", () => {
+  it("count core: strict > the fraction; all-un-run is the 1.0 edge; zero assertions is never ungraded", () => {
+    expect(unrunShareFromCounts(12, 24, 0.5)).toEqual({ unrun: 12, total: 24, allUnrun: false, mostlyUnrun: false, ungraded: false });
+    expect(unrunShareFromCounts(13, 24, 0.5)).toMatchObject({ mostlyUnrun: true, allUnrun: false, ungraded: true });
+    expect(unrunShareFromCounts(24, 24, 1)).toMatchObject({ mostlyUnrun: false, allUnrun: true, ungraded: true });
+    expect(unrunShareFromCounts(23, 24, 1)).toMatchObject({ ungraded: false });
+    expect(unrunShareFromCounts(0, 24, 0)).toMatchObject({ ungraded: false });
+    expect(unrunShareFromCounts(1, 24, 0)).toMatchObject({ mostlyUnrun: true });
+    expect(unrunShareFromCounts(0, 0, 0)).toMatchObject({ ungraded: false });
+    expect(unrunShareFromCounts(30, 24)).toMatchObject({ unrun: 24, allUnrun: true }); // clamped; default 0.5
+  });
+
+  it("list form counts by key — 7 and '7' match, a duplicate or stray id never double-counts", () => {
+    const as = [{ id: 7 }, { id: 8 }, { id: "6b" }];
+    expect(unrunShare(as, ["7", 7, 99], 0.5)).toMatchObject({ unrun: 1, total: 3, ungraded: false });
+    expect(unrunShare(as, ["7", "6b"], 0.5)).toMatchObject({ unrun: 2, mostlyUnrun: true });
+  });
+});
+
+describe("failReason — ungraded (mostly un-run)", () => {
+  const sp: FailReasonInput = {
+    verdict: "fail", modelVerdict: "pass", weightedTotal: 80.1, threshold: 75, exerciseStatus: "ran",
+    assertionCount: 24, unrunAssertionIds: Array.from({ length: 22 }, (_, i) => i + 3), maxUnrunFraction: 0.5,
+  };
+
+  it("the Silverpoint verdict (22/24 un-run, model pass 80.1) is an override naming the share", () => {
+    const r = failReason(sp)!;
+    expect(r.startsWith("overridden to fail:")).toBe(true);
+    expect(r).toContain("ungraded: 22/24 assertions un-run (> 50%)");
+    expect(r).toBe("overridden to fail: ungraded: 22/24 assertions un-run (> 50%) (model said pass, 80.1 ≥ 75)");
+    expect(failReason({ ...sp, maxUnrunFraction: 0.333 })).toContain("(> 33%)");
+  });
+
+  it("all-un-run keeps its own text (no `ungraded`), a pass has no reason, blocked keeps its text", () => {
+    const all = failReason({ ...sp, unrunAssertionIds: Array.from({ length: 24 }, (_, i) => i + 1) })!;
+    expect(all).toContain("every assertion un-run");
+    expect(all).not.toContain("ungraded");
+    expect(failReason({ ...sp, verdict: "pass" })).toBeUndefined();
+    expect(failReason({ ...sp, exerciseStatus: "blocked" })).not.toContain("ungraded");
+    // Defaults to 0.5 when the caller passes no fraction.
+    expect(failReason({ ...sp, maxUnrunFraction: undefined })).toContain("ungraded: 22/24");
+  });
+});
+
+describe("both verdict paths force an ungraded pass to fail", () => {
+  const item = { id: "item-001", title: "t", summary: "", dependsOn: [], rationale: "" };
+  const viaEvaluate = async (ctx: Ctx, dir: string, total: number, unrun: number) => {
+    const out = await evaluateItem({
+      ctx, item, contractText: "contract", workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: recorder(unrunVerdictJson(total, unrun)).fn, integrityDeps: cleanIntegrity, buildExerciserFn: () => stubExerciser("ran"),
+    });
+    return { verdict: out.verdict, md: fs.readFileSync(ctx.paths.verdictFile("item-001", 1), "utf8") };
+  };
+  const viaRunRole = async (ctx: Ctx, _dir: string, total: number, unrun: number) => {
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: recorder(unrunVerdictJson(total, unrun)).fn, buildExerciserFn: () => stubExerciser("ran") });
+    return { verdict: r.verdict!, md: fs.readFileSync(r.verdictPath!, "utf8") };
+  };
+
+  for (const [name, run] of [["sparra build (evaluateItem)", viaEvaluate], ["role-run (runRole core)", viaRunRole]] as const) {
+    it(`${name}: the Silverpoint fixture → fail with the ungraded reason in the verdict and the file`, async () => {
+      const { ctx, dir } = await makeCtx();
+      const { verdict, md } = await run(ctx, dir, SILVERPOINT.total, SILVERPOINT.unrun);
+      expect(verdict.weightedTotal).toBe(SILVERPOINT.weightedTotal);
+      expect(verdict.verdict).toBe("fail");
+      expect(verdict.failReason).toContain("ungraded: 22/24");
+      expect(verdict.failReason).toBe("overridden to fail: ungraded: 22/24 assertions un-run (> 50%) (model said pass, 80.1 ≥ 75)");
+      expect(md).toContain(`- fail reason: ${verdict.failReason}`);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it(`${name}: boundaries — strict >, configured fraction, and the 0 / 1 edges`, async () => {
+      const { ctx, dir } = await makeCtx();
+      const grade = async (unrun: number, max: number) => {
+        ctx.config.evaluator.maxUnrunFraction = max;
+        return (await run(ctx, dir, 24, unrun)).verdict;
+      };
+      expect((await grade(12, 0.5)).verdict).toBe("pass"); // exactly 50% is not ABOVE 50%
+      const thirteen = await grade(13, 0.5);
+      expect(thirteen.verdict).toBe("fail");
+      expect(thirteen.failReason).toContain("ungraded: 13/24 assertions un-run (> 50%)");
+      expect((await grade(22, 0.95)).verdict).toBe("pass");
+      expect((await grade(1, 0)).verdict).toBe("fail");
+      expect((await grade(0, 0)).verdict).toBe("pass");
+      expect((await grade(23, 1)).verdict).toBe("pass");
+      const all = await grade(24, 1);
+      expect(all.verdict).toBe("fail");
+      expect(all.failReason).toContain("every assertion un-run");
+      expect(all.failReason).not.toContain("ungraded");
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
 });

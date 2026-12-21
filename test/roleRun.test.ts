@@ -6044,3 +6044,72 @@ describe("runRole — T8 baselineFailingGates", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("runRole — Swift/Xcode exercise-sandbox warning and the auto → evidence rule (unit ex-env)", () => {
+  const ONE_VERIFY_CONTRACT = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+  const swiftCtx = async () => {
+    const made = await makeCtx(false);
+    fs.writeFileSync(path.join(made.dir, "Package.swift"), "// swift-tools-version:5.9\n");
+    return made;
+  };
+  const appleLines = (lines: readonly string[]) => lines.filter((e) => e.includes("will exercise a Swift/Xcode project"));
+  const okEvidence = (): Partial<EvidenceDeps> => ({
+    runCommandFn: async (_w, command) => ({ ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+    headFn: () => "abc1234",
+    dirtyFn: () => false,
+    nowFn: () => 0,
+  });
+
+  it("codex + explicit exercise on a Package.swift workspace: exactly once in errors, and a verdict-header line", async () => {
+    const { ctx, dir } = await swiftCtx();
+    ctx.config.evaluator.mode = "exercise";
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", backend: "codex", runSessionFn: recorder().fn });
+    const lines = appleLines(r.errors);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("evaluator.mode: evidence");
+    expect(lines[0]).toContain("exercise.sandbox: danger-full-access");
+    const md = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(md.split("\n").filter((l) => l.startsWith("- warning:") && l.includes("Swift/Xcode"))).toEqual([`- warning: ${lines[0]}`]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("…exactly once across a fallback chain (codex limited → claude, and claude limited → codex)", async () => {
+    for (const [chain, limited] of [
+      [{ backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } }, "codex"],
+      [{ backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } }, "claude"],
+    ] as const) {
+      const { ctx, dir } = await swiftCtx();
+      ctx.config.evaluator.mode = "exercise";
+      ctx.config.roles.evaluator = chain;
+      const rec = limiter(new Set([limited]));
+      const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+      expect(rec.calls).toHaveLength(2);
+      expect(appleLines(r.errors)).toHaveLength(1);
+      expect(appleLines(fs.readFileSync(r.verdictPath!, "utf8").split("\n"))).toHaveLength(1);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a Claude-backend run on the same workspace has no such line", async () => {
+    const { ctx, dir } = await swiftCtx();
+    ctx.config.evaluator.mode = "exercise";
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: recorder().fn });
+    expect(appleLines(r.errors)).toEqual([]);
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).not.toContain("- warning:");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("auto on codex + Package.swift + mechanism ios + one verify command → evidence, and the warning is suppressed", async () => {
+    const { ctx, dir } = await swiftCtx();
+    ctx.config.exercise.mechanism = "ios";
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", backend: "codex", contract: ONE_VERIFY_CONTRACT,
+      runSessionFn: recorder().fn, harnessEvidenceDeps: okEvidence(),
+    });
+    expect(r.evaluatorMode?.requested).toBe("auto");
+    expect(r.evaluatorMode?.effective).toBe("evidence");
+    expect(r.evaluatorMode?.reason).toContain("Swift");
+    expect(appleLines(r.errors)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

@@ -43,6 +43,7 @@ import type { RoleConfig, SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
 import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
+import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
 import { evaluatorModeClause, evaluatorModeLine, evaluatorTaskInstruction, resolveEvaluatorMode, type EvaluatorModeResolution } from "./evaluatorMode.ts";
 import type { EvaluatorMode } from "../config.ts";
 
@@ -140,10 +141,6 @@ function runnableAssertions(assertions: Verdict["assertions"], unrunIds: Asserti
   return assertions.filter((a) => !unrun.has(assertionKey(a.id)));
 }
 
-function allAssertionsUnrun(assertions: Verdict["assertions"], unrunIds: AssertionId[]): boolean {
-  return assertions.length > 0 && runnableAssertions(assertions, unrunIds).length === 0;
-}
-
 /** How much verdict signal an object carries: any of `scores` (object), `verdict`, `weightedTotal`. */
 function verdictSignal(o: Record<string, unknown>): number {
   return (o.scores && typeof o.scores === "object" ? 1 : 0) + ("verdict" in o ? 1 : 0) + ("weightedTotal" in o ? 1 : 0);
@@ -232,28 +229,36 @@ export async function evaluateItem(args: {
   const inProcessMcp = getBackend(role.backend).capabilities.inProcessMcp;
   // HOW the judge gets its evidence — resolved for THIS role's backend. Counting the bundle's commands
   // is a pure read of the contract + config (nothing runs).
-  const modeRes = resolveEvaluatorMode({
-    requested: args.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto",
-    inProcessMcp,
-    mechanism: ctx.config.exercise.mechanism,
-    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText, workspaceDir).length,
-  });
-  const mode = modeRes.effective;
-  const inspect = mode === "inspect";
-  const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, { inProcessMcp });
+  const requestedMode = args.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto";
+  const maxUnrunFraction = ctx.config.evaluator?.maxUnrunFraction ?? DEFAULT_MAX_UNRUN_FRACTION;
   // Only relax the Codex exercise sandbox on an isolated-checkout boundary — a Sparra build branch
   // OR a linked git worktree (the integrity guard needs git to revert). The relaxed mode is the one
   // `exercise.sandbox` requests: workspace-write (default) or the opt-in danger-full-access for a
   // gate Seatbelt denies outright (iOS/CoreSimulatorService). Either way the request carries
   // `exerciseScratch` + arms the source-integrity guard. `isLinkedWorktree` is computed lazily.
   // An `inspect` judge executes nothing, so it never gets the relaxed sandbox (read-only, no scratch)
-  // and none of the exercise-sandbox warnings apply to it.
+  // and none of the exercise-sandbox warnings apply to it. Decided on the REQUESTED mode (only an
+  // explicit `inspect` resolves to `inspect`), because `auto` needs the sandbox to resolve.
   const exerciseMode = exerciseSandboxMode({
-    judge: !inspect,
+    judge: requestedMode !== "inspect",
     sandbox: ctx.config.exercise.sandbox,
     hasBranch: !!ctx.store.data.build.branch,
     isWorktree: () => isLinkedWorktree(workspaceDir),
   });
+  const hasOsSandbox = getBackend(role.backend).capabilities.sandbox;
+  const apple = detectJudgeStack(workspaceDir).apple;
+  const modeRes = resolveEvaluatorMode({
+    requested: requestedMode,
+    inProcessMcp,
+    mechanism: ctx.config.exercise.mechanism,
+    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText, workspaceDir).length,
+    osSandbox: hasOsSandbox,
+    exerciseSandbox: exerciseMode,
+    apple,
+  });
+  const mode = modeRes.effective;
+  const inspect = mode === "inspect";
+  const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, { inProcessMcp });
   const exerciseScratch = exerciseMode !== "read-only";
   const refusal = inspect
     ? undefined
@@ -263,13 +268,16 @@ export async function evaluateItem(args: {
         roleLabel: `evaluator-${item.id}`,
       });
   if (refusal) warn(refusal);
-  const appleWarning = !inspect && appleSandboxWarning({
-    hasOsSandbox: getBackend(role.backend).capabilities.sandbox,
+  // Once per evaluator run, before the session (it doesn't need the verdict); recorded in the verdict
+  // header below — the build loop's `EvalOutput` has no `errors` channel.
+  const appleWarning = appleSandboxWarning({
+    hasOsSandbox,
     mode: exerciseMode,
-    apple: detectJudgeStack(workspaceDir).apple,
+    apple,
     mechanism: ctx.config.exercise.mechanism,
     refused: !!refusal,
     roleLabel: `evaluator-${item.id}`,
+    evaluatorMode: mode,
   });
   if (appleWarning) warn(appleWarning);
   const integrityDeps = args.integrityDeps ?? realIntegrityDeps();
@@ -571,7 +579,9 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     // harness-overridden status (not the raw self-report) gates the pass.
     const finalStatus = decideStatus(parseExerciseStatus(parsed.exerciseStatus));
     const isBlocked = finalStatus === "blocked";
-    const allUnrun = allAssertionsUnrun(assertions, unrunAssertionIds);
+    // Every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: ungraded for
+    // environment reasons — never a pass, whatever the model said or scored.
+    const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFraction).ungraded;
     // When a holdout was retired, the model's own `verdict` may still read "fail" purely because of
     // the (now-retired) holdout. Re-derive the pass from what's LEFT: every runnable non-retired
     // assertion passing + no remaining blocking = the artifact is not failed by a retired holdout
@@ -588,7 +598,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
       unrunAssertionIds,
       scores: parsed.scores,
       weightedTotal: weighted,
-      verdict: effectivePass && meetsThreshold && !isBlocked && !allUnrun ? "pass" : "fail",
+      verdict: effectivePass && meetsThreshold && !isBlocked && !ungraded ? "pass" : "fail",
       exerciseStatus: finalStatus,
       blocking,
       notes: parsed.notes ?? "",
@@ -679,6 +689,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     exerciseStatus: verdict.exerciseStatus,
     assertionCount: verdict.assertions.length,
     unrunAssertionIds: unrunIds,
+    maxUnrunFraction,
     unobservedPass,
     integrityViolations,
     integritySubmodules,
@@ -694,7 +705,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
   await writeText(
     ctx.paths.verdictFile(item.id, round, args.runId),
-    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
   );
 
   if (verdict.verdict === "pass") ok(`${item.id} PASSED round ${round} (${verdict.weightedTotal}).`);

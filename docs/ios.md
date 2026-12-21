@@ -21,7 +21,8 @@ Two platforms, set by **`exercise.ios.platform`**:
 exercise:
   mechanism: ios
   # Codex evaluators only: CoreSimulatorService XPC is denied by Seatbelt under workspace-write, so
-  # simctl boot/install/launch (and xcodebuild) report UN-RUN. Lift the judge's sandbox to run them.
+  # simctl boot/install/launch (and xcodebuild) report UN-RUN. First choice: evaluator.mode: evidence
+  # (the harness runs the gates outside the judge sandbox; `auto` picks it). Or lift the judge's sandbox:
   # Gated to the judge's workspace being a linked git worktree (a build branch alone downgrades to
   # workspace-write); the source-integrity guard stays armed, but network can no
   # longer be withheld. A Claude evaluator exercises in-process and ignores this.
@@ -119,3 +120,54 @@ roles:
   decomposer: { backend: claude, model: opus }   # keep planning on Claude
   evaluator:  { backend: claude, model: opus, effort: high }
 ```
+
+## Codex judge on Swift: what works
+**Use `evaluator.mode: evidence`** (what `auto` picks for an OS-sandboxed judge on a Swift/Xcode
+project without full access): the harness runs the contract's `swift test` / `make check` gates once,
+**outside** the judge's sandbox, and the Codex judge grades the bundle. The alternative, when the judge
+must drive the Simulator itself, is **`exercise.sandbox: danger-full-access`** on a **linked git
+worktree** (`git.strategy: worktree`) — the integrity guard still reverts artifact writes, but network
+is no longer withheld. An explicit `evaluator.mode: exercise` on a Codex judge under `read-only` /
+`workspace-write` logs a one-line warning saying exactly this (also in the role-run `errors` and as a
+`- warning:` verdict-header line), and a verdict whose assertions come back mostly un-run is forced to
+`fail` as `ungraded: N/M assertions un-run (> 50%)` ([`evaluator.maxUnrunFraction`](configuration.md)) —
+never a pass scored from reading code.
+
+**Why `exercise` under `workspace-write` fails** (Silverpoint, Codex `gpt-5.6-luna`: every
+`swift test --filter …` and `make build/test` stopped while SwiftPM compiled the package manifest,
+"Operation not permitted" on the clang module cache; 22 of 24 assertions un-run). The writable-scratch
+layer (`src/build/judgeScratch.ts`) redirects three env vars — **`TMPDIR`**, **`CLANG_MODULE_CACHE_PATH`**
+and **`SWIFTPM_CACHE_DIR`** — and the session env is the Codex CLI process's env. Codex's
+`workspace-write` policy makes only the workspace, `--add-dir` dirs, `/tmp` and **the process's own
+`$TMPDIR`** writable (`exclude_tmpdir_env_var` defaults to false; the string is in the bundled
+`codex` binary). Of the three candidate causes, the code supports two:
+
+1. **Scratch outside the writable roots — the clang module cache (fixed).** `TMPDIR` pointed at
+   `<scratch>/tmp`, so that became Codex's writable root, but `CLANG_MODULE_CACHE_PATH` pointed at the
+   *sibling* `<scratch>/clang-module-cache` — outside it. The manifest compile honors
+   `CLANG_MODULE_CACHE_PATH` (that's why the layer sets it), so it EPERMed exactly as reported. Fix:
+   the cache now lives at `<scratch>/tmp/clang-module-cache`, **inside** `$TMPDIR` — no new writable
+   root, no wider sandbox (`test/judgeScratch.test.ts` pins it). `SWIFTPM_CACHE_DIR` stays at the
+   durable `<tmp>/sparra-swiftpm/<hash>` the prewarm filled; it's outside the writable roots too, and
+   SwiftPM documents no such env var (the layer sets it best-effort), so treat it as read-at-most.
+2. **SwiftPM's own nested sandbox (not fixable safely).** On macOS SwiftPM compiles and runs
+   `Package.swift` (and plugins) under its own `sandbox-exec` profile. Inside Codex's Seatbelt sandbox
+   that nested `sandbox_apply` is refused ("Operation not permitted") whatever the env says. The only
+   switch is the `--disable-sandbox` flag — there's no env var — and Sparra never adds it to your
+   commands. (Expected from SwiftPM's documented behavior; not reproduced in this repo's CI, which has
+   no Swift toolchain under a Codex sandbox.)
+3. *An unredirected cache path* — partly: SwiftPM's shared cache / config / security dirs
+   (`~/Library/Caches/org.swift.swiftpm`, `~/.swiftpm`) are unwritable under the sandbox; SwiftPM warns
+   and disables the shared cache rather than failing, so it isn't the hard stop.
+
+**SwiftPM flags, and whether they help:**
+
+| Flag | Helps under a Codex `workspace-write` judge? | Safe? |
+|---|---|---|
+| `--disable-sandbox` | Yes — it's the only way past the nested `sandbox-exec`. | It turns off SwiftPM's manifest/plugin sandbox (your outer sandbox still holds). Your call in your own `Makefile`; **Sparra never adds it**, and a contract shouldn't need it — use `evidence` instead. |
+| `--manifest-cache local` | Partly — puts the manifest cache under `.build` (writable in the workspace) instead of the shared cache. Doesn't get past the nested sandbox. | Yes. |
+| `--cache-path <dir>` | Partly — relocates the shared dependency cache (e.g. under `$TMPDIR`); same limit. | Yes. |
+| `--scratch-path <dir>` | No — `.build` is already in the writable workspace; moving it doesn't touch the manifest sandbox. | Yes. |
+
+So the clang fix removes the module-cache EPERM, but a Codex judge exercising SwiftPM under
+`workspace-write` still hits SwiftPM's nested sandbox — hence the recommendation above.

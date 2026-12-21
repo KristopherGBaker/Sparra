@@ -341,3 +341,38 @@ describe("build.verifyTimeoutSeconds (fl-signals T3)", () => {
     }
   });
 });
+
+describe("evaluator.maxUnrunFraction (unit ex-env)", () => {
+  it("defaults to 0.5 and accepts 0, 0.5 and 1", () => {
+    expect(defaultConfig().evaluator.maxUnrunFraction).toBe(0.5);
+    expect(configFromParsed({}, "/p/config.yaml").evaluator.maxUnrunFraction).toBe(0.5);
+    for (const ok of [0, 0.5, 1]) {
+      expect(configFromParsed({ evaluator: { maxUnrunFraction: ok } }, "/p/config.yaml").evaluator.maxUnrunFraction).toBe(ok);
+    }
+  });
+
+  it("rejects out-of-range, string, null and non-finite values naming the key", () => {
+    for (const bad of [-0.1, 1.5, "0.5", null, NaN, Infinity]) {
+      expect(() => configFromParsed({ evaluator: { maxUnrunFraction: bad } }, "/p/config.yaml")).toThrow(/evaluator\.maxUnrunFraction/);
+    }
+    // As written in YAML (.nan / .inf parse to non-finite numbers).
+    for (const src of ["evaluator:\n  maxUnrunFraction: .nan\n", "evaluator:\n  maxUnrunFraction: .inf\n"]) {
+      expect(() => configFromParsed(YAML.parse(src), "/p/config.yaml")).toThrow(/evaluator\.maxUnrunFraction must be a number in \[0, 1\]/);
+    }
+  });
+
+  it("throws from loadConfig — before anything (any backend call) uses the config", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-maxunrun-"));
+    const paths = new Paths(dir);
+    fs.mkdirSync(path.dirname(paths.config), { recursive: true });
+    fs.writeFileSync(paths.config, "evaluator:\n  maxUnrunFraction: 1.5\n");
+    await expect(loadConfig(paths)).rejects.toThrow(/evaluator\.maxUnrunFraction/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is not command-bearing (the trust hash ignores it)", () => {
+    expect(COMMAND_BEARING_FIELDS.some((f) => String(f).includes("maxUnrunFraction"))).toBe(false);
+    const base = { build: { verifyCommands: ["npm test"] } };
+    expect(configTrustHash(commandBearingSubset({ ...base, evaluator: { maxUnrunFraction: 0.2 } }))).toBe(configTrustHash(commandBearingSubset(base)));
+  });
+});

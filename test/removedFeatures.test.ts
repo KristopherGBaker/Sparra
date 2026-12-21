@@ -791,8 +791,9 @@ describe("simp-i2: evaluator.envBlockJudge + reflect.dedupe go through the one r
 
   it("SparraConfig/defaultConfig carry no envBlockJudge, no dedupe and no reflect section", () => {
     const def = defaultConfig();
-    // `mode` is the em-mode `evaluator.mode` knob (not a removed key).
-    expect(def.evaluator).toEqual({ secondOpinion: { enabled: false }, mode: "auto" });
+    // `mode` is the em-mode `evaluator.mode` knob and `maxUnrunFraction` the ex-env ungraded rule
+    // (neither is a removed key).
+    expect(def.evaluator).toEqual({ secondOpinion: { enabled: false }, mode: "auto", maxUnrunFraction: 0.5 });
     expect(def).not.toHaveProperty("reflect");
     // @ts-expect-error — `envBlockJudge` is no longer a SparraConfig field.
     expect(def.evaluator.envBlockJudge).toBeUndefined();

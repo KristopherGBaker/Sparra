@@ -159,7 +159,22 @@ describe("appleSandboxWarning — OS-sandboxed judge on a Swift/Xcode project", 
     expect(w).toContain("'workspace-write'");
     expect(w).toContain("UN-RUN");
     expect(w).toContain("exercise.sandbox: danger-full-access");
+    expect(w).toContain("evaluator.mode: evidence");
     expect(w).toContain("worktree");
+    expect(w!.split("\n")).toHaveLength(1); // one line
+  });
+
+  it("fires for an effective `exercise` judge only — never for evidence/inspect", () => {
+    for (const mode of ["workspace-write", "read-only"] as const) {
+      const w = appleSandboxWarning({ ...base, mode, evaluatorMode: "exercise" });
+      expect(w).toContain("evaluator.mode: evidence");
+      expect(w).toContain("exercise.sandbox: danger-full-access");
+    }
+    expect(appleSandboxWarning({ ...base, evaluatorMode: "evidence" })).toBeUndefined();
+    expect(appleSandboxWarning({ ...base, evaluatorMode: "inspect" })).toBeUndefined();
+    expect(appleSandboxWarning({ ...base, evaluatorMode: "exercise", hasOsSandbox: false })).toBeUndefined();
+    expect(appleSandboxWarning({ ...base, evaluatorMode: "exercise", mode: "danger-full-access" })).toBeUndefined();
+    expect(appleSandboxWarning({ ...base, evaluatorMode: "exercise", apple: false, mechanism: "cli" })).toBeUndefined();
   });
 
   it("warns under read-only too (an in-place run that fell back)", () => {

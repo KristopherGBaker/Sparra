@@ -527,9 +527,19 @@ export interface SparraConfig {
      * `[HARNESS EVIDENCE]` bundle; the judge doesn't re-run them), `inspect` (read-only: no execution,
      * runtime-only assertions go un-run) or `auto` (default: `exercise` on a backend hosting the
      * in-process exercise MCP, for a web/ios/computer-use mechanism, or when there is nothing for the
-     * harness to run; else `evidence`). Not command-bearing.
+     * harness to run; else `evidence`) — except that an OS-sandboxed judge (Codex) on a Swift/Xcode
+     * project without `exercise.sandbox: danger-full-access` gets `evidence` whenever there are
+     * commands to run (its sandbox can't build SwiftPM/Xcode). Not command-bearing.
      */
     mode: EvaluatorMode;
+    /**
+     * The largest share of a verdict's assertions that may be un-run (`unrunAssertionIds`) and still
+     * be graded, in [0, 1] (default 0.5). ABOVE it the verdict can't be `pass`: the harness forces
+     * `fail` with an `ungraded: N/M assertions un-run (> P%)` reason, and the build loop treats the
+     * round as inconclusive (environment, not the artifact), like an all-un-run one. `1` keeps only
+     * the all-un-run rule. Not command-bearing.
+     */
+    maxUnrunFraction: number;
   };
 
   batch: { K: number };
@@ -697,6 +707,7 @@ export function defaultConfig(): SparraConfig {
     evaluator: {
       secondOpinion: { enabled: false },
       mode: "auto",
+      maxUnrunFraction: 0.5,
     },
     batch: { K: 3 },
     docsDir: "",
@@ -754,6 +765,7 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateBuildEnv(current, configPath);
   validateScriptHooks(current, configPath);
   validateEvaluatorModeKnob(current);
+  validateMaxUnrunFractionKnob(current, configPath);
   validateVerifyTimeoutKnob(current, configPath);
   return deepMerge(def, current);
 }
@@ -773,6 +785,16 @@ function validateVerifyTimeoutKnob(parsed: unknown, configPath: string): void {
 function validateEvaluatorModeKnob(parsed: unknown): void {
   if (!isMap(parsed) || !isMap(parsed.evaluator) || !("mode" in parsed.evaluator)) return;
   parseEvaluatorMode(parsed.evaluator.mode, "evaluator.mode");
+}
+
+/** `evaluator.maxUnrunFraction`, when written, must be a finite number in [0, 1] — checked on the raw
+ *  value, so `null`/`"0.5"`/`.nan` throw instead of silently disabling (or always tripping) the rule. */
+function validateMaxUnrunFractionKnob(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.evaluator) || !("maxUnrunFraction" in parsed.evaluator)) return;
+  const v = parsed.evaluator.maxUnrunFraction;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1) {
+    throw new Error(`${configPath}: evaluator.maxUnrunFraction must be a number in [0, 1], got ${typeof v === "number" ? String(v) : JSON.stringify(v)}`);
+  }
 }
 
 /** A removed key, addressed by a dotted path of any depth (`build.refute`). */

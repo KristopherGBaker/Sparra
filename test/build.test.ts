@@ -17,6 +17,7 @@ import { defaultConfig, type SparraConfig } from "../src/config.ts";
 import { TECHNIQUE_MARKER } from "../src/memory.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem, Verdict } from "../src/build/types.ts";
+import { SILVERPOINT, unrunVerdict } from "./helpers/unrunFixture.ts";
 import { generateItem, type GenerateOutput } from "../src/build/generate.ts";
 import { writeRunStopReport } from "../src/stopReport.ts";
 import { ensureUnitWorktree } from "../src/build/unitWorktree.ts";
@@ -3807,5 +3808,76 @@ describe("cmdBuild — state.build.activeBuild marks a RUNNING build on disk (fv
     expect(build.activeBuild).toBeUndefined();
     expect(Object.keys(build.unitWorktrees ?? {})).toEqual(["u1"]);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("cmdBuild — an ungraded (mostly un-run) round is inconclusive (unit ex-env)", () => {
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+  const LOW = { design: 10, originality: 10, craft: 10, functionality: 10 };
+  const ledgerOf = (ctx: Ctx) => readAttemptLedger(buildAttemptLedgerPath(ctx.paths, ctx.store.data.build.runId!, "item-001"));
+  // The harness-final Silverpoint verdict (forced to fail) with low scores — a GRADED round like
+  // this would advance every criterion streak and pivot at pivot.N = 3.
+  const ungraded = () => evalOut(false, { verdict: unrunVerdict(SILVERPOINT.total, SILVERPOINT.unrun, { verdict: "fail", scores: LOW, weightedTotal: 10 }) });
+
+  it("every round ungraded: not accepted, each row verdict null + `inconclusive`, terminal-inconclusive, no pivot", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4 });
+    let evals = 0;
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      generateItem: async () => genOut(),
+      evaluateItem: async () => (evals++, ungraded()),
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(evals).toBe(4);
+    expect(st.status).not.toBe("passed");
+    expect(st.pivots).toBe(0);
+    expect(st.criterionFailStreak).toEqual({});
+    const rows = ledgerOf(ctx);
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      expect(row.verdict).toBeNull();
+      expect(row.reason).toContain("inconclusive");
+      expect(row.decision).not.toBe("pivot");
+    }
+    for (const row of rows.slice(0, -1)) {
+      expect(row.decision).toBe("continue-patch");
+      expect(row.reason).toContain("ungraded: 22/24 assertions un-run");
+    }
+    expect(rows.at(-1)!.decision).toBe("terminal-inconclusive");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("contrast: 2/24 un-run with the same low scores is graded — it pivots at pivot.N", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4 });
+    const graded = () => evalOut(false, { verdict: unrunVerdict(SILVERPOINT.total, 2, { verdict: "fail", scores: LOW, weightedTotal: 10 }) });
+    const deps: Partial<BuildDeps> = { ...baseDeps(), decompose: async () => one, generateItem: async () => genOut(), evaluateItem: async () => graded() };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(ctx.store.data.build.items["item-001"]!.pivots).toBeGreaterThan(0);
+    expect(ledgerOf(ctx).some((r) => r.decision === "pivot")).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("second opinion: a mostly-un-run fail is NO second opinion (accepted); a real 2/24 fail still demotes", async () => {
+    const isSecond = (role?: { model?: string }) => role?.model === "gpt-5.5";
+    const run = async (unrun: number) => {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+      ctx.config.evaluator.secondOpinion.enabled = true;
+      ctx.config.roles.evaluatorSecond = { backend: "codex", model: "gpt-5.5" };
+      const second = evalOut(false, { verdict: unrunVerdict(SILVERPOINT.total, unrun, { verdict: "fail", blocking: ["nope"] }) });
+      const deps: Partial<BuildDeps> = {
+        ...baseDeps(),
+        decompose: async () => one,
+        generateItem: async () => genOut(),
+        evaluateItem: async (args) => (isSecond(args.role) ? second : evalOut(true)),
+      };
+      await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+      const status = ctx.store.data.build.items["item-001"]!.status;
+      fs.rmSync(dir, { recursive: true, force: true });
+      return status;
+    };
+    expect(await run(22)).toBe("passed");
+    expect(await run(2)).not.toBe("passed");
   });
 });

@@ -9,6 +9,7 @@ import {
   UNKNOWN_JUDGE_STACK,
   JUDGE_SCRATCH_ENV_KEYS,
   judgeScratchEnvLayer,
+  scratchEnvLayer,
   judgeSandboxEnv,
   createJudgeScratch,
   sandboxCapabilityNotes,
@@ -49,6 +50,26 @@ describe("judgeScratch — default writable-scratch env layer", () => {
     for (const key of JUDGE_SCRATCH_ENV_KEYS) {
       const rel = path.relative(scratch, layer[key]!);
       expect(rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))).toBe(true); // strictly under scratch
+    }
+  });
+
+  it("puts the clang module cache INSIDE the redirected TMPDIR (Codex's workspace-write writable root), SwiftPM cache unchanged", () => {
+    // Codex's workspace-write sandbox makes the session's $TMPDIR — not its siblings — writable, so a
+    // sibling `<scratch>/clang-module-cache` EPERMed the SwiftPM manifest compile (Silverpoint #8).
+    const scratch = "/tmp/sprj-abc";
+    const layer = judgeScratchEnvLayer(scratch);
+    const rel = path.relative(layer.TMPDIR!, layer.CLANG_MODULE_CACHE_PATH!);
+    expect(rel).toBe("clang-module-cache");
+    expect(layer.TMPDIR).toBe(path.join(scratch, "tmp")); // TMPDIR itself (and its socket-path length) is unchanged
+    expect(scratchEnvLayer(scratch, "/durable/swiftpm").SWIFTPM_CACHE_DIR).toBe("/durable/swiftpm");
+    // A real scratch root materializes the nested dir, writable.
+    const real = createJudgeScratch();
+    try {
+      const dir = judgeScratchEnvLayer(real).CLANG_MODULE_CACHE_PATH!;
+      fs.writeFileSync(path.join(dir, "probe"), "ok");
+      expect(fs.readFileSync(path.join(dir, "probe"), "utf8")).toBe("ok");
+    } finally {
+      fs.rmSync(real, { recursive: true, force: true });
     }
   });
 

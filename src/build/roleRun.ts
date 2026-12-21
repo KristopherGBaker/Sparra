@@ -47,6 +47,7 @@ import {
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { detectAppleProject } from "../detect.ts";
 import { failReason, failReasonLine } from "./failReason.ts";
+import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
 import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection, RELEVANT_TOKEN_BUDGET } from "../memory.ts";
 import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict } from "./types.ts";
@@ -923,6 +924,11 @@ function parseExerciseStatus(v: unknown): ExerciseStatus {
   return v === "blocked" || v === "mixed" ? v : "ran";
 }
 
+/** `evaluator.maxUnrunFraction` (the default when a hand-built test config omits it). */
+function maxUnrunFractionOf(ctx: Ctx): number {
+  return ctx.config.evaluator?.maxUnrunFraction ?? DEFAULT_MAX_UNRUN_FRACTION;
+}
+
 function unrunIdsFrom(v: unknown, resolve?: (raw: unknown) => AssertionId): AssertionId[] {
   const raw = v as { unrunAssertionIds?: unknown; unRunAssertionIds?: unknown; unrunAssertions?: unknown };
   const arr = raw?.unrunAssertionIds ?? raw?.unRunAssertionIds ?? raw?.unrunAssertions;
@@ -1167,7 +1173,8 @@ function renderInteractiveVerdict(
   fallbackFrom?: { backend: string; model?: string },
   retired: RetiredHoldout[] = [],
   evidencePath?: string,
-  evaluatorMode?: EvaluatorModeResolution
+  evaluatorMode?: EvaluatorModeResolution,
+  sandboxWarning?: string
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   const failed = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
@@ -1175,7 +1182,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1252,8 +1259,10 @@ function parseVerdictDecision(
   // A BLOCKED exercise is inconclusive — it can NEVER be a pass (we couldn't verify), regardless of
   // what the model claimed or the score, so an unverified item is never silently accepted. The
   // harness-overridden status (not the raw self-report) gates the pass.
-  const allUnrun = assertions.length > 0 && runnableAssertions(assertions, unrunAssertionIds).length === 0;
-  const meets = weighted >= ctx.config.rubric.passThreshold && parsed.verdict === "pass" && finalStatus !== "blocked" && !allUnrun;
+  // Every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: ungraded for
+  // environment reasons — the SAME rule (`unrunShare`) the autonomous evaluator applies.
+  const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFractionOf(ctx)).ungraded;
+  const meets = weighted >= ctx.config.rubric.passThreshold && parsed.verdict === "pass" && finalStatus !== "blocked" && !ungraded;
   // Normalize to the EXACT schema — the evaluator's JSON is untrusted model output, so
   // drop any extra properties (e.g. a smuggled `holdoutQuote`) that would otherwise ride
   // through to conductor-facing artifacts.
@@ -2348,27 +2357,16 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   let res!: RunResult;
   let ranRole: RoleConfig = role;
   let ranMode: EvaluatorModeResolution | undefined; // the evaluator mode the FINAL attempt ran in
-  let appleWarned = false; // at most once per role-run, on the first OS-sandboxed judge attempt
+  // At most once per role-run, on the first OS-sandboxed judge attempt that EXERCISES — surfaced in
+  // `errors` and the verdict header as well as the log.
+  let appleWarning: string | undefined;
+  const judgeApple = isSandboxedJudge(roleKind) && !inspectRun && detectJudgeStack(workspace).apple;
   for (let i = 0; i < chain.length; i++) {
     const attempt = chain[i]!;
     const be = attempt.backend ?? "claude";
     if (i > 0 && limitedBackends.has(be)) continue; // a fallback on an already-limited backend can't help
     ranRole = attempt;
     warnIfHoldoutReachable(be);
-    if (isSandboxedJudge(roleKind) && !inspectRun && !appleWarned) {
-      const appleWarning = appleSandboxWarning({
-        hasOsSandbox: getBackend(be).capabilities.sandbox,
-        mode: exerciseMode,
-        apple: detectJudgeStack(workspace).apple,
-        mechanism: ctx.config.exercise.mechanism,
-        refused: !!refusal,
-        roleLabel: `role-run-${roleKind}`,
-      });
-      if (appleWarning) {
-        warn(appleWarning);
-        appleWarned = true;
-      }
-    }
     // Backend-aware exercise wiring for THIS attempt (a fallback may switch backends): attach the
     // in-process exercise server + tools ONLY when the attempt backend can HOST it; on a backend
     // without inProcessMcp (Codex) the server would be silently dropped, so we attach nothing and
@@ -2382,9 +2380,26 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           inProcessMcp: attemptInProcessMcp,
           mechanism: ctx.config.exercise.mechanism,
           evidenceCommandCount,
+          osSandbox: getBackend(be).capabilities.sandbox,
+          exerciseSandbox: exerciseMode,
+          apple: judgeApple,
         })
       : undefined;
     ranMode = attemptMode;
+    // Judged on THIS attempt's effective mode (an `auto` that picked `evidence` runs no gate in the
+    // sandbox); the contract-evaluator has no mode and always exercises.
+    if (isSandboxedJudge(roleKind) && !inspectRun && !appleWarning) {
+      appleWarning = appleSandboxWarning({
+        hasOsSandbox: getBackend(be).capabilities.sandbox,
+        mode: exerciseMode,
+        apple: judgeApple,
+        mechanism: ctx.config.exercise.mechanism,
+        refused: !!refusal,
+        roleLabel: `role-run-${roleKind}`,
+        evaluatorMode: attemptMode?.effective,
+      });
+      if (appleWarning) warn(appleWarning);
+    }
     if (attemptMode?.effective === "evidence" && !evidence) {
       // LAZY bundle, at most once, before the first `evidence` attempt. With the integrity guard
       // armed, an earlier attempt's artifact writes are reverted + kept as violations FIRST, then the
@@ -2583,6 +2598,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
   };
+  // The Swift/Xcode exercise-sandbox warning reaches the conductor, not just the log (once, even
+  // across a fallback chain — it is computed at most once above).
+  if (appleWarning && !result.errors.includes(appleWarning)) result.errors = [...result.errors, appleWarning];
   // Evidence that observed NO gate is loud: a `status: blocked` bundle alone read like any other
   // grade, while every contracted command had been refused or skipped. The fix is in the contract.
   if (result.gatesObserved === 0 && evidence) {
@@ -2828,6 +2846,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       exerciseStatus: verdict.exerciseStatus,
       assertionCount: verdict.assertions.length,
       unrunAssertionIds: verdict.unrunAssertionIds,
+      maxUnrunFraction: maxUnrunFractionOf(ctx),
       integrityViolations: integritySplit.files.length,
       integritySubmodules: integritySplit.submodules.length,
       holdoutText,
@@ -2842,7 +2861,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     result.ok = res.ok && verdict.verdict === "pass";
     // Pass `ranRole` (the actual grader) — NOT the requested `role` — so the header names who
     // actually graded. When a fallback occurred, append a note naming the requested identity.
-    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode);
+    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode, appleWarning);
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence
     // for `sparra reflect` (whose bundle excludes the holdout-bearing evaluator traces). The token

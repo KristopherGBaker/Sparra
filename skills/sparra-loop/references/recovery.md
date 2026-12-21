@@ -55,6 +55,12 @@ Classify from the canonical summary before changing the artifact:
   names the submodule and why (modified, new files, off its pinned commit, not initialized,
   conflicted). Commit or discard that work inside the submodule, then retry. A clean, pinned,
   merged tree is removed without `force`.
+- **`failReason` starts `ungraded:` (or `overridden to fail: ungraded: N/M assertions un-run (> P%)`)**
+  — more than `evaluator.maxUnrunFraction` (default 0.5) of the assertions were un-run, so the
+  verdict was ungraded for environment reasons, not failed on behavior. Don't send it back to the
+  generator. Re-grade the same tree with `evaluatorMode: "evidence"` (the harness runs the gates
+  outside the judge sandbox — the usual fix for a Codex judge on Swift/Xcode, where `errors` also
+  carries the sandbox warning), or with `exercise.sandbox: danger-full-access` on a linked worktree.
 - `sameModelGrade: true`: reject the grade as cross-model evidence and choose a distinct grader.
 - `verifyGateWarning`: enable the named configured gates with `allowVerify`/`--verify` before
   trusting verification claims.

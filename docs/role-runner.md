@@ -781,7 +781,9 @@ as before); you now get **both**.
 **A fail says why.** On a `fail` verdict both files carry a `- fail reason: …` line right under
 `- verdict:`, and the envelope carries the same text as `failReason` (absent on a pass). The harness
 computes it from the inputs it decided the verdict on: the model's own `fail`, a score below the
-threshold, a blocked exercise, every assertion un-run, an integrity violation
+threshold, a blocked exercise, every assertion un-run, most assertions un-run
+(`ungraded: 22/24 assertions un-run (> 50%)` — above `evaluator.maxUnrunFraction`, default 0.5, a
+verdict can't pass: it was ungraded for environment reasons), an integrity violation
 (`integrity violation (N artifact file(s) reverted)`, `(N submodule(s) changed)`, or both — a git
 submodule is judged by commit + dirty state and never counted as a file). When the model said
 `pass` and the harness forced `fail` it reads as an override, e.g.

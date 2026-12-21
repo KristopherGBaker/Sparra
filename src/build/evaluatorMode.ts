@@ -27,22 +27,37 @@ export const AUTO_REASON_IN_PROCESS_MCP = "the evaluator backend hosts the in-pr
 export const AUTO_REASON_NO_EVIDENCE_COMMANDS = "no evidence commands to run (no contract verify commands or existing-suite command)";
 export const AUTO_REASON_NO_IN_PROCESS_MCP = "the evaluator backend has no in-process exercise MCP, so the harness runs the gates";
 export const autoReasonMechanism = (mechanism: ExerciseMechanism): string => `exercise mechanism ${mechanism} is judge-driven`;
+export const autoReasonSandboxedSwift = (sandbox: string): string =>
+  `an OS-sandboxed judge can't build Swift/Xcode under the '${sandbox}' exercise sandbox, so the harness runs the gates`;
 
 /**
  * Resolve one attempt's mode. A non-`auto` request passes through unchanged with no reason — an
  * explicit `evidence` with an empty bundle stays the user's choice. `auto`, first match wins:
+ * an OS-sandboxed judge (`osSandbox`, Codex) on a Swift/Xcode project (`apple`) whose effective
+ * exercise sandbox is not `danger-full-access`, with commands to run → `evidence` (SwiftPM/xcodebuild
+ * can't run inside that sandbox, so an exercising judge would come back mostly UN-RUN);
  * a judge-driven mechanism → `exercise`; a backend hosting the in-process exercise MCP → `exercise`;
  * nothing for the harness to run (`evidenceCommandCount === 0`, so the bundle would be empty and
  * could only read blocked) → `exercise`; otherwise → `evidence`. `auto` never yields `inspect`.
+ * The apple detection is passed in (`detectJudgeStack(...).apple`), so this stays I/O-free.
  */
 export function resolveEvaluatorMode(input: {
   requested: EvaluatorMode;
   inProcessMcp: boolean;
   mechanism: ExerciseMechanism;
   evidenceCommandCount: number;
+  /** The judge backend has a native OS sandbox (`capabilities.sandbox`). Omitted → false. */
+  osSandbox?: boolean;
+  /** The judge's effective exercise sandbox (`exerciseSandboxMode`). */
+  exerciseSandbox?: string;
+  /** The workspace is a Swift/Xcode project. Omitted → false. */
+  apple?: boolean;
 }): EvaluatorModeResolution {
   const { requested, inProcessMcp, mechanism, evidenceCommandCount } = input;
   if (requested !== "auto") return { requested, effective: requested };
+  if (input.osSandbox && input.apple && input.exerciseSandbox !== "danger-full-access" && evidenceCommandCount > 0) {
+    return { requested, effective: "evidence", reason: autoReasonSandboxedSwift(input.exerciseSandbox ?? "read-only") };
+  }
   if (JUDGE_DRIVEN_MECHANISMS.includes(mechanism)) return { requested, effective: "exercise", reason: autoReasonMechanism(mechanism) };
   if (inProcessMcp) return { requested, effective: "exercise", reason: AUTO_REASON_IN_PROCESS_MCP };
   if (evidenceCommandCount === 0) return { requested, effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS };

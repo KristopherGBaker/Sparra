@@ -82,6 +82,7 @@ import {
 import { promptDrift, summarizePromptDrift } from "../prompts.ts";
 import type { AssertionId, Verdict, WorkItem } from "../build/types.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
+import { unrunShare } from "../build/unrunShare.ts";
 import { normalizeMemoryConfig, type RoleConfig } from "../config.ts";
 import { writeStopReport, writeRunStopReport, formatMinutes, type StopReportInput, type MaybeNumber, type RunStopReportInput } from "../stopReport.ts";
 import { readiness, validateDepGraph } from "../build/depGraph.ts";
@@ -1670,16 +1671,16 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
 
             // Demote ONLY on a REAL fail — a produced `fail` verdict that is NOT a provider limit /
             // true-empty completion (both carry `limitHit` at this boundary), whose exercise wasn't
-            // BLOCKED, and whose assertions weren't ALL un-run. A limit/empty/blocked/all-un-run
-            // second grade is "no second opinion" → accept proceeds (never demote on an un-run gate).
+            // BLOCKED, and that wasn't UNGRADED (all-un-run, or mostly un-run — above
+            // `evaluator.maxUnrunFraction`). A limit/empty/blocked/ungraded second grade is "no
+            // second opinion" → accept proceeds (never demote on un-run gates).
             // A garbled, non-empty, non-limit completion normalizes to `fail` in evaluateItem and
             // DEMOTES here (fail-closed: a broken second grader must not launder a primary PASS).
-            const secondUnrun = assertionKeySet(ev2.verdict.unrunAssertionIds);
-            const secondAllUnrun =
-              ev2.verdict.assertions.length > 0 && ev2.verdict.assertions.every((a) => secondUnrun.has(assertionKey(a.id)));
+            const secondShare = unrunShare(ev2.verdict.assertions, ev2.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction);
+            const secondUngraded = secondShare.ungraded;
             const secondBlocked = ev2.verdict.exerciseStatus === "blocked";
             const realDisagreement =
-              ev2.verdict.verdict === "fail" && !ev2.limitHit && !secondBlocked && !secondAllUnrun;
+              ev2.verdict.verdict === "fail" && !ev2.limitHit && !secondBlocked && !secondUngraded;
             if (realDisagreement) {
               warn(
                 `${item.id}: SECOND-OPINION disagreement — ${second.model} FAILED a primary PASS in round ${st.round}; demoting the accept.`
@@ -1710,8 +1711,13 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
               fresh = false;
               continue;
             }
-            if (secondBlocked || secondAllUnrun) {
-              detail(`${item.id}: second opinion INCONCLUSIVE (${secondBlocked ? "exercise blocked" : "all assertions un-run"}) — no demote, acceptance proceeds.`);
+            if (secondBlocked || secondUngraded) {
+              const why = secondBlocked
+                ? "exercise blocked"
+                : secondShare.allUnrun
+                  ? "all assertions un-run"
+                  : `ungraded: ${secondShare.unrun}/${secondShare.total} assertions un-run`;
+              detail(`${item.id}: second opinion INCONCLUSIVE (${why}) — no demote, acceptance proceeds.`);
             } else if (ev2.limitHit) {
               detail(`${item.id}: second opinion unavailable (provider limit / empty completion) — no demote, acceptance proceeds.`);
             } else {
@@ -1814,23 +1820,30 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         fresh = false;
         continue;
       }
-      const unrunIds = assertionKeySet(ev.verdict.unrunAssertionIds);
-      const allUnrun =
-        ev.verdict.assertions.length > 0 &&
-        ev.verdict.assertions.every((a) => unrunIds.has(assertionKey(a.id)));
-      if (allUnrun) {
+      // UNGRADED — every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: the
+      // environment couldn't run the gates, so (like a blocked exercise) no behavioral signal, no
+      // failed round, no pivot. The all-un-run texts are unchanged; a mostly-un-run round says so.
+      const share = unrunShare(ev.verdict.assertions, ev.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction);
+      if (share.ungraded) {
         lastRoundInconclusive = true;
-        warn(`${item.id}: all contract assertions were UN-RUN in round ${st.round} — no behavioral signal; not counting as a failed round or pivoting.`);
+        const unrunLabel = share.allUnrun
+          ? "all assertions un-run"
+          : `ungraded: ${share.unrun}/${share.total} assertions un-run`;
+        warn(
+          share.allUnrun
+            ? `${item.id}: all contract assertions were UN-RUN in round ${st.round} — no behavioral signal; not counting as a failed round or pivoting.`
+            : `${item.id}: ${share.unrun}/${share.total} contract assertions were UN-RUN in round ${st.round} (> ${Math.round(ctx.config.evaluator.maxUnrunFraction * 100)}%, ungraded) — no behavioral signal; not counting as a failed round or pivoting.`
+        );
         await appendItemLearning(st, item, {
           item: item.id,
           kind: "note",
-          detail: `round ${st.round}: all assertions UN-RUN (inconclusive) — ${(ev.verdict.notes || ev.verdict.blocking.join("; ")).slice(0, 200)}`,
+          detail: `round ${st.round}: ${share.allUnrun ? "all assertions UN-RUN" : `${share.unrun}/${share.total} assertions UN-RUN, ungraded`} (inconclusive) — ${(ev.verdict.notes || ev.verdict.blocking.join("; ")).slice(0, 200)}`,
           at: stamp(),
         });
         await ctx.store.save();
         if (await checkCaps("evaluate")) break;
         if (st.round >= ctx.config.build.maxRoundsPerItem) break;
-        // Ledger: an inconclusive ALL-UN-RUN round that continues — no behavioral verdict (null).
+        // Ledger: an inconclusive UNGRADED round that continues — no behavioral verdict (null).
         await ledger({
           round: st.round,
           kind: roundKind,
@@ -1838,10 +1851,12 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
           score: roundEval?.score ?? null,
           verdict: null,
           verdictPath: roundEval?.verdictPath ?? null,
-          reason: `all assertions un-run (inconclusive): ${(ev.verdict.notes || ev.verdict.blocking.join("; "))}`,
+          reason: `${unrunLabel} (inconclusive): ${(ev.verdict.notes || ev.verdict.blocking.join("; "))}`,
           cost: st.costUsd ?? null,
         });
-        feedback = `The evaluator could not execute any contract assertion in its environment; this is UN-RUN/no-signal, not a behavioral failure.\n${renderPatchFeedback(ev.verdict)}`;
+        feedback = share.allUnrun
+          ? `The evaluator could not execute any contract assertion in its environment; this is UN-RUN/no-signal, not a behavioral failure.\n${renderPatchFeedback(ev.verdict)}`
+          : `The evaluator could not execute ${share.unrun} of ${share.total} contract assertions in its environment; the round is UNGRADED — UN-RUN/no-signal, not a behavioral failure.\n${renderPatchFeedback(ev.verdict)}`;
         fresh = false;
         continue;
       }
@@ -1849,7 +1864,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       noteFailedRound();
       const decision = updateStreaksAndDecide(st, ev.verdict, ctx.config);
       st.criterionFailStreak = decision.streaks;
-      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict);
+      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict, ctx.config.evaluator.maxUnrunFraction);
       await ctx.store.save();
 
       if (await checkCaps("evaluate")) break;
@@ -1944,7 +1959,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       await maybeDistillTechnique(st, item, "failed");
       // Best-round ratchet: end holding the BEST round's code, not the last round's.
       const settled = await settleWorkspace(st, item);
-      // Ledger the terminal outcome for the final round: an INCONCLUSIVE (blocked/all-un-run) item
+      // Ledger the terminal outcome for the final round: an INCONCLUSIVE (blocked/ungraded) item
       // carries no behavioral verdict (null); a genuine behavioral FAIL carries the last grade.
       await ledger({
         ...(settled.restore ? { restore: settled.restore } : {}),
@@ -1955,7 +1970,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         verdict: lastRoundInconclusive ? null : roundEval?.verdict ?? "fail",
         verdictPath: roundEval?.verdictPath ?? null,
         reason: lastRoundInconclusive
-          ? `inconclusive after ${ctx.config.build.maxRoundsPerItem} round(s) — no behavioral signal (blocked / all assertions un-run)`
+          ? `inconclusive after ${ctx.config.build.maxRoundsPerItem} round(s) — no behavioral signal (blocked / all or most assertions un-run)`
           : `did not pass in ${ctx.config.build.maxRoundsPerItem} round(s); best score ${st.lastScore ?? 0}, ${st.pivots} pivot(s)`,
         cost: st.costUsd ?? null,
       });

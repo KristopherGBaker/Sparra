@@ -8,6 +8,7 @@ import {
   AUTO_REASON_NO_EVIDENCE_COMMANDS,
   AUTO_REASON_NO_IN_PROCESS_MCP,
   autoReasonMechanism,
+  autoReasonSandboxedSwift,
   evaluatorModeClause,
   evaluatorModeLine,
   evaluatorTaskInstruction,
@@ -123,5 +124,40 @@ describe("evaluatorModeLine", () => {
   it("records effective, requested and the auto reason", () => {
     expect(evaluatorModeLine({ requested: "auto", effective: "evidence", reason: "why" })).toBe("- evaluator mode: **evidence** (requested auto — why)\n");
     expect(evaluatorModeLine({ requested: "inspect", effective: "inspect" })).toBe("- evaluator mode: **inspect** (requested inspect)\n");
+  });
+});
+
+describe("auto — an OS-sandboxed judge on Swift/Xcode without full access gets evidence", () => {
+  const swift = (over: Partial<Parameters<typeof resolveEvaluatorMode>[0]> = {}) =>
+    resolveEvaluatorMode({
+      requested: "auto", inProcessMcp: false, mechanism: "ios", evidenceCommandCount: 1,
+      osSandbox: true, exerciseSandbox: "workspace-write", apple: true, ...over,
+    });
+
+  it("ios and cli, under workspace-write and read-only → evidence, with a Swift reason", () => {
+    for (const mechanism of ["ios", "cli"] as const) {
+      for (const exerciseSandbox of ["workspace-write", "read-only"]) {
+        const r = swift({ mechanism, exerciseSandbox });
+        expect(r.effective).toBe("evidence");
+        expect(r.reason).toBe(autoReasonSandboxedSwift(exerciseSandbox));
+        expect(r.reason).toContain("Swift");
+      }
+    }
+  });
+
+  it("pins what cli on Codex already did without the new inputs (no in-process MCP → evidence)", () => {
+    expect(resolve("auto", false, "cli").effective).toBe("evidence");
+  });
+
+  it("contrasts: full access, no OS sandbox, non-apple, nothing to run, an explicit mode", () => {
+    expect(swift({ exerciseSandbox: "danger-full-access" })).toEqual({ requested: "auto", effective: "exercise", reason: autoReasonMechanism("ios") });
+    expect(swift({ osSandbox: false, inProcessMcp: true, mechanism: "cli" })).toEqual({ requested: "auto", effective: "exercise", reason: AUTO_REASON_IN_PROCESS_MCP });
+    expect(swift({ osSandbox: false, inProcessMcp: true })).toMatchObject({ effective: "exercise" }); // Claude on ios
+    expect(swift({ apple: false })).toEqual(resolve("auto", false, "ios", 1)); // unchanged
+    expect(swift({ apple: false, mechanism: "cli" })).toEqual(resolve("auto", false, "cli", 1));
+    expect(swift({ evidenceCommandCount: 0 })).toMatchObject({ effective: "exercise" });
+    expect(swift({ evidenceCommandCount: 0, mechanism: "cli" })).toEqual({ requested: "auto", effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS });
+    expect(swift({ requested: "exercise" })).toEqual({ requested: "exercise", effective: "exercise" });
+    expect(swift({ requested: "inspect" })).toEqual({ requested: "inspect", effective: "inspect" });
   });
 });

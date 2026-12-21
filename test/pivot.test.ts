@@ -3,6 +3,7 @@ import { updateStreaksAndDecide, updateAssertionStreaks, assertionsToEscalate } 
 import { defaultConfig } from "../src/config.ts";
 import type { ItemState } from "../src/state.ts";
 import type { Verdict } from "../src/build/types.ts";
+import { SILVERPOINT, unrunVerdict } from "./helpers/unrunFixture.ts";
 
 function makeVerdict(scores: { design: number; originality: number; craft: number; functionality: number }): Verdict {
   return {
@@ -306,5 +307,57 @@ describe("assertion streaks — non-numeric ids (\"6a\", \"6b\") keep SEPARATE k
     ], { unrunAssertionIds: ["H4"] });
     expect(assertionsToEscalate({ "6b": 2, H4: 9 }, v, 2)).toEqual(["6b"]);
     expect(assertionsToEscalate({ "6b": 1 }, v, 2)).toEqual([]);
+  });
+});
+
+describe("ungraded (mostly un-run) verdicts move no streak", () => {
+  // Low scores everywhere, so a GRADED round would advance every criterion and (at pivot.N) pivot.
+  const LOW = { design: 10, originality: 10, craft: 10, functionality: 10 };
+  const low = (unrun: number) => unrunVerdict(SILVERPOINT.total, unrun, { scores: LOW, verdict: "fail", weightedTotal: 10 });
+  // Every id 1..24 already on a streak of 1 — a graded round resets the passing ones / advances the failing ones.
+  const assertionStreaks = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [String(i + 1), 1]));
+  const item = (): ItemState => ({ ...makeItem({ design: 2, originality: 2, craft: 2, functionality: 2 }), assertionFailStreak: { ...assertionStreaks } });
+  const cfg = (max?: number) => {
+    const c = defaultConfig(); // pivot.N = 3: one more low round pivots
+    if (max !== undefined) c.evaluator.maxUnrunFraction = max;
+    return c;
+  };
+
+  it("the Silverpoint verdict (22/24 un-run) never pivots and leaves both streak maps identical", () => {
+    const it0 = item();
+    const d = updateStreaksAndDecide(it0, low(SILVERPOINT.unrun), cfg());
+    expect(d.pivot).toBe(false);
+    expect(d.streaks).toEqual(it0.criterionFailStreak);
+    expect(updateAssertionStreaks(it0, low(SILVERPOINT.unrun), 0.5)).toEqual(assertionStreaks);
+    // No argument behaves as the 0.5 default.
+    expect(updateAssertionStreaks(it0, low(SILVERPOINT.unrun))).toEqual(assertionStreaks);
+  });
+
+  it("contrast: 2/24 un-run with the same low scores is graded — streaks advance and pivot.N pivots", () => {
+    const it0 = item();
+    const v = low(2);
+    v.assertions = v.assertions.map((a) => ({ ...a, pass: false })); // the run ones fail too
+    const d = updateStreaksAndDecide(it0, v, cfg());
+    expect(d.pivot).toBe(true);
+    expect(d.streaks.design).toBe(3);
+    const s = updateAssertionStreaks(it0, v);
+    expect(s["1"]).toBe(2); // a run, failed id advanced
+    expect(s["24"]).toBe(1); // an un-run id is left as-is
+  });
+
+  it("a non-default fraction is honored by both functions", () => {
+    // 0.95: 22/24 (91.7%) is graded → streaks advance.
+    const it0 = item();
+    expect(updateStreaksAndDecide(it0, low(22), cfg(0.95)).streaks.design).toBe(3);
+    const loose = low(22);
+    loose.assertions = loose.assertions.map((a) => ({ ...a, pass: false }));
+    expect(updateAssertionStreaks(it0, loose, 0.95)["1"]).toBe(2);
+    // 0.2: 6/24 (25%) is ungraded → frozen.
+    const six = low(6);
+    six.assertions = six.assertions.map((a) => ({ ...a, pass: false }));
+    expect(updateStreaksAndDecide(it0, six, cfg(0.2))).toEqual({ pivot: false, criterion: undefined, streaks: it0.criterionFailStreak });
+    expect(updateAssertionStreaks(it0, six, 0.2)).toEqual(assertionStreaks);
+    // …while the default 0.5 grades those same 6/24.
+    expect(updateAssertionStreaks(it0, six)["1"]).toBe(2);
   });
 });

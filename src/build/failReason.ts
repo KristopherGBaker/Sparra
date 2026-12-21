@@ -1,6 +1,7 @@
 import { assertionKey, normalizeAssertionId } from "./assertionId.ts";
 import { redactAssertionId } from "./structuredEvidence.ts";
 import type { AssertionId, ExerciseStatus } from "./types.ts";
+import { DEFAULT_MAX_UNRUN_FRACTION, unrunShareFromCounts } from "./unrunShare.ts";
 
 /** The decision inputs behind a verdict — the same ones both verdict parsers gate the pass on. */
 export interface FailReasonInput {
@@ -13,6 +14,8 @@ export interface FailReasonInput {
   exerciseStatus?: ExerciseStatus;
   assertionCount: number;
   unrunAssertionIds?: readonly AssertionId[];
+  /** `evaluator.maxUnrunFraction` — above this un-run share the verdict is `ungraded` (default 0.5). */
+  maxUnrunFraction?: number;
   /** The build loop's observed-run gate demoted a pass that no `mcp__exercise__` call backed. */
   unobservedPass?: boolean;
   /** Artifact files the evaluator wrote (and the harness reverted) during the exercise. */
@@ -57,7 +60,9 @@ export function failReason(input: FailReasonInput): string | undefined {
   const { modelVerdict, weightedTotal, threshold } = input;
   const unrun = input.unrunAssertionIds ?? [];
   const blocked = input.exerciseStatus === "blocked";
-  const allUnrun = input.assertionCount > 0 && new Set(unrun.map(assertionKey)).size >= input.assertionCount;
+  const max = input.maxUnrunFraction ?? DEFAULT_MAX_UNRUN_FRACTION;
+  const share = unrunShareFromCounts(new Set(unrun.map(assertionKey)).size, input.assertionCount, max);
+  const allUnrun = share.allUnrun;
   const meets = weightedTotal >= threshold;
 
   const causes: string[] = [];
@@ -66,6 +71,8 @@ export function failReason(input: FailReasonInput): string | undefined {
   if (modelVerdict !== undefined && !meets) causes.push(`below threshold (${num(weightedTotal)} < ${num(threshold)})`);
   if (blocked) causes.push("exercise blocked");
   if (allUnrun) causes.push("every assertion un-run");
+  // A blocked exercise already names its un-run ids; `ungraded` is the cause only when it isn't.
+  else if (share.mostlyUnrun && !blocked) causes.push(`ungraded: ${share.unrun}/${share.total} assertions un-run (> ${Math.round(max * 100)}%)`);
   const ids = blocked || allUnrun ? idList(unrun, input.holdoutText ?? "") : "";
   if (ids) causes.push(`un-run ${ids}`);
   if (input.unobservedPass) causes.push("unobserved pass (no mcp__exercise__ activity)");

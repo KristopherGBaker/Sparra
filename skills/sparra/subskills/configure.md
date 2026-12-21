@@ -89,7 +89,7 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   feedback UNCAPS that assertion's evidence and prepends a **diagnose-first** instruction naming the
   id — a register between a plain patch and a full GAN pivot. Pairs with **error-biased evidence
   truncation** (over-cap evidence keeps the error-bearing tail, not a blind head-slice). Blocked/
-  all-un-run rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
+  ungraded (all-un-run or mostly un-run, above `evaluator.maxUnrunFraction`) rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. A role-run can
   override it for that call (`--exercise-mechanism <m>`, MCP `exerciseMechanism`); the mechanism's
   settings still come from this config, which is left untouched.
@@ -98,7 +98,9 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   commands (+ the existing-suite command) once and inject the `[HARNESS EVIDENCE]` bundle — the judge
   doesn't re-run them, and the bundle's status drives `exerciseStatus` and satisfies the observed-run
   gate. `inspect` is read-only (no execution, no bundle, runtime-only assertions un-run; explicit
-  opt-in). `auto` resolves per attempt: `exercise` on a backend hosting the in-process exercise MCP
+  opt-in). `auto` resolves per attempt: `evidence` for an OS-sandboxed judge (Codex) on a Swift/Xcode
+  project without `exercise.sandbox: danger-full-access` when there's a command to run; else
+  `exercise` on a backend hosting the in-process exercise MCP
   (Claude), for `web`/`ios`/`computer-use`, or with nothing to run; else `evidence` (Codex, agy). Set
   `exercise` to keep a Codex judge on its native runner. Per call: `--evaluator-mode <m>` / MCP
   `evaluatorMode` (evaluator only). Unknown values fail the load; not command-bearing.
@@ -140,9 +142,10 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   marks those gates UN-RUN; it lifts the sandbox (guard still armed, network no longer withholdable)
   and, like `roles.*.sandbox`, is honored only when the judge's own workspace is a linked git
   worktree (a build branch alone downgrades it to `workspace-write`) — denied, you get a loud
-  warning, not a silent read-only judge. **Use it on every Swift/Xcode project with a Codex judge**:
-  under `workspace-write` 83% of those verdicts had un-run gates (3% with full access), and the
-  runner warns at run start when a Codex judge exercises one without it. The Claude evaluator exercises via the in-process runner
+  warning, not a silent read-only judge. **A Codex judge on a Swift/Xcode project needs
+  `evaluator.mode: evidence` (the default `auto` picks it there) or this**: under `workspace-write`
+  83% of exercising verdicts had un-run gates (3% with full access), and the runner warns at run
+  start when a Codex judge exercises one without it, naming both fixes. The Claude evaluator exercises via the in-process runner
   regardless.
 - **default writable-scratch env layer (all sandboxed build sessions)** — the **evaluator**,
   **contract-evaluator**, the **generator/writer**, AND the **contract-negotiation** sessions get a
@@ -202,7 +205,7 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   evaluator on a **different backend/model** re-grades the same inputs; a real `fail` demotes the
   accept to a failed round with merged, holdout-redacted blocking. NO-OP with a warning when
   `evaluatorSecond` is unset or resolves to the same effective backend+model as the
-  actually-selected primary evaluator (after fallback). A limit/empty/blocked/all-un-run second
+  actually-selected primary evaluator (after fallback). A limit/empty/blocked/ungraded (all-un-run or mostly un-run) second
   grade never demotes (accept proceeds). Stops a lenient primary evaluator laundering slop.
 - **`git.autoCommit`** — when true, each accepted item is one **conventional commit** onto
   the Sparra worktree/branch (never your main branch; never in-place). Default false. Harness

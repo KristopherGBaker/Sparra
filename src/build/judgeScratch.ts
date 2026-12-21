@@ -42,7 +42,10 @@ export const JUDGE_SCRATCH_ENV_KEYS = ["TMPDIR", "CLANG_MODULE_CACHE_PATH", "SWI
 /** Sub-directory (under the per-run scratch root) each redirected key points at. */
 const SUBDIRS: Record<(typeof JUDGE_SCRATCH_ENV_KEYS)[number], string> = {
   TMPDIR: "tmp", // node/tsx/Vitest temp + IPC sockets
-  CLANG_MODULE_CACHE_PATH: "clang-module-cache", // clang honors this; overrides ~/.cache/clang/ModuleCache
+  // clang honors this; overrides ~/.cache/clang/ModuleCache. UNDER `tmp/` because Codex's
+  // workspace-write sandbox makes the session's $TMPDIR (and not its siblings) a writable root —
+  // nesting it there makes it writable without widening the sandbox.
+  CLANG_MODULE_CACHE_PATH: "tmp/clang-module-cache",
   SWIFTPM_CACHE_DIR: "swiftpm", // SwiftPM cache root (best-effort; user build.env can override)
 };
 

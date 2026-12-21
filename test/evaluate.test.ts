@@ -2063,3 +2063,46 @@ describe("evaluateItem — integrity guard with a git submodule (real git, share
     }
   });
 });
+
+describe("evaluateItem — Swift/Xcode exercise-sandbox warning and the auto → evidence rule (unit ex-env)", () => {
+  const ONE_VERIFY_CONTRACT = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+  const stub: Exerciser = { mcpServers: {}, allowedTools: [], guidance: "", exerciseStatus: () => "ran" };
+  const okEvidence = (): Partial<EvidenceDeps> => ({
+    runCommandFn: async (_w, command) => ({ ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+    headFn: () => "abc1234",
+    dirtyFn: () => false,
+    nowFn: () => 0,
+  });
+  const run = async (backend: string, mode?: "exercise") => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(path.join(dir, "Package.swift"), "// swift-tools-version:5.9\n");
+    ctx.config.exercise.mechanism = "ios";
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: ONE_VERIFY_CONTRACT, workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      role: { backend, model: "m" }, runSessionFn: recorder().fn, integrityDeps: cleanIntegrityDeps, buildExerciserFn: () => stub,
+      harnessEvidenceDeps: okEvidence(), ...(mode ? { evaluatorMode: mode } : {}),
+    });
+    const md = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { out, md };
+  };
+
+  it("auto on codex + Package.swift + mechanism ios + one verify command → evidence (no warning line)", async () => {
+    const { out, md } = await run("codex");
+    expect(out.evaluatorMode?.effective).toBe("evidence");
+    expect(out.evaluatorMode?.reason).toContain("Swift");
+    expect(md).not.toContain("- warning:");
+  });
+
+  it("explicit exercise on codex: the warning is a verdict-header line (once); a Claude judge has none", async () => {
+    const codex = await run("codex", "exercise");
+    expect(codex.out.evaluatorMode?.effective).toBe("exercise");
+    const lines = codex.md.split("\n").filter((l) => l.startsWith("- warning:"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("evaluator-item-001 will exercise a Swift/Xcode project");
+    expect(lines[0]).toContain("evaluator.mode: evidence");
+    expect(lines[0]).toContain("exercise.sandbox: danger-full-access");
+    const claude = await run("claude", "exercise");
+    expect(claude.md).not.toContain("- warning:");
+  });
+});

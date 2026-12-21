@@ -7,6 +7,7 @@ import {
   type RoundOutcome,
 } from "../src/build/bestRound.ts";
 import type { Verdict } from "../src/build/types.ts";
+import { SILVERPOINT, unrunVerdict } from "./helpers/unrunFixture.ts";
 
 const r = (round: number, over: Partial<RoundOutcome> = {}): RoundOutcome => ({
   round,
@@ -122,5 +123,16 @@ describe("countFailedAssertions — un-run exclusion (assertion 3)", () => {
   it("roundOutcomeFromVerdict carries verdict/blocking/weightedTotal", () => {
     const o = roundOutcomeFromVerdict(4, verdict({ verdict: "pass", blocking: ["x", "y"], weightedTotal: 81 }));
     expect(o).toEqual({ round: 4, verdict: "pass", failedAssertions: 0, blockingCount: 2, weightedTotal: 81 });
+  });
+});
+
+describe("an ungraded (mostly un-run) round ranks like an all-un-run one", () => {
+  it("its harness-final verdict is fail, un-run ids are not counted failed, and a genuine pass outranks it", () => {
+    // The Silverpoint round AFTER the harness forced it to fail (model said pass, 80.1).
+    const ungraded = roundOutcomeFromVerdict(2, unrunVerdict(SILVERPOINT.total, SILVERPOINT.unrun, { verdict: "fail" }));
+    expect(ungraded).toEqual({ round: 2, verdict: "fail", failedAssertions: 0, blockingCount: 0, weightedTotal: 80.1 });
+    const pass = roundOutcomeFromVerdict(1, unrunVerdict(SILVERPOINT.total, 0, { verdict: "pass", weightedTotal: 76 }));
+    expect(selectBestRound([ungraded, pass])).toEqual(pass);
+    expect(selectBestRound([pass, ungraded])).toEqual(pass);
   });
 });

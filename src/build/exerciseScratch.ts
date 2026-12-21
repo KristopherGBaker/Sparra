@@ -71,8 +71,10 @@ export function exerciseScratchEnabled(args: ExerciseSandboxArgs): boolean {
  * sandbox, and SwiftLint/clang cache writes outside the workspace, so the build/test gates come back
  * UN-RUN instead of graded — across past runs 83% of such verdicts had un-run gates, against 3% under
  * `danger-full-access`. Returns `undefined` when the judge has no OS sandbox (Claude), already has full
- * access, isn't on a Swift/Xcode project (`apple`, or `exercise.mechanism: ios`), or when the
- * full-access request was just refused (`fullAccessRefusalWarning` already explains that case).
+ * access, isn't on a Swift/Xcode project (`apple`, or `exercise.mechanism: ios`), isn't EXERCISING
+ * (`evaluatorMode` is the effective mode — an `evidence`/`inspect` judge runs no gate itself; omitted
+ * for the contract-evaluator, which always exercises), or when the full-access request was just
+ * refused (`fullAccessRefusalWarning` already explains that case).
  */
 export function appleSandboxWarning(args: {
   hasOsSandbox: boolean;
@@ -81,15 +83,17 @@ export function appleSandboxWarning(args: {
   mechanism: string;
   refused: boolean;
   roleLabel: string;
+  evaluatorMode?: string;
 }): string | undefined {
+  if (args.evaluatorMode !== undefined && args.evaluatorMode !== "exercise") return undefined;
   if (!args.hasOsSandbox || args.mode === "danger-full-access" || args.refused) return undefined;
   if (!args.apple && args.mechanism !== "ios") return undefined;
   return (
     `${args.roleLabel} will exercise a Swift/Xcode project under the '${args.mode}' OS sandbox, which ` +
     `refuses xcodebuild/CoreSimulator, SwiftPM's own sandbox, and SwiftLint/clang cache writes — expect ` +
-    `its build and test gates to come back UN-RUN instead of graded. Set exercise.sandbox: ` +
-    `danger-full-access (honored only when the judge's workspace is a linked git worktree; the integrity guard ` +
-    `still reverts artifact writes, but network is not withheld).`
+    `its build and test gates to come back UN-RUN instead of graded. Set evaluator.mode: evidence (the ` +
+    `harness runs the gates outside the judge sandbox), or exercise.sandbox: danger-full-access in a linked ` +
+    `git worktree (the integrity guard still reverts artifact writes, but network is not withheld).`
   );
 }
 

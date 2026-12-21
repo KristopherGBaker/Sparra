@@ -42,8 +42,10 @@ export const SCRATCH_OWNER_FILE = ".sparra-owner.json";
 export const SCRATCH_DIR_ENV = "SPARRA_SCRATCH_DIR";
 /** Env opt-out: keep every scratch this process creates, and delete nothing in the sweep. */
 export const KEEP_SCRATCH_ENV = "SPARRA_KEEP_SCRATCH";
-/** The sub-directories every scratch root carries (TMPDIR, clang cache, SwiftPM fallback). */
-export const SCRATCH_SUBDIRS = ["tmp", "clang-module-cache", "swiftpm"] as const;
+/** The sub-directories every scratch root carries (TMPDIR, clang cache, SwiftPM fallback). The clang
+ *  cache sits INSIDE `tmp/`: Codex's `workspace-write` sandbox makes the session's `$TMPDIR` a
+ *  writable root, so a sibling of it would EPERM (see docs/ios.md "Codex judge on Swift"). */
+export const SCRATCH_SUBDIRS = ["tmp", "tmp/clang-module-cache", "swiftpm"] as const;
 /** Age after which an owner-less (pre-owner-file) scratch counts as an orphan (formerly
  *  `scratch.orphanAgeHours`); `sparra gc --older-than` overrides it per call. */
 export const DEFAULT_ORPHAN_AGE_HOURS = 6;
