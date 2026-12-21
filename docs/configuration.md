@@ -136,7 +136,7 @@ build:
                               #   measure) spawns argv with no shell and rejects EVERY pipe AND every
                               #   leading env-var assignment (`npm test | tail` and `TMPDIR=/x npm test`
                               #   are both unsafe there). The generator's self-verify Bash ALLOW-HOOK
-                              #   provides two narrow carve-outs:
+                              #   provides three narrow carve-outs:
                               #   (1) A leading LITERAL env-var assignment (`KEY=VALUE …`) is stripped
                               #   and the core is re-checked against the allowlist — so
                               #   `TMPDIR=/tmp/sprj-x npm test` and `LANG=C LC_ALL=C npm run typecheck`
@@ -148,7 +148,12 @@ build:
                               #   command (`npm test 2>&1 | tail -5`) — the left stage is re-checked
                               #   for forbidden tokens so nothing launders behind the prefix, and each
                               #   filter stage is arg-validated (no file read/write).
-                              #   Both compose: `TMPDIR=/x npm test | tail -20` strips the prefix then
+                              #   (3) A `|`, `;` or `&` INSIDE one fully-quoted argument
+                              #   (`make test FILTER='a|b'`): each quoted span must be a whole word
+                              #   ('…', "…", KEY='…' or KEY="…"), balanced, nothing glued after it, and
+                              #   a "…" span holds no $, backtick or \; only those three chars inside
+                              #   the quotes are masked, then the full rule + allowlist re-check.
+                              #   (1) and (2) compose: `TMPDIR=/x npm test | tail -20` strips the prefix then
                               #   routes the core through the filter-pipe check. See build-loop.md.
                               # `baselineCommand` (per-call CLI/MCP flag, not a config key) — evaluator-
                               #   only, opt-in: `run_role baselineCommand=<cmd>` / `sparra eval/role run
@@ -483,7 +488,7 @@ your-project/
 ├─ prototypes/         # throwaway prototypes (greenfield)
 └─ .sparra/
    ├─ config.yaml      # every knob
-   ├─ state.json       # phase machine + per-item status/cost/tokens + session ids (resume) + persistent unit-worktree registry (name→dir/branch/src)
+   ├─ state.json       # phase machine + per-item status/cost/tokens + session ids (resume) + persistent unit-worktree registry (name→dir/branch/src) + `build.activeBuild` {pid,startedAt} while a `sparra build` runs
    ├─ memory.md        # human-facing view of the cross-run learnings (capped); the `memory.retrieval: recent` source
    ├─ memory.jsonl     # structured learning records (append-only, uncapped; ids/paths/provenance); the `relevant` source
    ├─ environment.md   # optional user/reflect-authored environment notes injected into writer prompts

@@ -186,6 +186,9 @@ export function allowVerifyBash(toolName: string, input: any, allowPrefixes: str
   if (toolName !== "Bash" || allowPrefixes.length === 0) return null;
   const cmd = String(input?.command ?? "").trim();
   if (!cmd) return null;
+  // A backslash beside quoting can re-shape where a quoted word ends (`FILTER="a\" ; touch x"`), so
+  // the allow-hook does not reason about that mix at all: quote + backslash defers to the permission mode.
+  if (/\\/.test(cmd) && /['"]/.test(cmd)) return null;
 
   if (!unsafeVerifyCommandReason(cmd, denyExtra)) {
     // Command is safe — check the plain allowlist prefix match first.
@@ -202,7 +205,57 @@ export function allowVerifyBash(toolName: string, input: any, allowPrefixes: str
   if (filterResult) return filterResult;
 
   // Also try the env-prefix carve-out: strip leading env assigns and re-check the core.
-  return allowEnvPrefixedCmd(cmd, allowPrefixes, denyExtra);
+  const envResult = allowEnvPrefixedCmd(cmd, allowPrefixes, denyExtra);
+  if (envResult) return envResult;
+
+  // Last: a `|`/`;`/`&` that sits INSIDE one fully-quoted argument (`make test FILTER='a|b'`).
+  return allowQuotedArgCmd(cmd, allowPrefixes, denyExtra);
+}
+
+/**
+ * ALLOW-HOOK-ONLY quoted-argument carve-out (NOT shared with the executor, which spawns argv with no
+ * shell and keeps rejecting the shape). A verify command whose ONLY disqualifier is a `|`, `;` or `&`
+ * inside a quoted argument — `make test FILTER='a|b'`, `make test 'a;b'` — is a single command to a
+ * real shell: the quotes make the character literal. Granted iff, on the RAW command:
+ *   1. there is no control char and no `denyExtra` substring;
+ *   2. every quoted span is one WHOLE whitespace-delimited word — `'…'`, `"…"`, `KEY='…'` or
+ *      `KEY="…"` — balanced, with nothing glued after the closing quote (`a'|'b`, `'a|b'tail` and
+ *      `'a|b''c'` are refused);
+ *   3. a double-quoted span holds no `$`, backtick or `\` (no expansion, no escaped quote);
+ * and then, with ONLY the `|`/`;`/`&` inside those spans masked, the command passes the shared
+ * {@link unsafeVerifyCommandReason} AND the exact allow-prefix match — so every other forbidden
+ * token (a chain or redirect outside the quotes, `rm `, `curl`, …) still disqualifies it.
+ */
+function allowQuotedArgCmd(cmd: string, allowPrefixes: string[], denyExtra: string[]): string | null {
+  if (!/['"]/.test(cmd) || /[\x00-\x1f]/.test(cmd)) return null;
+  if (denyExtra.some((b) => b && cmd.includes(b))) return null;
+  let masked = "";
+  let i = 0;
+  while (i < cmd.length) {
+    if (cmd[i] === " ") {
+      masked += cmd[i++];
+      continue;
+    }
+    const start = i;
+    while (i < cmd.length && cmd[i] !== " " && cmd[i] !== "'" && cmd[i] !== '"') i++;
+    if (i >= cmd.length || cmd[i] === " ") {
+      masked += cmd.slice(start, i); // a plain word
+      continue;
+    }
+    const lead = cmd.slice(start, i);
+    if (lead && !/^[A-Za-z_][A-Za-z0-9_]*=$/.test(lead)) return null; // a quote glued to a bare word
+    const q = cmd[i]!;
+    const close = cmd.indexOf(q, i + 1);
+    if (close < 0) return null; // unbalanced
+    const body = cmd.slice(i + 1, close);
+    if (q === '"' && /[$`\\]/.test(body)) return null; // expansion / escaping inside double quotes
+    if (close + 1 < cmd.length && cmd[close + 1] !== " ") return null; // glued after the closing quote
+    masked += `${lead}${q}${body.replace(/[|;&]/g, "_")}${q}`;
+    i = close + 1;
+  }
+  if (masked === cmd || unsafeVerifyCommandReason(masked, denyExtra)) return null;
+  if (!allowPrefixes.some((p) => masked === p || masked.startsWith(p + " "))) return null;
+  return `Auto-approved verification command (worktree-scoped, quoted argument): ${cmd.slice(0, 80)}`;
 }
 
 /**
@@ -663,4 +716,35 @@ export function allowUnitWorktreeGit(toolName: string, input: any): string | nul
   if (!parsed) return null;
   if (parsed.pathspecs.some((p) => unsafeCommitPathspec(p) || isSparraControlPath(p))) return null;
   return `Auto-approved unit-worktree git ${parsed.sub} (explicit paths, repo hooks run): ${cmd.slice(0, 80)}`;
+}
+
+/** The `git apply` flags that make it READ-ONLY: report on a patch, never apply it. */
+const READ_ONLY_APPLY_FLAGS = new Set(["--numstat", "--stat", "--check"]);
+
+/**
+ * ALLOW-decider (unit-worktree generator runs only — composed beside {@link allowUnitWorktreeGit} under
+ * the same gate): auto-approve a READ-ONLY `git apply` that inspects a patch file. Closed grammar
+ * (default-deny): `git apply`, then one or more flags ALL from `--numstat`/`--stat`/`--check` (each
+ * stops git applying the patch), then one or more operands, each an explicit relative in-workspace
+ * path (not `/`-absolute, no `..` segment, no glob, not under `.sparra/`). Any global git option
+ * (`-C`, `-c`, …), any other flag (`--apply`, `--index`, `-R`, a flag after an operand), quoting or
+ * shell syntax → not approved (the permission mode decides, as before).
+ */
+export function allowUnitWorktreeGitApply(toolName: string, input: any): string | null {
+  if (toolName !== "Bash") return null;
+  const cmd = String(input?.command ?? "").trim();
+  if (!/^[A-Za-z0-9_./@%+,:= -]+$/.test(cmd)) return null; // no quotes, globs, `$`, `;|&<>`, control chars
+  const tokens = cmd.split(/ +/);
+  if (tokens[0] !== "git" || tokens[1] !== "apply") return null;
+  let i = 2;
+  while (i < tokens.length && tokens[i]!.startsWith("-")) {
+    if (!READ_ONLY_APPLY_FLAGS.has(tokens[i]!)) return null;
+    i++;
+  }
+  const operands = tokens.slice(i);
+  if (i === 2 || operands.length === 0) return null;
+  for (const op of operands) {
+    if (op.startsWith("-") || op.split("/").includes("..") || unsafeCommitPathspec(op) || isSparraControlPath(op)) return null;
+  }
+  return `Auto-approved read-only unit-worktree git apply (${tokens.slice(2, i).join(" ")}): ${cmd.slice(0, 80)}`;
 }
