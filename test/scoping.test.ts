@@ -735,3 +735,59 @@ describe("sec-a — allowReadInScope does not auto-approve a Glob pattern that e
     expect(allowReadInScope("Grep", { path: ws, pattern: "x", glob: "*.ts" }, [ws])).toMatch(/Auto-approved/);
   });
 });
+
+describe("unit-worktree git allow/deny (T5: plain git add / git commit for a unit-worktree generator)", () => {
+  const DENY = ["rm -rf /", "git push", "shutdown", "mkfs", ":(){", "curl | sh", "sudo "];
+  async function decide(command: string, unitWorktreeGit = true): Promise<string> {
+    const hooks = scopedWriterHooks(["/ws"], DENY, [], { unitWorktreeGit });
+    const cb = hooks.PreToolUse![0]!.hooks[0]!;
+    const out: any = await cb({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } } as any, "id", {} as any);
+    return out?.hookSpecificOutput?.permissionDecision ?? "defer";
+  }
+
+  it("auto-approves the plain forms; a message mentioning .sparra/ is not a pathspec (A7)", async () => {
+    for (const c of [
+      "git add src/a.ts test/a.test.ts",
+      'git commit -m "feat: x"',
+      'git commit -m "docs: mention .sparra/config.yaml"',
+      "git commit -m 'fix: y' -- src/a.ts",
+      "git commit -m x src/a.ts",
+      "git add -- src/a.ts",
+    ])
+      expect(await decide(c), c).toBe("allow");
+  });
+
+  it("never approves the refused / evasion forms (A8, A8b); push is denied", async () => {
+    const refused = [
+      "git commit --amend -m x", "git -c core.hooksPath=/dev/null commit -m x", "git commit --no-verify -m x",
+      "git commit -n -m x", "git commit -a -m x", "git add -A", "git add .", "git commit -m x && git push",
+      "git add a.ts; rm -rf b",
+      'git commit -m "$(id)"', 'git commit -m "`id`"', 'git commit -m "${IFS}"', 'git commit -m "a\nrm -rf b"',
+      "git commit -m x > out", "git commit -m x | sh",
+      "git -C /other/repo commit -m x", "git --git-dir=/other/.git commit -m x", "git --work-tree=/other add a.ts",
+      'git commit -am "feat: x"', 'git commit -nm "feat: x"', "git commit -F /etc/passwd", "git commit -F msg.txt",
+      "git commit", "git add",
+      "git add -u", "git add --all", "git add :/", "git add src/*.ts", "git add ../outside.ts", "git add /abs/path",
+      "git add src/a.ts .",
+      // beyond the fixtures: tilde/brace expansion, a dir that normalizes to the root, a glued quote,
+      // a backslash escape, an unterminated quote, a second -m, an empty -- tail, a quoted subcommand
+      "git add ~/x", "git add {a,b}.ts", "git add src/..", 'git add src/a.ts"b"', "git add a\\ b.ts",
+      'git commit -m "x', 'git commit -m x -m y', "git commit -m x --", 'git "commit" -m x', "git add src/a.ts &",
+    ];
+    for (const c of refused) expect(await decide(c), c).not.toBe("allow");
+    expect(await decide("git push origin HEAD")).toBe("deny");
+  });
+
+  it("denies a pathspec naming a .sparra control file, even beside harmless paths (A9)", async () => {
+    for (const c of [
+      "git add .sparra/config.yaml", "git add ./.sparra/prompts/x.md", "git add .SPARRA/config.yaml",
+      "git commit -m x -- .sparra/config.yaml", "git add src/a.ts .sparra/config.yaml", "git add -- .sparra/config.yaml",
+      "git add .sparra", "git add src/../.sparra/config.yaml", "git commit -m 'x' .sparra/prompts/g.md",
+    ])
+      expect(await decide(c), c).toBe("deny");
+  });
+
+  it("is off unless the caller gates it on: today's rules (defer) without unitWorktreeGit", async () => {
+    for (const c of ["git add src/a.ts", "git commit -m x", "git add .sparra/config.yaml"]) expect(await decide(c, false), c).toBe("defer");
+  });
+});

@@ -14,9 +14,12 @@ import {
   renderExecOutcome,
   timedOutText,
   verifyTimeoutMs,
+  lintVerifyCommands,
+  VERIFY_LINT_MAX,
   type ExecOutcome,
   type LoadHandle,
 } from "../src/build/exec.ts";
+import { defaultConfig } from "../src/config.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 
 /**
@@ -586,5 +589,40 @@ describe("TIMEOUT is its own outcome, distinct from a failing exit (fl-signals T
     // Contrast: two nonzero non-timeout exits stay failing.
     const [f] = await rerunVerifyCommands("/ws", ["swift test"], 2, async (_ws, cmd) => ({ ...ok(cmd), exitCode: 1 }), []);
     expect(f!.status).toBe("failing");
+  });
+});
+
+describe("lintVerifyCommands (T2: static verify-line lint, no spawn)", () => {
+  const verify = (lines: string[]) =>
+    `# C\n\n## I will verify by\n${lines.map((l) => `- \`${l}\``).join("\n")}\n\n## Assertions\n1. x\n`;
+
+  it("flags exactly the unsafe lines, each with the executor's own reason (A1)", () => {
+    const bad = ["npm run typecheck && npm test", "npm test | tail -5", "FOO=1 npm test", "nonexistent-tool-xyz --check"];
+    const lint = lintVerifyCommands(verify([...bad, "npm test", "./node_modules/.bin/vitest run a.test.ts"]), []);
+    expect(lint.map((l) => l.command)).toEqual(bad);
+    for (const l of lint) expect(l.reason).toBe(unsafeExecReason(l.command, []));
+    // The allowlist text, not a spawn outcome (ENOENT / exit 127) — nothing was spawned.
+    expect(lint[3]!.reason).toMatch(/argv\[0\] "nonexistent-tool-xyz" is not a known build\/test runner/);
+  });
+
+  it("honors a non-default build.verifyCommands allowlist (A2)", () => {
+    const custom = ["./scripts/verify"];
+    const defaults = defaultConfig().build.verifyCommands;
+    expect(lintVerifyCommands(verify(["./scripts/verify --quick"]), custom)).toEqual([]);
+    expect(lintVerifyCommands(verify(["./scripts/verify --quick"]), defaults)).toHaveLength(1);
+    expect(lintVerifyCommands(verify(["./scripts/verify && rm x"]), custom)).toHaveLength(1);
+    expect(lintVerifyCommands(verify(["./scripts/verify && rm x"]), defaults)).toHaveLength(1);
+  });
+
+  it("caps the list at 20 and each command at 160 chars (A3)", () => {
+    expect(lintVerifyCommands(verify(Array.from({ length: 25 }, (_, i) => `npm test && x${i}`)))).toHaveLength(VERIFY_LINT_MAX);
+    expect(VERIFY_LINT_MAX).toBe(20);
+    const long = lintVerifyCommands(verify([`npm test && ${"y".repeat(300)}`]));
+    expect(long).toHaveLength(1);
+    expect(long[0]!.command.length).toBeLessThanOrEqual(160);
+  });
+
+  it("a contract without a verify section lints clean", () => {
+    expect(lintVerifyCommands("# C\n\n## Assertions\n1. x\n", [])).toEqual([]);
   });
 });

@@ -220,8 +220,24 @@ export interface AgentResult {
    *  the model as the USER rejecting/interrupting the call, so a role's report may claim "the user
    *  stopped the session" when nobody did — this count is the ground truth. */
   permissionDenials?: number;
+  /** WHICH calls were refused (Claude: the result's `permission_denials`): tool name + the first
+   *  100 chars of its command / target, the first 10 in stream order. Absent when none were. */
+  permissionDenied?: PermissionDenied[];
+  /** The same refused calls with each input UNTRUNCATED (bounded at 4 KiB) — for the runner, which
+   *  holdout-redacts BEFORE cutting to 100 chars so a holdout line split by the cut can't escape.
+   *  Never surfaced on an envelope; read only by `sessionEndReason`. */
+  permissionDeniedFull?: PermissionDenied[];
   errors: string[];
   tracePath: string;
+}
+
+/** How many chars of each refused call's input reach an envelope (`endReason.permissionDenied`). */
+export const PERMISSION_DENIED_INPUT_LEN = 100;
+
+/** One tool call the permission layer refused — the role's own tool input, truncated. */
+export interface PermissionDenied {
+  tool: string;
+  input: string;
 }
 
 export interface AgentBackend {

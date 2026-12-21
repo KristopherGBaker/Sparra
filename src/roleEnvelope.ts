@@ -162,7 +162,9 @@ export interface RunRolePayload {
   /** THIS run's own spend reached the active USD cap (a resumed session's earlier runs never count).
    *  Telemetry; `hitBudget` is the "backend stopped on the cap" signal. */
   budgetExceeded?: boolean;
-  /** How the session ended per the backend (terminal/stop reason, refusal, permission-denial count). */
+  /** How the session ended per the backend: terminal/stop reason, refusal, the permission-denial
+   *  count (`permissionDenials`) and WHICH calls were refused (`permissionDenied: [{ tool, input }]`,
+   *  first 10, input ≤100 chars, holdout-redacted). */
   endReason?: RoleRunResult["endReason"];
   hitMaxTurns?: boolean;
   emptyCompletion?: boolean;
@@ -188,6 +190,10 @@ export interface RunRolePayload {
   /** `contract-evaluator` role only: the requirements attached to a caveated agreement. These bind
    *  the BUILD — a conductor that proceeds must carry them into the contract, not drop them. */
   caveats?: string[];
+  /** `contract-generator` / `contract-evaluator`: "I will verify by" lines the harness executor would
+   *  refuse (static lint — `unsafeExecReason` with `build.verifyCommands`, no spawn). On a
+   *  contract-evaluator a non-empty list DOWNGRADES an agreement to `contractStatus: "rejected"`. */
+  verifyLint?: RoleRunResult["verifyLint"];
   /** The guard refused one or more of the role's READ attempts, so its artifact was produced without
    *  an input it went looking for. A conductor should treat this as "check inputs/permissions"
    *  BEFORE reading the artifact as a considered answer — a denied role reconstructs and emits

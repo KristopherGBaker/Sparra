@@ -32,6 +32,13 @@ function fullEnvelope(): RunRolePayload & { secretExtra?: string } {
 }
 
 describe("toParentSummary (the holdout wall)", () => {
+  it("keeps verifyLint unchanged (A23)", () => {
+    const verifyLint = [{ command: "swift build && swift test", reason: "contains shell metacharacter \"&\"" }];
+    const s = toParentSummary({ ...fullEnvelope(), roleKind: "contract-evaluator", verdict: undefined, contractAgreed: false, contractStatus: "rejected", verifyLint });
+    expect(s.verifyLint).toEqual(verifyLint);
+    expect(s.contractStatus).toBe("rejected");
+  });
+
   it("keeps allowlisted control fields", () => {
     const s = toParentSummary(fullEnvelope());
     expect(s.verdict).toBe("pass");

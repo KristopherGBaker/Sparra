@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isSparraControlPath } from "../paths.ts";
 
 /** Tools that write to the filesystem. */
 export const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
@@ -570,4 +571,96 @@ export function allowScratchRm(toolName: string, input: any, tmpDir: string, env
  *  glob (`.*`, `.?`, `.[ab]`) which a shell may expand to `..` (bash 3.2 / `sh` without `globskipdots`). */
 function unsafeRmSegment(p: string): boolean {
   return p.split("/").some((seg) => seg === "." || seg === ".." || (seg.startsWith(".") && /[*?[]/.test(seg)));
+}
+
+/**
+ * The plain `git add` / `git commit` forms a generator running in a Sparra UNIT WORKTREE may run
+ * without a permission prompt (see {@link allowUnitWorktreeGit}). Parses ONE command:
+ *   - `git add <pathspec>…` (an optional `--` before the pathspecs)
+ *   - `git commit -m <msg> [--] [<pathspec>…]` (`<msg>` single- or double-quoted, or a bare word)
+ * Returns the parsed pathspecs, or null when the command is anything else: shell syntax (`;&|<>`,
+ * a newline, any `$` or backtick, a backslash), a global git option before the subcommand (`-c`,
+ * `-C`, `--git-dir`, …), any flag other than the one leading `-m` (so `--amend`, `--no-verify`/`-n`,
+ * `-a`, `-F`, clustered `-am`), a bare `git add` / `git commit`, or an unterminated quote. Pathspec
+ * SAFETY is the caller's: this only says which tokens are pathspecs (the message never is one).
+ */
+export function parseUnitWorktreeGit(cmd: string): { sub: "add" | "commit"; pathspecs: string[] } | null {
+  if (/[;&|<>\n\r$`\\]/.test(cmd)) return null;
+  const tokens: { text: string; quoted: boolean }[] = [];
+  const re = /\s*(?:'([^']*)'|"([^"]*)"|([^\s'"]+))/y;
+  let rest = cmd.trim();
+  while (rest) {
+    re.lastIndex = 0;
+    const m = re.exec(rest);
+    if (!m) return null; // an unterminated quote
+    const next = rest.slice(re.lastIndex);
+    // A quote glued to a bare word (`a"b"`) is one shell word — refuse rather than mis-tokenize.
+    if (next && !/^\s/.test(next)) return null;
+    tokens.push(m[3] !== undefined ? { text: m[3], quoted: false } : { text: m[1] ?? m[2] ?? "", quoted: true });
+    rest = next.trim();
+  }
+  // Unquoted words must not expand in the shell (glob, brace, tilde) — the message included.
+  if (tokens.some((t) => !t.quoted && !/^[A-Za-z0-9_./@%+,:=-]+$/.test(t.text))) return null;
+  if (tokens[0]?.text !== "git" || tokens[0].quoted) return null;
+  const sub = tokens[1]?.text;
+  if ((sub !== "add" && sub !== "commit") || tokens[1]!.quoted) return null;
+  let i = 2;
+  if (sub === "commit") {
+    if (tokens[i]?.text !== "-m" || tokens[i]!.quoted || tokens[i + 1] === undefined) return null;
+    i += 2;
+  }
+  if (tokens[i]?.text === "--" && !tokens[i]!.quoted) {
+    i++;
+    if (i >= tokens.length) return null;
+  }
+  const pathspecs = tokens.slice(i).map((t) => t.text);
+  if (pathspecs.some((p) => p.startsWith("-"))) return null;
+  if (sub === "add" && pathspecs.length === 0) return null;
+  return { sub, pathspecs };
+}
+
+/** Why a unit-worktree pathspec is not an explicit in-workspace path (null = it is one): a sweep
+ *  (`.`, `:/` or any pathspec magic, a glob), absolute, or normalizing outside the workspace. */
+function unsafeCommitPathspec(p: string): string | null {
+  if (!p) return "empty pathspec";
+  if (p.startsWith(":")) return `pathspec magic "${p}"`;
+  if (/[*?[]/.test(p)) return `glob pathspec "${p}"`;
+  if (path.isAbsolute(p) || p.startsWith("~")) return `absolute pathspec "${p}"`;
+  const norm = path.posix.normalize(p);
+  if (norm === "." || norm === "./") return `whole-tree pathspec "${p}"`;
+  if (norm === ".." || norm.startsWith("../")) return `pathspec "${p}" leaves the workspace`;
+  return null;
+}
+
+/**
+ * DENY-decider (unit-worktree generator runs only): a parsed `git add` / `git commit` naming a
+ * Sparra CONTROL file (anything under `.sparra/`, via the shared {@link isSparraControlPath} rule the
+ * harness commits use) is refused outright — even beside harmless pathspecs. A commit MESSAGE that
+ * mentions `.sparra/` is not a pathspec and does not trip this.
+ */
+export function denyUnitWorktreeGitControl(toolName: string, input: any): string | null {
+  if (toolName !== "Bash") return null;
+  const parsed = parseUnitWorktreeGit(String(input?.command ?? ""));
+  const hit = parsed?.pathspecs.find((p) => isSparraControlPath(p));
+  return hit
+    ? `git ${parsed!.sub} blocked: "${hit}" is a Sparra control file (.sparra/) — never committed by a role. Commit your work files only.`
+    : null;
+}
+
+/**
+ * ALLOW-decider (unit-worktree generator runs only — the caller gates it on the run having come
+ * through `unitWorktree` AND the workspace being a real linked worktree): auto-approve a plain
+ * `git add <paths>` / `git commit -m <msg> [paths]` (see {@link parseUnitWorktreeGit}) whose every
+ * pathspec is an explicit relative path inside the workspace. Everything else defers to the
+ * permission mode, exactly as before. The repo's git hooks still run: `--no-verify` is never
+ * approved — a generator's commit is its own work and meets the repo's commit policy, unlike the
+ * harness-authored `hooklessCommit`.
+ */
+export function allowUnitWorktreeGit(toolName: string, input: any): string | null {
+  if (toolName !== "Bash") return null;
+  const cmd = String(input?.command ?? "").trim();
+  const parsed = parseUnitWorktreeGit(cmd);
+  if (!parsed) return null;
+  if (parsed.pathspecs.some((p) => unsafeCommitPathspec(p) || isSparraControlPath(p))) return null;
+  return `Auto-approved unit-worktree git ${parsed.sub} (explicit paths, repo hooks run): ${cmd.slice(0, 80)}`;
 }

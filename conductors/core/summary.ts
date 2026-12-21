@@ -65,6 +65,7 @@ export const PARENT_SAFE_FIELDS = [
   "contractAgreed",
   "contractStatus",
   "caveats",
+  "verifyLint",
   "unitWorktree",
   "runnerVersion",
   "staleServer",

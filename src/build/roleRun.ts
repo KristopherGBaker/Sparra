@@ -4,7 +4,7 @@ import { normalizeMemoryConfig, parseEvaluatorMode, parseExerciseMechanism, type
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import { authRemediationHint, type LimitHit } from "../sdk/backend.ts";
+import { authRemediationHint, PERMISSION_DENIED_INPUT_LEN, type LimitHit, type PermissionDenied } from "../sdk/backend.ts";
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
@@ -22,8 +22,8 @@ import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
-import { runVerifyCommand, timedOutText, verifyTimeoutMs } from "./exec.ts";
-import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
+import { lintVerifyCommands, runVerifyCommand, timedOutText, verifyTimeoutMs, type VerifyLintFinding } from "./exec.ts";
+import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceBundle, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
 import {
   evaluatorModeClause,
   evaluatorModeLine,
@@ -65,7 +65,7 @@ import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, co
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
 import { appendLoopLedger, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef } from "../loopLedger.ts";
-import { stripTrailingAgreementMarker } from "../roleEnvelope.ts";
+import { parseContractAgreement, stripTrailingAgreementMarker, type ContractAgreement } from "../roleEnvelope.ts";
 import { contractHashOf } from "../lineage.ts";
 
 /**
@@ -524,6 +524,18 @@ export interface RoleRunRequest {
   harnessEvidence?: boolean;
   /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
   harnessEvidenceDeps?: Partial<EvidenceDeps>;
+  /** Evaluator-only opt-in (requires `evalBaseRef`): when the harness evidence bundle recorded
+   *  configured gates that RAN and FAILED, rerun the first {@link MAX_FAILING_GATE_BASELINES} of them
+   *  once at `evalBaseRef`'s SHA (the same throwaway-worktree path as `baselineCommand`) and inject
+   *  each as a `[VERIFIED BASELINE]` block — "does it fail at base too?" answered by the runner.
+   *  Only meaningful in `evidence` mode (or the `harnessEvidence` seam); otherwise a warning. */
+  baselineFailingGates?: boolean;
+  /** INTERNAL: set by the temp-worktree wrapper, which strips `evalBaseRef` — the SOURCE dir and base
+   *  ref the failing-gate reruns resolve against (never the detached snapshot). Not a public API. */
+  failingGateBaseline?: { sourceDir: string; evalBaseRef: string };
+  /** INTERNAL: set ONLY by `runRoleInUnitWorktree` — this generator run came through `unitWorktree`.
+   *  With the linked-worktree check it gates the plain `git add` / `git commit` allow. Not public. */
+  viaUnitWorktree?: boolean;
   /** INTERNAL: pre-computed baseline manifest threaded from the temp-worktree wrapper to the
    *  in-place delegate (mirrors `provenanceText`). Not a public API — set `baselineCommand` instead. */
   baselineManifest?: string;
@@ -658,6 +670,13 @@ export interface RoleRunResult {
   /** `contract-generator` only: a trailing self-applied agreement marker was stripped from the
    *  persisted contract (only the contract-evaluator can agree). Absent when nothing was stripped. */
   selfAgreementStripped?: boolean;
+  /** `contract-generator` / `contract-evaluator`: the contract's "I will verify by" lines the harness
+   *  executor would refuse (static `unsafeExecReason` lint, no spawn; ≤20, command ≤160 chars).
+   *  Absent for a lint-clean contract. */
+  verifyLint?: VerifyLintFinding[];
+  /** `contract-evaluator` only: the agreement as the RUNNER decided it — the model's parsed marker,
+   *  downgraded to `rejected` when {@link verifyLint} is non-empty. The envelope reads this. */
+  contractAgreement?: ContractAgreement;
   /** Path the AUTO-PERSISTED, holdout-redacted verdict was written to (evaluator role only). Always
    *  set for an evaluator run — independent of `out` — so an interactive/loop cycle leaves
    *  evaluator-side evidence (scores, failed assertions, blocking reasons) on disk for `sparra
@@ -811,15 +830,40 @@ export interface SessionEndReason {
   stopReason?: string;
   refused?: boolean;
   permissionDenials?: number;
+  /** WHICH calls were refused (first 10, input cut to 100 chars) — the role's own tool inputs,
+   *  holdout-redacted when a holdout is present. Absent when the backend named none. */
+  permissionDenied?: PermissionDenied[];
 }
 
-/** Collect `SessionEndReason` from a backend result; undefined when it reported none of it. */
-export function sessionEndReason(res: Pick<RunResult, "terminalReason" | "stopReason" | "refused" | "permissionDenials">): SessionEndReason | undefined {
+/** The runner note appended to a contract-evaluator critique whose agreement the verify lint voided —
+ *  worded like the build loop's `HARNESS VERIFY-PROBE` bounce, one line per refused command. */
+export function verifyLintNote(lint: VerifyLintFinding[]): string {
+  return (
+    `HARNESS VERIFY-LINT: the agreement is void — these "I will verify by" commands are unsafe for the harness executor AS WRITTEN ` +
+    `(single self-contained commands only: no chaining/pipe/redirect/env prefix; argv[0] must be a known runner or a build.verifyCommands entry). ` +
+    `Replace them with commands the harness can actually run:\n${lint.map((l) => `- \`${l.command}\` — ${l.reason}`).join("\n")}`
+  );
+}
+
+/** Collect `SessionEndReason` from a backend result; undefined when it reported none of it. With
+ *  `holdoutText`, each refused call's input goes through `redactHoldout` (model-produced text) on
+ *  the backend's UNTRUNCATED copy, and only THEN is cut to 100 chars — so a holdout line the cut
+ *  would split is still redacted whole. */
+export function sessionEndReason(
+  res: Pick<RunResult, "terminalReason" | "stopReason" | "refused" | "permissionDenials" | "permissionDenied" | "permissionDeniedFull">,
+  holdoutText = ""
+): SessionEndReason | undefined {
+  const source = res.permissionDeniedFull?.length ? res.permissionDeniedFull : res.permissionDenied;
+  const named = source?.map((d) => ({
+    tool: d.tool,
+    input: (holdoutText ? redactHoldout(d.input, holdoutText) : d.input).slice(0, PERMISSION_DENIED_INPUT_LEN),
+  }));
   const r: SessionEndReason = {
     ...(res.terminalReason ? { terminalReason: res.terminalReason } : {}),
     ...(res.stopReason ? { stopReason: res.stopReason } : {}),
     ...(res.refused ? { refused: true } : {}),
     ...(res.permissionDenials ? { permissionDenials: res.permissionDenials } : {}),
+    ...(named?.length ? { permissionDenied: named } : {}),
   };
   return Object.keys(r).length ? r : undefined;
 }
@@ -1241,6 +1285,56 @@ export function validateEvalProvenance(req: RoleRunRequest): void {
   resolveEvalProvenance(req, req.workspace ?? req.ctx.root, { onWorktree: !!req.useWorktree }, req.provenanceDeps);
 }
 
+/** VALIDATE `baselineFailingGates` (pre-launch THROW only, like {@link validateBaselineCommand}):
+ *  evaluator-only, and requires `evalBaseRef`. A no-op when the flag is unset. Called by the
+ *  `runRole` choke point, `validateRoleRunFlags` (CLI) and MCP `handleRunRole`. */
+export function validateBaselineFailingGates(req: RoleRunRequest): void {
+  if (!req.baselineFailingGates) return;
+  if (req.roleKind !== "evaluator") {
+    throw new Error(`baselineFailingGates is evaluator-only; rejected for "${req.roleKind}". Drop baselineFailingGates, or use an evaluator role.`);
+  }
+  if (!req.evalBaseRef) {
+    throw new Error(`baselineFailingGates requires evalBaseRef (the base ref to rerun failing gates at). Add --eval-base <ref>.`);
+  }
+}
+
+/** How many failing evidence gates {@link failingGateBaselineBlock} reruns at the base ref. */
+export const MAX_FAILING_GATE_BASELINES = 3;
+
+/**
+ * `baselineFailingGates`: rerun the first {@link MAX_FAILING_GATE_BASELINES} harness-evidence gates
+ * that RAN and exited nonzero, once each at `evalBaseRef`'s SHA via {@link computeVerifiedBaseline}
+ * (throwaway detached worktree off `sourceDir`, same allowlist, runner-side — the evaluator's own
+ * sandbox is never extended), and render each as a `[VERIFIED BASELINE @ <sha>]` block. Unspawned
+ * entries (`ran: false`) and passing gates are never rerun; "" when none failed.
+ */
+export async function failingGateBaselineBlock(
+  ctx: Ctx,
+  bundle: Pick<EvidenceBundle, "commands">,
+  sourceDir: string,
+  evalBaseRef: string,
+  deps: VerifiedBaselineDeps = defaultVerifiedBaselineDeps
+): Promise<string> {
+  const failing = bundle.commands.filter((c) => c.ran && c.exitCode !== 0).slice(0, MAX_FAILING_GATE_BASELINES);
+  let out = "";
+  for (const c of failing) {
+    const sha = deps.resolveRefFn(sourceDir, evalBaseRef) ?? "unknown";
+    let manifest: string;
+    try {
+      manifest = await computeVerifiedBaseline(ctx, sourceDir, c.command, evalBaseRef, deps);
+    } catch (e) {
+      manifest = `UNAVAILABLE: ${(e as Error).message}`;
+    }
+    out += manifest.startsWith("UNAVAILABLE:")
+      ? `\n[VERIFIED BASELINE: UNAVAILABLE — failing gate \`${c.command}\`: ${manifest.slice("UNAVAILABLE:".length).trim()}]\n`
+      : `\n[VERIFIED BASELINE @ ${sha}]\n` +
+        `The RUNNER reran this FAILING harness-evidence gate once at the base commit (trusted, not the generator). ` +
+        `A gate that fails here too is a pre-existing failure; one that passes here is a NEW regression that BLOCKS.\n\n` +
+        `${manifest}\n`;
+  }
+  return out;
+}
+
 /**
  * VALIDATE `baselineCommand` for its pre-launch THROW side-effect ONLY — no session, no tokens,
  * no worktree, no spawn. Called by the interactive surfaces (`cmdRoleRun`, MCP `run_role`) BEFORE
@@ -1585,6 +1679,7 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   // CLI, MCP). Adapter-level calls to validateBaselineCommand are kept as defense-in-depth; this
   // is the authoritative gate so no programmatic caller can bypass it. A no-op when absent.
   validateBaselineCommand(req);
+  validateBaselineFailingGates(req);
   // Pre-launch reportPath guard (evaluator-only) — same authoritative-in-CORE placement as the
   // baseline guard, so a non-evaluator `reportPath` is rejected before ANY backend call on every
   // entry/wrapper path. The missing-file check is fail-closed later at task assembly. No-op when absent.
@@ -1732,6 +1827,7 @@ export async function runRoleInUnitWorktree(req: RoleRunRequest): Promise<RoleRu
     unitWorktree: undefined,
     useWorktree: false,
     depSourceDir: src,
+    viaUnitWorktree: true,
   });
   return {
     ...result,
@@ -1815,6 +1911,9 @@ export async function runRoleInTempWorktree(req: RoleRunRequest, deps: TempWorkt
       // doesn't re-compute it against the snapshot workspace.
       baselineCommand: undefined,
       baselineManifest: undefined,
+      // Failing-gate reruns resolve against the SOURCE repo's base ref, never the detached snapshot.
+      failingGateBaseline:
+        roleKind === "evaluator" && req.baselineFailingGates && req.evalBaseRef ? { sourceDir: src, evalBaseRef: req.evalBaseRef } : undefined,
     });
   } finally {
     if (req.keepWorktree) {
@@ -2045,6 +2144,12 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // `harnessEvidence` seam computes it here, eagerly; otherwise it is computed LAZILY, right before
   // the first attempt that resolves to `evidence` (see the fallback loop).
   let evidence: HarnessEvidence | undefined;
+  // `baselineFailingGates` target: the wrapper-threaded SOURCE dir on a `--worktree` run, else here.
+  const failingGateBase =
+    evaluator && req.baselineFailingGates
+      ? (req.failingGateBaseline ?? (req.evalBaseRef ? { sourceDir: workspace, evalBaseRef: req.evalBaseRef } : undefined))
+      : undefined;
+  let failingGateBlock: string | undefined;
   const computeEvidence = async (): Promise<HarnessEvidence> => {
     const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
     return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
@@ -2086,7 +2191,18 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   };
   const guard: Guard =
     spec.guard === "writer"
-      ? scopedWriterGuard(ctx, [workspace], { format: true, verify: true, verifyInPlace: req.allowVerify, onWorktreeBoundary: onLinkedWorktree, readScopes, extraDeny, onDeny })
+      ? scopedWriterGuard(ctx, [workspace], {
+          format: true,
+          verify: true,
+          verifyInPlace: req.allowVerify,
+          onWorktreeBoundary: onLinkedWorktree,
+          // Plain `git add` / `git commit` auto-approved ONLY for a generator that came through
+          // `unitWorktree` AND sits on a real linked worktree — never `build.branch`, never in place.
+          unitWorktreeGit: roleKind === "generator" && req.viaUnitWorktree === true && onLinkedWorktree,
+          readScopes,
+          extraDeny,
+          onDeny,
+        })
       : spec.guard === "evaluator"
         ? evaluatorGuard(ctx, { readScopes, extraDeny, onDeny })
         : roleKind === "contract-evaluator"
@@ -2274,8 +2390,16 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       evidence = await computeEvidence();
       if (snap) snap = snapshotArtifact(workspace, integrityDeps);
     }
-    const attemptEvidence =
-      evidence && (attemptMode?.effective === "evidence" || req.harnessEvidence) ? `\n${evidence.block}` : "";
+    const showEvidence = Boolean(evidence && (attemptMode?.effective === "evidence" || req.harnessEvidence));
+    // `baselineFailingGates`: rerun the bundle's failing gates at the base ref ONCE, the first time
+    // the bundle is shown (runner-side, throwaway worktree — the judge's sandbox is untouched).
+    if (showEvidence && failingGateBase && failingGateBlock === undefined) {
+      failingGateBlock = await failingGateBaselineBlock(
+        ctx, evidence!.bundle, failingGateBase.sourceDir, failingGateBase.evalBaseRef,
+        req.baselineCommandDeps ?? defaultVerifiedBaselineDeps
+      );
+    }
+    const attemptEvidence = showEvidence ? `\n${evidence!.block}${failingGateBlock ?? ""}` : "";
     const attemptSystem = exerciser
       ? await roleSystemPrompt(
           ctx,
@@ -2412,6 +2536,13 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     const baseBackend = backendKeyFn(req.crossModelBaseline.backend);
     sameModelGrade = evalBackend === baseBackend && ranRole.model === req.crossModelBaseline.model;
   }
+  if (failingGateBase && failingGateBlock === undefined) {
+    res.errors = [
+      ...res.errors,
+      `baselineFailingGates had no effect: it reruns failing harness-evidence gates, so it needs the evaluator in \`evidence\` mode ` +
+        `(effective mode was "${ranMode?.effective ?? "unknown"}"). Pass evaluatorMode: "evidence", or use baselineCommand.`,
+    ];
+  }
 
   const result: RoleRunResult = {
     ok: res.ok,
@@ -2428,7 +2559,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // our-own-budget-cap stop (the conductor resumes via `sessionId` on a budget death).
     filesChanged,
     hitBudget: res.hitBudget ? true : undefined,
-    endReason: sessionEndReason(res),
+    endReason: sessionEndReason(res, holdoutText),
     // Fallback provenance: present when the run fell back to a different backend/model than requested.
     fallbackFrom,
     // Same-model-grade signal: present (true/false) when crossModelBaseline was supplied.
@@ -2738,15 +2869,24 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // contract-generator's contract; uniquely named, so concurrent runs never clobber each other.
     if (roleKind === "contract-evaluator") {
       const critique = normalizeOutCapture(result.resultText).text.trim();
+      // Static verify lint (T2): the agreement is decided HERE, once, so no surface re-derives it
+      // from `resultText`. An agreement over verify lines the harness executor would refuse is void —
+      // the same rule the build loop's verify-probe applies, minus the spawn.
+      const lint = lintVerifyCommands(contract, ctx.config.build.verifyCommands);
+      const agreement = parseContractAgreement(result.resultText);
+      const downgraded = lint.length > 0 && agreement.status !== "rejected";
+      result.contractAgreement = downgraded ? { status: "rejected", caveats: [] } : agreement;
+      if (lint.length) result.verifyLint = lint;
       if (critique) {
         const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
         const critiquePath = ctx.paths.roleRunCritiqueFile(roleKind, token);
         // Holdout-free by construction (a forbid role never sees it); redacted anyway, for the same
         // reason the verdict path is — defense in depth costs nothing when there is nothing to strip.
         const safe = holdoutLines(holdoutText).length ? redactHoldout(critique, holdoutText) : critique;
-        await writeText(critiquePath, `${safe}\n`);
+        await writeText(critiquePath, `${downgraded ? `${safe}\n\n${verifyLintNote(lint)}` : safe}\n`);
         result.critiquePath = critiquePath;
       }
+      if (downgraded) warn(`role-run-${roleKind}: agreement downgraded to rejected — ${lint.length} verify line(s) the harness executor would refuse.`);
     }
     // Runner-owned REVIEW and GENERATOR-REPORT persistence, the same pattern as the critique: the
     // reviewer's findings and the generator's report otherwise exist only in `resultText` (and a
@@ -2805,6 +2945,17 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         }
         await writeText(req.contractPath, `${signed.text}\n`);
         result.outPath = req.contractPath;
+        // Static verify lint over the text just persisted: advisory for the drafter (still ok) —
+        // the contract-evaluator run is where an agreement over these lines is downgraded.
+        const lint = lintVerifyCommands(signed.text, ctx.config.build.verifyCommands);
+        if (lint.length) {
+          result.verifyLint = lint;
+          const msg =
+            `verify lint: ${lint.length} "I will verify by" line(s) the harness executor would refuse (see verifyLint) — ` +
+            `an agreement over them will be downgraded to rejected. Use single, allowlisted commands.`;
+          if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+          warn(msg);
+        }
       } else if (exists(req.contractPath)) {
         // The role produced nothing usable, but a contract already exists on disk (e.g. the prior
         // round's draft) — keep it untouched and report the path.

@@ -58,7 +58,9 @@ Copy every decision field supplied by the runner; do not replace control data wi
   `sameModelGrade`, `fallbackFrom`, `verifyGateWarning`;
 - artifacts/telemetry: `verdictPath`, `critiquePath`, `reviewPath`, `generatorReportPath`,
   `reportPathSource`, `selfAgreementStripped`, `outPath`, `traceDir`, `filesChanged`, `unitWorktree`,
-  `errors`, `promptDrift`, `tokens`, `costUsd`.
+  `errors`, `promptDrift`, `tokens`, `costUsd`;
+- end/lint signals: `endReason` (with `permissionDenied` naming refused calls) and `verifyLint`
+  (verify lines the harness would refuse — on a contract-evaluator, agreement is downgraded).
 
 `selfAgreementStripped: true` means the contract-generator signed its own draft; it is NOT agreement
 (only a contract-evaluator's `contractAgreed` is).

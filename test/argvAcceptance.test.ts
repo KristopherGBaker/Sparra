@@ -247,3 +247,44 @@ describe("--addendum (fs-plumbing #13)", () => {
     expect(res.reason).toMatch(/4096-byte cap/);
   });
 });
+
+describe("--baseline-failing-gates (T8: evaluator-only, requires --eval-base) through the real parser", () => {
+  // `--eval-base HEAD` is resolved pre-launch, so the accepted cases need a real repo with a HEAD.
+  let repo: string;
+  beforeAll(() => {
+    repo = fs.mkdtempSync(path.join(os.tmpdir(), "argv-accept-repo-"));
+    const g = (...args: string[]) => child_process.execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    g("init", "-q");
+    g("-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-q", "-m", "init");
+  }, 30_000);
+  afterAll(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  it("A16: role run --kind evaluator --baseline-failing-gates --eval-base HEAD is accepted and forwarded", () => {
+    const res = acceptArgv(["role", "run", "--kind", "evaluator", "--brief-text", "grade", "--baseline-failing-gates", "--eval-base", "HEAD"], { root: repo });
+    expect(res.accepted, res.reason).toBe(true);
+    const req = roleRequestFromFlags({} as never, "evaluator", { "baseline-failing-gates": true, "eval-base": "HEAD" }, { briefText: "grade" });
+    expect(req.baselineFailingGates).toBe(true);
+    expect(roleRequestFromFlags({} as never, "evaluator", {}, { briefText: "grade" }).baselineFailingGates).toBeUndefined();
+  });
+
+  it("A16: role run --kind generator --baseline-failing-gates is rejected, naming the evaluator-only rule", () => {
+    const res = acceptArgv(["role", "run", "--kind", "generator", "--brief-text", "x", "--baseline-failing-gates"], { root: repo });
+    expect(res.accepted).toBe(false);
+    expect(res.reason).toMatch(/baselineFailingGates is evaluator-only/);
+  });
+
+  it("A16b: role run --kind evaluator --baseline-failing-gates without --eval-base is rejected", () => {
+    const res = acceptArgv(["role", "run", "--kind", "evaluator", "--brief-text", "grade", "--baseline-failing-gates"], { root: repo });
+    expect(res.accepted).toBe(false);
+    expect(res.reason).toMatch(/requires evalBaseRef/);
+  });
+
+  it("A16b: eval . --baseline-failing-gates --eval-base HEAD is accepted (and eval <repo> likewise)", () => {
+    // `.` is the process cwd — this checkout, a git tree with a HEAD.
+    const dot = acceptArgv(["eval", ".", "--baseline-failing-gates", "--eval-base", "HEAD"], { root: repo });
+    expect(dot.accepted, dot.reason).toBe(true);
+    expect(dot.kind).toBe("evaluator");
+    const dir = acceptArgv(["eval", repo, "--baseline-failing-gates", "--eval-base", "HEAD"], { root: repo });
+    expect(dir.accepted, dir.reason).toBe(true);
+  });
+});

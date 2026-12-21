@@ -87,17 +87,22 @@ export function formatOptions(ctx: Ctx): FormatOptions {
  *  turns-remaining warning: at ~80% of `maxTurns` it injects a one-time nudge to emit the completion
  *  report JSON now (see `turnWarning.ts`). Returns an `onAssistantText` the caller MUST spread into
  *  the request so the warning's progress counter tracks the real per-turn boundary. Claude-only by
- *  construction (it rides the hooks path Codex ignores). */
+ *  construction (it rides the hooks path Codex ignores).
+ *  Pass `{ unitWorktreeGit: true }` ONLY for a generator in a Sparra unit worktree (the run came
+ *  via `unitWorktree` AND the workspace is a real linked worktree — never `build.branch`): plain
+ *  `git add <paths>` / `git commit -m <msg>` are auto-approved, and one naming a `.sparra/` control
+ *  file is denied. */
 export function scopedWriterGuard(
   ctx: Ctx,
   writeRoots: string[],
-  opts: { format?: boolean; verify?: boolean; verifyInPlace?: boolean; onWorktreeBoundary?: boolean; reportWarning?: { maxTurns?: number } } & RoleHookOpts = {}
+  opts: { format?: boolean; verify?: boolean; verifyInPlace?: boolean; onWorktreeBoundary?: boolean; unitWorktreeGit?: boolean; reportWarning?: { maxTurns?: number } } & RoleHookOpts = {}
 ): Guard {
   const verifyCommands = opts.verify && (ctx.store.data.build.branch || opts.verifyInPlace || opts.onWorktreeBoundary) ? ctx.config.build.verifyCommands : [];
   let hooks = scopedWriterHooks(writeRoots, ctx.config.permission.denyBashContains, verifyCommands, {
     readScopes: opts.readScopes,
     extraDeny: opts.extraDeny,
     onDeny: opts.onDeny,
+    unitWorktreeGit: opts.unitWorktreeGit,
   });
   if (opts.format) hooks = mergeHooks(hooks, makeFormatHook(formatOptions(ctx)));
   let onAssistantText: ((text: string) => void) | undefined;
