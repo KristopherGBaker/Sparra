@@ -174,10 +174,11 @@ export async function consumeQuery(
         const info = (msg as any).rate_limit_info ?? {};
         if (info.status === "rejected" || info.overageStatus === "rejected") {
           pendingLimit = limitFromRateInfo(info);
-          unrecoveredLimit = pendingLimit;
-        } else {
-          unrecoveredLimit = undefined; // allowed / allowed_warning — the window reopened
         }
+        // Only a rejected STATUS stops the session. `overageStatus: "rejected"` with `status:
+        // "allowed"` is routine (the plan simply has no overage) and must not turn a finished
+        // "success" into a limit stop; it still feeds `pendingLimit` for a run that later fails.
+        unrecoveredLimit = info.status === "rejected" ? pendingLimit : undefined;
       } else if (msg.type === "system" && (msg as any).subtype === "model_refusal_no_fallback") {
         result.refused = true;
       } else if (msg.type === "system" && (msg as any).subtype === "init") {

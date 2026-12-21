@@ -652,6 +652,21 @@ describe("consumeQuery — completed-session usage/rate limit → ok:false + lim
     expect(resultEvent.ok).toBe(false);
   });
 
+  it("an allowed window with overageStatus rejected (no overage on the plan) is not a limit stop", async () => {
+    // Field case (exercise-env loop, 2026-12-21): status allowed at 21% of the 5-hour window, overage
+    // unavailable → the finished contract was dropped as a "usage limit".
+    const info = { status: "allowed", overageStatus: "rejected", rateLimitType: "five_hour", utilization: 0.21, resetsAt: 1766300000 };
+    for (const msgs of [
+      [rle(info), assistant("full report"), success("full report")],
+      [assistant("full report"), rle(info), success("full report")],
+    ]) {
+      const { r, resultEvent } = await run(msgs);
+      expect(r.ok).toBe(true);
+      expect(r.limitHit).toBeUndefined();
+      expect(resultEvent.ok).toBe(true);
+    }
+  });
+
   it("A8 recovery: a later assistant turn or a later allowed event clears the pending limit", async () => {
     const rejected = rle({ status: "rejected", rateLimitType: "five_hour", resetsAt: 1766300000 });
     for (const msgs of [
