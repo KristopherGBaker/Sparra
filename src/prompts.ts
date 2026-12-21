@@ -413,6 +413,78 @@ export async function syncPrompts(paths: Paths, opts: { roles?: string[] } = {})
   return written;
 }
 
+/** Line-level "what changed" between a project's prompt file and the built-in default. */
+export interface PromptChangeSummary {
+  /** Default lines the project file lacks (what `sparra prompts sync` would add). */
+  added: number;
+  /** Project lines the default lacks (what a sync would remove). */
+  removed: number;
+  /** First line (1-based, in the project file) where they differ; texts truncated. null ⇔ identical. */
+  firstDiff: { line: number; project: string; default: string } | null;
+}
+
+const CHANGE_TEXT_CAP = 120;
+const capLine = (s: string): string => (s.length > CHANGE_TEXT_CAP ? `${s.slice(0, CHANGE_TEXT_CAP - 1)}…` : s);
+
+/**
+ * Enough of a diff to decide whether to `sparra prompts sync` mid-loop: line-level LCS counts plus
+ * the first differing line. Pure; takes ONLY the two prompt texts (holdout-safe by construction).
+ */
+export function promptChangeSummary(projectText: string, defaultText: string): PromptChangeSummary {
+  const a = projectText.split("\n");
+  const b = defaultText.split("\n");
+  // LCS table over lines (prompts are a few hundred lines — O(n·m) is fine).
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
+  }
+  const common = dp[0]![0]!;
+  let k = 0;
+  while (k < a.length && k < b.length && a[k] === b[k]) k++;
+  const firstDiff = k === a.length && k === b.length ? null : { line: k + 1, project: capLine(a[k] ?? ""), default: capLine(b[k] ?? "") };
+  return { added: b.length - common, removed: a.length - common, firstDiff };
+}
+
+/** One rendered line per stale role (shared by `sparra prompts status`). */
+export function renderPromptChange(role: string, c: PromptChangeSummary): string {
+  const where = c.firstDiff ? `; first difference at line ${c.firstDiff.line}: "${c.firstDiff.project}" → "${c.firstDiff.default}"` : "";
+  return `${role}: +${c.added}/-${c.removed} lines${where}`;
+}
+
+/** Per-stale-role change summaries. A role whose prompt file is missing/unreadable is skipped. */
+export async function promptChanges(paths: Paths, roles: string[]): Promise<Array<{ role: string } & PromptChangeSummary>> {
+  const out: Array<{ role: string } & PromptChangeSummary> = [];
+  for (const role of roles) {
+    const def = DEFAULT_PROMPTS[role];
+    if (def === undefined) continue;
+    let text: string | null = null;
+    try {
+      text = await readText(paths.promptFile(role)); // the absolute file promptDrift reads
+    } catch {
+      text = null;
+    }
+    if (text === null) continue;
+    out.push({ role, ...promptChangeSummary(text, def) });
+  }
+  return out;
+}
+
+/**
+ * The ONE builder of the envelope's `promptDrift` note — used by the MCP `run_role` handler and
+ * `sparra role run --json` alike, so the two surfaces can't drift. Null when nothing is actionable.
+ */
+export async function buildPromptDriftNote(
+  paths: Paths,
+  driftFn: typeof promptDrift = promptDrift
+): Promise<{ stale: string[]; conflict: string[]; note: string; changes?: Array<{ role: string } & PromptChangeSummary> } | null> {
+  const summary = summarizePromptDrift(await driftFn(paths));
+  if (!summary.actionable || !summary.line) return null;
+  const changes = await promptChanges(paths, summary.stale);
+  return { stale: summary.stale, conflict: summary.conflict, note: summary.line, ...(changes.length ? { changes } : {}) };
+}
+
 /** Buckets `promptDrift` output by state + a one-line human note for the role-runner / loop path.
  *  `actionable` is true when there's anything worth surfacing to act on — `stale` (adoptable) or
  *  `conflict` roles. `line` names the adoptable `stale` roles (`sparra prompts sync`) and mentions

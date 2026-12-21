@@ -202,6 +202,9 @@ export interface RunRolePayload {
    *  `git -C <sparra> rev-parse --short HEAD`; a mismatch means restart the server, not that the fix
    *  is wrong. Holdout-safe (a version string about the runner, not the project). */
   runnerVersion?: string;
+  /** MCP only: set on EVERY result while the running `sparra-run` server's build differs from its
+   *  install checkout's current version+HEAD — restart the server. Absent when current / not git. */
+  staleServer?: { running: string; installed: string; hint: string };
   promptDrift?: PromptDriftNote;
   errors: string[];
   /** THIS run's tokens — on a resumed session too (see `sessionTokens`). */
@@ -222,4 +225,7 @@ export interface PromptDriftNote {
   stale: string[];
   conflict: string[];
   note: string;
+  /** Per-STALE-role "what changed" (line counts + first differing line, truncated) — prompt text
+   *  only. A role whose prompt file is missing on disk has no entry. */
+  changes?: Array<{ role: string; added: number; removed: number; firstDiff: { line: number; project: string; default: string } | null }>;
 }

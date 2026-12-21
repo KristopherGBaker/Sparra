@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
 import type { RoleConfig } from "../config.ts";
-import { DEFAULT_PROMPTS, promptDrift, syncPrompts, promptRolePath, summarizePromptDrift } from "../prompts.ts";
+import { DEFAULT_PROMPTS, promptChanges, promptDrift, renderPromptChange, syncPrompts, promptRolePath, summarizePromptDrift } from "../prompts.ts";
 import { auditPrompts } from "../build/promptAudit.ts";
 import { banner, ok, info, warn, detail, color } from "../util/log.ts";
 
@@ -56,8 +56,11 @@ export async function cmdPrompts(
       ok("All role prompts match the built-in defaults.");
       return;
     }
-    if (summary.stale.length)
+    if (summary.stale.length) {
       info(`STALE — a newer default is available for: ${summary.stale.join(", ")}. Adopt with \`sparra prompts sync\`.`);
+      // The same per-role "what changed" the run_role envelope's promptDrift.changes carries.
+      for (const c of await promptChanges(ctx.paths, summary.stale)) detail(renderPromptChange(c.role, c));
+    }
     if (summary.conflict.length)
       info(`CONFLICT — both your edit and the default moved for: ${summary.conflict.join(", ")}. Force with \`sparra prompts sync --role <role>\` (discards your edit).`);
     if (summary.local.length) info(`local edits (no update available): ${summary.local.join(", ")}.`);

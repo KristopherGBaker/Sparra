@@ -261,6 +261,25 @@ describe("cmdMeasure — standalone command", () => {
     return { ran: true, command, exitCode: 0, stdout, stderr: "", timedOut: false };
   };
 
+  it("fl-signals T3: build.verifyTimeoutSeconds reaches the measure exec (900 → 900000; absent → 300000) and a timeout's reason says 'timed out after'", async () => {
+    for (const [secs, want] of [[900, 900_000], [undefined, 300_000]] as const) {
+      const ctx = makeCtx();
+      if (secs !== undefined) ctx.config.build.verifyTimeoutSeconds = secs;
+      else delete (ctx.config.build as { verifyTimeoutSeconds?: number }).verifyTimeoutSeconds;
+      const seen: (number | undefined)[] = [];
+      const { store, deps } = memDeps(async (_ws, command, opts) => {
+        seen.push(opts?.timeoutMs);
+        return { ran: true, command, exitCode: null, stdout: "", stderr: "", timedOut: true };
+      });
+      const res = await cmdMeasure(ctx, {}, { measureDeps: deps });
+      expect(seen).toEqual([want]);
+      expect(res?.ok).toBe(false);
+      expect(res?.reason).toContain(`timed out after ${want / 1000}s`);
+      expect(res?.reason).not.toMatch(/exited null/);
+      expect(store[res!.reportPath!]).toContain("timed out after");
+    }
+  });
+
   it("default is COMPARE-ONLY: runs the command, reports metrics, does NOT write the baseline", async () => {
     const ctx = makeCtx();
     const { store, deps } = memDeps(execOut(`{"metrics": {"p50_ms": 12.3}}`));

@@ -4,7 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
-import { runVerifyCommand, unsafeExecReason, extractVerifyCommands, classifyExec, rerunVerifyCommands, spawnCpuLoad, type ExecOutcome, type LoadHandle } from "../src/build/exec.ts";
+import {
+  runVerifyCommand,
+  unsafeExecReason,
+  extractVerifyCommands,
+  classifyExec,
+  rerunVerifyCommands,
+  spawnCpuLoad,
+  renderExecOutcome,
+  timedOutText,
+  verifyTimeoutMs,
+  type ExecOutcome,
+  type LoadHandle,
+} from "../src/build/exec.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 
 /**
@@ -516,5 +528,63 @@ describe("runVerifyCommand — capFrom: 'tail' keeps the tail, default 'head' ke
     expect(head.ran && head.stdout.includes("TAIL_MARKER")).toBe(true);
     expect(tail.ran && tail.stdout.includes("HEAD_MARKER")).toBe(true);
     expect(tail.ran && tail.stdout.includes("TAIL_MARKER")).toBe(true);
+  });
+});
+
+describe("TIMEOUT is its own outcome, distinct from a failing exit (fl-signals T3)", () => {
+  it("a real `sleep 5` under timeoutMs 300 resolves fast as timedOut → classified timeout → rendered 'timed out after'", async () => {
+    const t0 = Date.now();
+    const o = await runVerifyCommand(os.tmpdir(), "sleep 5", { allowPrefixes: ["sleep"], timeoutMs: 300 });
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(o.ran && o.timedOut).toBe(true);
+    expect(o.ran && o.timeoutMs).toBe(300);
+    if (!o.ran) throw new Error("expected ran");
+    expect(classifyExec(o)).toBe("timeout");
+    const text = renderExecOutcome(o);
+    expect(text).toContain("timed out after");
+    expect(text).not.toMatch(/→ exit/);
+  }, 15_000);
+
+  it("classifyExec: timedOut beats the usage patterns; the same output un-timed-out on exit 2 is usage", () => {
+    expect(classifyExec({ exitCode: null, timedOut: true, stdout: "", stderr: "Usage: x" })).toBe("timeout");
+    expect(classifyExec({ exitCode: 2, timedOut: false, stdout: "", stderr: "Usage: x" })).toBe("usage");
+  });
+
+  it("timedOutText / verifyTimeoutMs: seconds rendering, bare fallback, absent-knob default", () => {
+    expect(timedOutText(900_000)).toBe("timed out after 900s");
+    expect(timedOutText(undefined)).toBe("timed out");
+    expect(verifyTimeoutMs({ verifyTimeoutSeconds: 900 })).toBe(900_000);
+    expect(verifyTimeoutMs({})).toBe(300_000);
+    expect(verifyTimeoutMs(undefined)).toBe(300_000);
+  });
+
+  const timedOutRun = (command = "swift test"): ExecOutcome => ({ ran: true, command, exitCode: null, stdout: "", stderr: "", timedOut: true });
+  const ok = (command = "swift test"): ExecOutcome => ({ ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false });
+
+  it("rerun gate: timeoutMs reaches every run AND the load spawner's maxMs (900000); absent → 300000", async () => {
+    for (const [arg, want] of [[900_000, 900_000], [undefined, 300_000]] as const) {
+      const seen: (number | undefined)[] = [];
+      const maxMs: (number | undefined)[] = [];
+      const spawnLoad = (o?: { maxMs?: number }): LoadHandle => {
+        maxMs.push(o?.maxMs);
+        return { stop() {} };
+      };
+      await rerunVerifyCommands("/ws", ["swift test"], 2, async (_ws, cmd, opts) => {
+        seen.push(opts?.timeoutMs);
+        return ok(cmd);
+      }, [], undefined, { enabled: true, spawnLoad }, arg);
+      expect(seen).toEqual([want, want, want]);
+      expect(maxMs).toEqual([want]);
+    }
+  });
+
+  it("rerun gate: ONE timed-out run → status timeout (not ok, not failing) with 'timed out after <N>s' detail", async () => {
+    let n = 0;
+    const [r] = await rerunVerifyCommands("/ws", ["swift test"], 2, async (_ws, cmd) => (++n === 1 ? timedOutRun(cmd) : ok(cmd)), [], undefined, undefined, 900_000);
+    expect(r!.status).toBe("timeout");
+    expect(r!.detail).toContain("timed out after 900s");
+    // Contrast: two nonzero non-timeout exits stay failing.
+    const [f] = await rerunVerifyCommands("/ws", ["swift test"], 2, async (_ws, cmd) => ({ ...ok(cmd), exitCode: 1 }), []);
+    expect(f!.status).toBe("failing");
   });
 });

@@ -361,6 +361,15 @@ export interface SparraConfig {
      */
     verifyCommands: string[];
     /**
+     * Per-command timeout (seconds, positive integer; default 300) for every harness run of a
+     * verify command: the contract verify-probe, the flakiness rerun gate (and its load pass),
+     * the evidence bundle, the verified baseline and `measure`. Raise it for slow suites
+     * (Swift/Xcode). A run killed at this bound is reported as a TIMEOUT ("timed out after Ns"),
+     * never as a failing exit. One knob, not per-command: `verifyCommands` stays a `string[]` of
+     * allowlist prefixes (trust hash, init derivation, executor opt-in all consume it as such).
+     */
+    verifyTimeoutSeconds: number;
+    /**
      * Concurrent-LOAD flakiness rerun (no model). After a PASSING verdict the flakiness rerun gate
      * re-runs the contract's verify commands `FLAKINESS_RERUNS` (2, src/phases/build.ts) times;
      * when this is on, the gate ADDS ≥1 further pass of each verify command executed while a
@@ -660,6 +669,8 @@ export function defaultConfig(): SparraConfig {
         "cargo build", "cargo test", "cargo check", "go build", "go test", "go vet",
         "make test", "make build", "make check",
       ],
+      // 5 minutes — EXEC_TIMEOUT_MS (src/build/exec.ts); slow suites raise it.
+      verifyTimeoutSeconds: 300,
       // Off by default so Sparra's own CI is unaffected; opting in adds a concurrent-CPU-load
       // rerun so a suite that only times out under machine load is caught deterministically.
       flakinessLoadRerun: false,
@@ -743,7 +754,18 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateBuildEnv(current, configPath);
   validateScriptHooks(current, configPath);
   validateEvaluatorModeKnob(current);
+  validateVerifyTimeoutKnob(current, configPath);
   return deepMerge(def, current);
+}
+
+/** `build.verifyTimeoutSeconds`, when written, must be a positive integer — checked on the raw
+ *  value so `0`/`"300"`/`null` throw instead of producing a 0ms (instant-kill) or NaN timeout. */
+function validateVerifyTimeoutKnob(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.build) || !("verifyTimeoutSeconds" in parsed.build)) return;
+  const v = parsed.build.verifyTimeoutSeconds;
+  if (typeof v !== "number" || !Number.isInteger(v) || v <= 0) {
+    throw new Error(`${configPath}: build.verifyTimeoutSeconds must be a positive integer (seconds), got ${JSON.stringify(v)}`);
+  }
 }
 
 /** `evaluator.mode`, when written, must be a known mode — checked on the raw value, so `null`/`""`

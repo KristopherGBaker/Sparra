@@ -56,3 +56,83 @@ export function runnerVersion(): string {
   cached = formatRunnerVersion(version, commit || null);
   return cached;
 }
+
+/** `staleServer` envelope field: the running server's build differs from its install checkout. */
+export interface StaleServer {
+  running: string;
+  installed: string;
+  hint: string;
+}
+
+/** Injectable seams for {@link createStalenessCheck} — tests fake all three, so no git runs. */
+export interface StalenessDeps {
+  /** package.json version as it is on disk NOW (null when unreadable). */
+  readVersionFn: () => string | null;
+  /** `git rev-parse --short HEAD` of the install dir NOW (null/throw when not a git checkout). */
+  readHeadFn: () => string | null;
+  nowFn: () => number;
+}
+
+/** How long one installed-stamp read is reused — keeps the per-call cost to a cached compare. */
+export const STALENESS_TTL_MS = 5_000;
+
+const defaultStalenessDeps: StalenessDeps = {
+  readVersionFn: () => {
+    try {
+      return (JSON.parse(fs.readFileSync(path.join(packageRoot(), "package.json"), "utf8")).version as string) || null;
+    } catch {
+      return null;
+    }
+  },
+  readHeadFn: () =>
+    execFileSync("git", ["-C", packageRoot(), "rev-parse", "--short", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null,
+  nowFn: () => Date.now(),
+};
+
+/** Same `<version>+<commit>` build? Commits compare by PREFIX: git's auto-abbreviated short SHA
+ *  can grow a character as the repo grows (`abc1234` → `abc12345` for the SAME commit), which must
+ *  not read as a stale server. */
+function sameBuild(a: string, b: string): boolean {
+  const split = (s: string) => {
+    const i = s.lastIndexOf("+");
+    return { version: s.slice(0, i), commit: s.slice(i + 1) };
+  };
+  const x = split(a);
+  const y = split(b);
+  return x.version === y.version && !!x.commit && !!y.commit && (x.commit.startsWith(y.commit) || y.commit.startsWith(x.commit));
+}
+
+/**
+ * A long-lived MCP server keeps serving the code it was launched with after the install checkout
+ * moves on (fixes land, the user pulls). `running` is captured once at server launch; each check
+ * re-reads the install's version + HEAD (cached for {@link STALENESS_TTL_MS}) and returns a
+ * `staleServer` note while they differ. Returns undefined — omit the field — when the stamps match,
+ * the install is not a git checkout (HEAD unreadable), or the running commit was never known.
+ */
+export function createStalenessCheck(running: string, deps: Partial<StalenessDeps> = {}): () => StaleServer | undefined {
+  const d: StalenessDeps = { ...defaultStalenessDeps, ...deps };
+  let memo: { at: number; installed: string | null } | undefined;
+  const installedNow = (): string | null => {
+    const now = d.nowFn();
+    if (memo && now - memo.at < STALENESS_TTL_MS) return memo.installed;
+    let head: string | null = null;
+    try {
+      head = d.readHeadFn();
+    } catch {
+      head = null;
+    }
+    const installed = head ? formatRunnerVersion(d.readVersionFn() ?? "unknown", head) : null;
+    memo = { at: now, installed };
+    return installed;
+  };
+  return () => {
+    if (!running.includes("+")) return undefined; // running commit unknown — nothing to compare
+    const installed = installedNow();
+    if (!installed || sameBuild(running, installed)) return undefined;
+    return {
+      running,
+      installed,
+      hint: "this sparra-run MCP server is running older code than its install checkout — restart the sparra-run MCP server (or start a fresh Claude Code session) to load it",
+    };
+  };
+}

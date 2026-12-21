@@ -26,7 +26,17 @@ import { stringProcessEnv } from "./env.ts";
 /** Outcome of one executor invocation. `ran: false` ⇒ the safety rule rejected it (never spawned). */
 export type ExecOutcome =
   | { ran: false; command: string; unsafeReason: string }
-  | { ran: true; command: string; exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
+  | {
+      ran: true;
+      command: string;
+      exitCode: number | null;
+      stdout: string;
+      stderr: string;
+      timedOut: boolean;
+      /** The EFFECTIVE timeout this run was bounded by (ms) — carried so every renderer can say
+       *  "timed out after Ns" instead of a bare `exit null`. Optional: fakes may omit it. */
+      timeoutMs?: number;
+    };
 
 /** The injectable executor seam shared by the probe and the rerun gate. `opts.allowPrefixes`
  *  carries the project's `build.verifyCommands` — the explicit opt-in past the argv[0]
@@ -34,13 +44,29 @@ export type ExecOutcome =
 export type CommandExecutor = (
   workspace: string,
   command: string,
-  opts?: { allowPrefixes?: string[]; env?: Record<string, string> }
+  opts?: { allowPrefixes?: string[]; env?: Record<string, string>; timeoutMs?: number }
 ) => Promise<ExecOutcome>;
 
 /** Per-stream output cap (chars) — enough to diagnose, small enough for a prompt. */
 export const EXEC_OUTPUT_CAP = 8_000;
-/** Default per-command timeout. Verify commands are typecheck/test-sized, not builds-of-the-world. */
+/** Default per-command timeout. Verify commands are typecheck/test-sized, not builds-of-the-world.
+ *  Projects with slower suites raise it via `build.verifyTimeoutSeconds` (config.ts). */
 export const EXEC_TIMEOUT_MS = 300_000;
+
+/** `build.verifyTimeoutSeconds` → ms. Tolerates an absent value (hand-built test configs, callers
+ *  that predate the knob) by falling back to {@link EXEC_TIMEOUT_MS}; real configs are validated
+ *  as a positive integer in config.ts. */
+export function verifyTimeoutMs(build: { verifyTimeoutSeconds?: number } | undefined): number {
+  const s = build?.verifyTimeoutSeconds;
+  return typeof s === "number" && s > 0 ? s * 1000 : EXEC_TIMEOUT_MS;
+}
+
+/** "timed out after Ns" — the one phrase every timeout surface uses, so a conductor can tell a
+ *  TIMEOUT from a failing exit. Falls back to a bare "timed out" when the effective timeout is
+ *  unknown (a fake executor, or an older evidence bundle that predates `timeoutMs`). */
+export function timedOutText(timeoutMs?: number): string {
+  return typeof timeoutMs === "number" && timeoutMs > 0 ? `timed out after ${Math.round(timeoutMs / 1000)}s` : "timed out";
+}
 
 /**
  * Shell metacharacters / expansion tokens. The executor spawns argv DIRECTLY (no shell), so any
@@ -198,10 +224,11 @@ export async function runVerifyCommand(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    const timeoutMs = opts.timeoutMs ?? EXEC_TIMEOUT_MS;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGKILL");
-    }, opts.timeoutMs ?? EXEC_TIMEOUT_MS);
+    }, timeoutMs);
     // Head mode: stop accumulating after cap chars (memory bounded to cap).
     // Tail mode: rolling buffer — keep only the last cap chars so memory stays bounded to cap.
     child.stdout.on("data", (d: Buffer) => {
@@ -216,12 +243,12 @@ export async function runVerifyCommand(
       clearTimeout(timer);
       // Head: slice(0, cap) to trim the final chunk that pushed over cap.
       // Tail: already bounded to cap by the rolling buffer — no further clip needed.
-      resolve({ ran: true, command: cmd, exitCode, stdout: stdout.slice(0, cap), stderr: stderr.slice(0, cap), timedOut });
+      resolve({ ran: true, command: cmd, exitCode, stdout: stdout.slice(0, cap), stderr: stderr.slice(0, cap), timedOut, timeoutMs });
     };
     child.on("error", (e) => {
       // Spawn-level failure (ENOENT — argv[0] not on PATH) — treat like "command not found".
       clearTimeout(timer);
-      resolve({ ran: true, command: cmd, exitCode: 127, stdout: "", stderr: String(e.message ?? e).slice(0, cap), timedOut });
+      resolve({ ran: true, command: cmd, exitCode: 127, stdout: "", stderr: String(e.message ?? e).slice(0, cap), timedOut, timeoutMs });
     });
     child.on("close", (code) => finish(code));
   });
@@ -261,8 +288,10 @@ export function extractVerifyCommands(contractMd: string): string[] {
 /** How an executed verify command's outcome reads:
  *    usage      — the COMMAND ITSELF is broken as written (not found / unknown flag / usage text);
  *    behavioral — it ran but the thing it checks failed (expected pre-build, a real fail post-build);
+ *    timeout    — the executor killed it at its timeout: NOT a verdict on the command or the work
+ *                 (a slow suite under a too-low `build.verifyTimeoutSeconds`), never a usage error;
  *    ok         — exit 0. Unsafe (never-ran) outcomes are the caller's business, not classified here. */
-export type ExecClass = "ok" | "usage" | "behavioral";
+export type ExecClass = "ok" | "usage" | "behavioral" | "timeout";
 
 const USAGE_PATTERNS = [
   /command not found/i,
@@ -275,9 +304,12 @@ const USAGE_PATTERNS = [
   /^\s*usage:/im,
 ];
 
-/** Classify an executed outcome. Exit 127 is the shell's "command not found"; any nonzero exit
- *  whose output carries a usage signature is a usage error; other nonzero → behavioral. */
-export function classifyExec(o: { exitCode: number | null; stdout: string; stderr: string }): ExecClass {
+/** Classify an executed outcome. A timeout wins first — a killed run's partial output can carry
+ *  a usage-looking line (`Usage:` from a nested tool) that says nothing about the command as
+ *  written. Exit 127 is the shell's "command not found"; any nonzero exit whose output carries a
+ *  usage signature is a usage error; other nonzero → behavioral. */
+export function classifyExec(o: { exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }): ExecClass {
+  if (o.timedOut) return "timeout";
   if (o.exitCode === 0) return "ok";
   if (o.exitCode === 127) return "usage";
   const text = `${o.stderr}\n${o.stdout}`;
@@ -287,7 +319,11 @@ export function classifyExec(o: { exitCode: number | null; stdout: string; stder
 /** Render one outcome for feedback/negotiation context (command + exit + capped output). */
 export function renderExecOutcome(o: ExecOutcome, perStreamCap = 600): string {
   if (!o.ran) return `\`${o.command}\` — NOT RUN (unsafe for the harness executor: ${o.unsafeReason})`;
-  const bits = [`\`${o.command}\` → exit ${o.exitCode}${o.timedOut ? " (timed out)" : ""}`];
+  const bits = [
+    o.timedOut
+      ? `\`${o.command}\` → TIMEOUT: ${timedOutText(o.timeoutMs)} (killed by the executor — not a failing exit)`
+      : `\`${o.command}\` → exit ${o.exitCode}`,
+  ];
   if (o.stderr.trim()) bits.push(`stderr: ${o.stderr.trim().slice(0, perStreamCap)}`);
   if (o.stdout.trim()) bits.push(`stdout: ${o.stdout.trim().slice(0, perStreamCap)}`);
   return bits.join("\n");
@@ -300,8 +336,10 @@ export interface RerunResult {
   exitCodes: (number | null)[];
   /** all-zero → "ok"; all-nonzero → "failing" (failing-as-shipped); mixed → "flaky";
    *  "unsafe" = the safety rules rejected the CONTRACTED command (never ran) — the contract's
-   *  "only all-runs-exit-0 keeps the pass" can never be witnessed, so it demotes like failing. */
-  status: "ok" | "flaky" | "failing" | "unsafe";
+   *  "only all-runs-exit-0 keeps the pass" can never be witnessed, so it demotes like failing;
+   *  "timeout" = ANY run was killed at the executor timeout — still not ok (a clean pass was not
+   *  witnessed, so it demotes), but reported as a TIMEOUT, never as failing-as-shipped. */
+  status: "ok" | "flaky" | "failing" | "unsafe" | "timeout";
   /** Rendered output of the worst (last failing) run, for feedback. */
   detail: string;
 }
@@ -312,8 +350,10 @@ export interface LoadHandle {
 }
 
 /** Injectable seam that STARTS a concurrent background load and returns its teardown handle.
- *  Fakes in tests can flip an "active" flag instead of spawning any real process. */
-export type LoadSpawner = () => LoadHandle;
+ *  Fakes in tests can flip an "active" flag instead of spawning any real process. `maxMs` is the
+ *  load workers' self-exit deadline — the gate passes the command timeout so a raised
+ *  `build.verifyTimeoutSeconds` doesn't leave the tail of the loaded run unloaded. */
+export type LoadSpawner = (opts?: { maxMs?: number }) => LoadHandle;
 
 /** Opt-in concurrent-LOAD rerun for the flakiness gate (see `build.flakinessLoadRerun`). When
  *  `enabled`, the gate runs ≥1 further pass of each command while `spawnLoad()`'s process runs,
@@ -383,36 +423,45 @@ export async function rerunVerifyCommands(
   /** Project `build.verifyCommands` — the explicit opt-in past the executor's argv[0] allowlist. */
   allowPrefixes: string[] = [],
   env?: Record<string, string>,
-  loadRerun?: LoadRerunOptions
+  loadRerun?: LoadRerunOptions,
+  /** Per-run timeout (ms) — the project's `build.verifyTimeoutSeconds`; absent → EXEC_TIMEOUT_MS. */
+  timeoutMs?: number
 ): Promise<RerunResult[]> {
   const results: RerunResult[] = [];
+  const effectiveTimeoutMs = timeoutMs ?? EXEC_TIMEOUT_MS;
   for (const command of commands) {
     const exitCodes: (number | null)[] = [];
     let detail = "";
     let unsafe = false;
+    // A timed-out run's detail is the headline (the fix is a knob, not the code), so a later
+    // plain-failing run doesn't overwrite it.
+    let timeoutDetail = "";
+    const record = (o: Extract<ExecOutcome, { ran: true }>) => {
+      exitCodes.push(o.exitCode);
+      if (o.timedOut) timeoutDetail ||= renderExecOutcome({ ...o, timeoutMs: o.timeoutMs ?? effectiveTimeoutMs });
+      else if (o.exitCode !== 0) detail = renderExecOutcome(o);
+    };
     for (let i = 0; i < reruns; i++) {
-      const o = await exec(workspace, command, { allowPrefixes, env });
+      const o = await exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs });
       if (!o.ran) {
         unsafe = true;
         detail = renderExecOutcome(o);
         break; // unsafe is deterministic — don't retry it
       }
-      exitCodes.push(o.exitCode);
-      if (o.exitCode !== 0) detail = renderExecOutcome(o);
+      record(o);
     }
     // Concurrent-load pass: opt-in, only when the gate itself runs (reruns >= 1) and the command
     // was not already rejected as unsafe (unsafe is deterministic — load can't change it). ADDS to
     // the quiet reruns above; the load process is torn down on every exit path via finally.
     if (loadRerun?.enabled && reruns >= 1 && !unsafe) {
-      const handle = (loadRerun.spawnLoad ?? spawnCpuLoad)();
+      const handle = (loadRerun.spawnLoad ?? spawnCpuLoad)({ maxMs: effectiveTimeoutMs });
       try {
-        const o = await exec(workspace, command, { allowPrefixes, env });
+        const o = await exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs });
         if (!o.ran) {
           unsafe = true;
           detail = renderExecOutcome(o);
         } else {
-          exitCodes.push(o.exitCode);
-          if (o.exitCode !== 0) detail = renderExecOutcome(o);
+          record(o);
         }
       } finally {
         handle.stop();
@@ -420,12 +469,14 @@ export async function rerunVerifyCommands(
     }
     const status: RerunResult["status"] = unsafe
       ? "unsafe"
+      : timeoutDetail
+      ? "timeout"
       : exitCodes.every((c) => c === 0)
       ? "ok"
       : exitCodes.every((c) => c !== 0)
       ? "failing"
       : "flaky";
-    results.push({ command, exitCodes, status, detail });
+    results.push({ command, exitCodes, status, detail: status === "timeout" ? timeoutDetail : detail });
   }
   return results;
 }

@@ -304,6 +304,26 @@ describe("computeHarnessEvidence — caps", () => {
   });
 });
 
+describe("computeHarnessEvidence — build.verifyTimeoutSeconds (fl-signals T3)", () => {
+  it("passes verifyTimeoutSeconds*1000 to the runner (900 → 900000; absent → 300000) and records it on a timed-out entry", async () => {
+    const ctx = makeCtx();
+    ctx.config.build.verifyTimeoutSeconds = 900;
+    const r = fakeRunner({ "npm test": { exitCode: null, timedOut: true } });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("npm test", "npm run typecheck"), fixed({ runCommandFn: r.fn }));
+    expect(r.calls.map((c) => c.opts.timeoutMs)).toEqual([900_000, 900_000]);
+    expect(b.commands[0]!.timeoutMs).toBe(900_000);
+    expect(b.commands[1]!.timeoutMs).toBeUndefined();
+    expect(b.status).toBe("mixed"); // the timed-out entry is NOT observed
+    expect(renderHarnessEvidence(b)).toContain("TIMED OUT after 900s");
+
+    const plain = makeCtx();
+    delete (plain.config.build as { verifyTimeoutSeconds?: number }).verifyTimeoutSeconds;
+    const r2 = fakeRunner();
+    await computeHarnessEvidence(plain, "/ws", contract("npm test"), fixed({ runCommandFn: r2.fn }));
+    expect(r2.calls[0]!.opts.timeoutMs).toBe(300_000);
+  });
+});
+
 describe("renderHarnessEvidence", () => {
   const bundle = (over: Partial<EvidenceBundle> = {}): EvidenceBundle => ({
     headSha: "abc1234",
@@ -333,9 +353,19 @@ describe("renderHarnessEvidence", () => {
     expect(out).toContain("`npm test` → exit 1");
     expect(out).toContain("`rm -rf x` → NOT RUN");
     expect(out).toContain("argv[0] rm is not allowed");
-    expect(out).toMatch(/`npm run slow` → exit null \(TIMED OUT/);
+    // fl-signals T3: a timeout leads with TIMED OUT, never a bare `exit null` (older bundle: no timeoutMs).
+    expect(out).toMatch(/`npm run slow` → TIMED OUT — not observed/);
+    expect(out).not.toContain("`npm run slow` → exit null");
     expect(out).toMatch(/STILL judge whether these commands actually prove the contract/);
     expect(out).toMatch(/degenerate fixtures, skipped tests, weakened asserts/);
+  });
+
+  it("a timed-out entry carrying timeoutMs renders TIMED OUT after <N>s (fl-signals T3)", () => {
+    const out = renderHarnessEvidence(
+      bundle({ commands: [{ command: "swift test", ran: true, exitCode: null, timedOut: true, timeoutMs: 900_000, durationMs: 900_000, outputTail: "" }] })
+    );
+    expect(out).toContain("`swift test` → TIMED OUT after 900s — not observed");
+    expect(out).not.toMatch(/swift test` → exit/);
   });
 
   it("neutralizes a fence-breaking backtick run in an output tail", () => {

@@ -107,4 +107,12 @@ describe("toParentSummary — evaluatorMode", () => {
     expect(PARENT_SAFE_FIELDS).toContain("evaluatorMode");
     expect(toParentSummary(fullEnvelope())).not.toHaveProperty("evaluatorMode");
   });
+
+  it("fl-signals A15: staleServer is allowlisted — kept unchanged when present, no key when absent", () => {
+    expect(PARENT_SAFE_FIELDS).toContain("staleServer");
+    const staleServer = { running: "0.1.0+aaa1111", installed: "0.1.0+bbb2222", hint: "restart the sparra-run MCP server" };
+    const kept = toParentSummary({ ...fullEnvelope(), staleServer });
+    expect(kept.staleServer).toEqual(staleServer);
+    expect(Object.keys(toParentSummary(fullEnvelope()))).not.toContain("staleServer");
+  });
 });

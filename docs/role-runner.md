@@ -628,9 +628,29 @@ flags (incl. `authFailure` and `budgetExceeded`), artifact paths, `tokens`, and 
 call's own spend), plus `sessionCostUsd`/`sessionTokens` on a resumed run; `resultDigest` is an
 optional worker-only summary. A `promptDrift` note (role names + one line) rides on a payload when a
 newer default prompt exists (`stale`) or a `conflict` needs a decision. The long-lived MCP server
-sends a **stale-only** note **once per server process** — on the first result that has it — and a
-note with a `conflict` on every result. `role run --json` is a fresh process per call, so it
-includes the note whenever it applies.
+puts a note on **every** result of a role that is itself stale (every evaluator result while
+`evaluator` is stale) and a note with a `conflict` on every result; for unrelated roles a
+**stale-only** note goes out **once per server process** (stale-role results always get it) — on
+the first unrelated-role result that has it. `promptDrift.changes` gives each
+stale role's "what changed" (`added`/`removed` line counts + the first differing line, truncated to
+120 chars; prompt text only) — the same summary `sparra prompts status` prints. `role run --json` is
+a fresh process per call, so it includes the note whenever it applies.
+
+**`staleServer`** (MCP only) — `{ running, installed, hint }` on EVERY `run_role` /
+`remove_unit_worktree` result (JSON field, or an appended `staleServer:` line on an error text) while
+the server's launch stamp differs from its install checkout's current `<version>+<HEAD>` (re-read at
+most every few seconds). Restart the `sparra-run` MCP server / start a fresh Claude Code session.
+Omitted when current or when the install is not a git checkout.
+
+**`limitHit` on a completed session** — a Claude session that ends on a `success` result but was
+stopped by a usage/rate limit (an unrecovered rejected `rate_limit_event`, an `is_error` success, or a
+result that is exactly a known limit notice such as `Claude AI usage limit reached|<epoch>`) now
+returns `ok: false` + `limitHit`, so fallback chains and the build loop's wait/retry engage. Prose
+that merely mentions a limit stays `ok: true`.
+
+**Timeouts** — a verify command killed at `build.verifyTimeoutSeconds` is reported as a TIMEOUT
+("timed out after Ns") in the evidence bundle, baseline manifest, probe and rerun gate — never as a
+failing exit; the probe never bounces a contract for a timeout alone.
 
 `--brief` is **optional for the read-only judge roles** — `evaluator`, `reviewer`, and
 `contract-evaluator` synthesize a sensible default brief from their inputs (the workspace, and for

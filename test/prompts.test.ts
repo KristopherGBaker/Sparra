@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,8 +12,15 @@ import {
   readBaseline,
   writeBaselineEntries,
   summarizePromptDrift,
+  buildPromptDriftNote,
+  promptChangeSummary,
+  renderPromptChange,
 } from "../src/prompts.ts";
 import { cmdPrompts } from "../src/phases/prompts.ts";
+import { cmdRoleRun } from "../src/phases/role.ts";
+import { handleRunRole } from "../src/mcp/runRoleServer.ts";
+import { defaultConfig } from "../src/config.ts";
+import { StateStore } from "../src/state.ts";
 import type { Ctx } from "../src/context.ts";
 
 /** Compare two dotted numeric versions (e.g. "2026.7.5.2"): >0 if a>b, 0 if equal, <0 if a<b.
@@ -888,5 +895,122 @@ describe("fl-prompts — Touchstone/Silverpoint field findings (T2 verify form, 
         for (const stale of ["fail-fast", "rc=$?", "Do NOT edit CHANGELOG"]) expect(body, `${f}: ${stale}`).not.toContain(stale);
       }
     }
+  });
+});
+
+// fl-signals S2 A19: the per-stale-role "what changed" is built ONCE (buildPromptDriftNote) and the
+// MCP envelope, `role run --json` and `sparra prompts status` all show the same summary.
+describe("promptDrift.changes — one shared builder across MCP, CLI --json and prompts status (A19)", () => {
+  const SENTINEL = "PROJECT_SECRET_SENTINEL_9f3";
+
+  /** evaluator = stale (disk == recorded baseline, default moved): the "old baseline" is the
+   *  current default with line 3 edited and line 5 deleted. generator carries a local edit with a
+   *  sentinel, and so does a non-prompt project file — neither may reach the note. */
+  async function staleFixture() {
+    const { dir, paths } = await tmpPaths();
+    const lines = DEFAULT_PROMPTS["evaluator"]!.split("\n");
+    const old = [...lines.slice(0, 2), "an older evaluator line", lines[3]!, ...lines.slice(5)].join("\n");
+    fs.writeFileSync(paths.promptFile("evaluator"), old);
+    await writeBaselineEntries(paths, { evaluator: hashPrompt(old) });
+    fs.writeFileSync(paths.promptFile("generator"), `${DEFAULT_PROMPTS["generator"]}\n${SENTINEL}\n`);
+    fs.writeFileSync(path.join(dir, "notes.md"), SENTINEL);
+    const ctx = { root: dir, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") } as unknown as Ctx;
+    const expected = promptChangeSummary(old, DEFAULT_PROMPTS["evaluator"]!);
+    return { dir, paths, ctx, expected };
+  }
+
+  const fakeRun = (async () => ({
+    ok: true, roleKind: "evaluator", backend: "claude", model: "opus", resultText: "graded",
+    traceDir: "/t/", sessionId: "s", costUsd: 0, tokens: 1, errors: [],
+  })) as never;
+
+  const captureStdout = async (fn: () => Promise<unknown>): Promise<string> => {
+    let out = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await fn();
+    } finally {
+      spy.mockRestore();
+    }
+    return out;
+  };
+
+  it("MCP changes == CLI --json changes == the prompts status line; no project text beyond the prompt file", async () => {
+    const { dir, ctx, expected } = await staleFixture();
+    expect(expected.added).toBeGreaterThan(0);
+    expect(expected.firstDiff?.line).toBe(3);
+
+    const mcp = await handleRunRole(dir, { roleKind: "evaluator" }, undefined, {
+      loadCtxFn: (async () => ctx) as never,
+      autoProbeFn: async () => {},
+      runRoleFn: fakeRun,
+    });
+    expect(mcp.isError).toBeFalsy();
+    const mcpDrift = JSON.parse(mcp.content[0]!.text).promptDrift;
+    expect(mcpDrift.stale).toEqual(["evaluator"]);
+    expect(mcpDrift.changes).toEqual([{ role: "evaluator", ...expected }]);
+    expect(JSON.stringify(mcpDrift)).not.toContain(SENTINEL);
+
+    const cli = JSON.parse(await captureStdout(() => cmdRoleRun(ctx, { kind: "evaluator", json: true }, fakeRun, async () => {})));
+    expect(cli.promptDrift.changes).toEqual(mcpDrift.changes);
+    expect(cli.promptDrift).toEqual(mcpDrift);
+
+    const prev = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    let status: string;
+    try {
+      status = await captureStdout(() => cmdPrompts(ctx, ["status"], {}));
+    } finally {
+      if (prev === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+      else process.env.SPARRA_LOG_IN_TESTS = prev;
+    }
+    const plain = status.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(plain).toContain(`evaluator: +${expected.added}/-${expected.removed} lines; first difference at line 3: "an older evaluator line"`);
+    expect(plain).toContain(renderPromptChange("evaluator", expected));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the stale role's prompt file deleted → the note still builds, no throw, no changes entry for it", async () => {
+    const { dir, paths } = await staleFixture();
+    // Keep the drift state `stale` (the file is gone only by the time changes are read) — the
+    // builder must degrade, not throw, on an unreadable file.
+    const drift = await promptDrift(paths);
+    fs.rmSync(paths.promptFile("evaluator"));
+    const note = await buildPromptDriftNote(paths, async () => drift);
+    expect(note).not.toBeNull();
+    expect(note!.stale).toEqual(["evaluator"]);
+    expect(note!.changes).toBeUndefined();
+    // And with the real drift read the role is now `missing` — no note entry, still no throw.
+    const real = await buildPromptDriftNote(paths);
+    expect(real?.changes ?? []).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("promptChangeSummary — line-level LCS 'what changed' (A18)", () => {
+  it("counts adds/removes, points at the first edited line, truncates to 120; identical → zeros/null", () => {
+    const long = "L".repeat(200);
+    const def = ["a", "b", long, "d", "e"].join("\n");
+    const proj = ["a", "b", "EDITED", "e"].join("\n"); // line 3 edited, line 4 deleted
+    const s = promptChangeSummary(proj, def);
+    expect(s.added).toBe(2);
+    expect(s.removed).toBe(1);
+    expect(s.firstDiff?.line).toBe(3);
+    expect(s.firstDiff!.project).toBe("EDITED");
+    expect(s.firstDiff!.default.length).toBeLessThanOrEqual(120);
+    expect(s.firstDiff!.default.length).toBeLessThan(long.length);
+    expect(promptChangeSummary(def, def)).toEqual({ added: 0, removed: 0, firstDiff: null });
+  });
+
+  it("boundaries: a pure append points past the project's end; an empty project file counts every default line", () => {
+    const appended = promptChangeSummary("a\nb", "a\nb\nc");
+    expect(appended).toEqual({ added: 1, removed: 0, firstDiff: { line: 3, project: "", default: "c" } });
+    const empty = promptChangeSummary("", "a\nb");
+    expect(empty.added).toBe(2);
+    expect(empty.removed).toBe(1); // the single empty line
+    expect(empty.firstDiff?.line).toBe(1);
   });
 });

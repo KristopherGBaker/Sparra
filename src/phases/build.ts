@@ -45,7 +45,14 @@ import { recordDeviations, reconcilePlan } from "../build/reconcile.ts";
 import { measureAcceptedItem, renderMeasureLearning } from "../build/measure.ts";
 import { diffClaims, renderClaimGap } from "../build/claims.ts";
 import { assertNoHoldoutLeak, readHoldout, redactHoldout } from "../build/holdout.ts";
-import { extractVerifyCommands, rerunVerifyCommands, runVerifyCommand, type CommandExecutor } from "../build/exec.ts";
+import {
+  extractVerifyCommands,
+  rerunVerifyCommands,
+  runVerifyCommand,
+  verifyTimeoutMs,
+  type CommandExecutor,
+  type LoadSpawner,
+} from "../build/exec.ts";
 import { mergedBuildEnv } from "../build/env.ts";
 import {
   writeContractPause,
@@ -105,6 +112,9 @@ export interface BuildDeps {
   maybeResetWorkspace: typeof maybeResetWorkspace;
   /** No-model safe executor for the contract verify-probe + flakiness rerun gate. */
   execVerifyCommand: CommandExecutor;
+  /** Concurrent-load spawner for the rerun gate's opt-in load pass (absent → `spawnCpuLoad`);
+   *  injectable so a test can observe the `maxMs` the gate hands it without spawning workers. */
+  spawnLoad?: LoadSpawner;
   /** Config-gated post-accept measure step (injectable so build.test.ts can fake the whole run). */
   measureAccepted: typeof measureAcceptedItem;
   /** Best-effort structured stop-report writer for terminal non-pass outcomes. Injectable so a test
@@ -1554,7 +1564,9 @@ export async function cmdBuild(
             mergedBuildEnv(ctx.config),
             // Opt-in concurrent-load pass — surfaces a suite that only times out under machine
             // load. No-op unless build.flakinessLoadRerun is on (default off keeps CI unaffected).
-            { enabled: ctx.config.build.flakinessLoadRerun }
+            { enabled: ctx.config.build.flakinessLoadRerun, spawnLoad: d.spawnLoad },
+            // build.verifyTimeoutSeconds bounds every rerun (and the load workers' lifetime).
+            verifyTimeoutMs(ctx.config.build)
           )
         ).filter((r) => r.status !== "ok");
         if (await checkCaps("rerun-gate")) break; // the reruns' wall time counts
@@ -1565,6 +1577,9 @@ export async function cmdBuild(
               ? "FLAKY (mixed exits across reruns)"
               : r.status === "unsafe"
               ? "UNSAFE for the harness executor (never ran — contract verify commands must be single self-contained commands the harness can run)"
+              : r.status === "timeout"
+              ? // A timeout is a bound, not a verdict: say so, and point at the knob, never "failing".
+                `TIMED OUT after ${verifyTimeoutMs(ctx.config.build) / 1000}s on at least one rerun (killed by the executor, not a failing exit — make the suite faster or raise build.verifyTimeoutSeconds)`
               : "FAILING-AS-SHIPPED (nonzero on every rerun)";
           const lines = rerunBad.map(
             (r) => `- \`${r.command}\` is ${describe(r)}${r.exitCodes.length ? ` [exits: ${r.exitCodes.join(", ")}]` : ""}\n${r.detail}`

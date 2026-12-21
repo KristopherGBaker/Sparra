@@ -765,3 +765,51 @@ describe("parseContractAgreement — agreement is three-state", () => {
     expect(a.caveats).toEqual(["first", "second"]);
   });
 });
+
+describe("negotiateContract — verify-probe honours build.verifyTimeoutSeconds and never bounces a TIMEOUT (fl-signals T3)", () => {
+  it("passes verifyTimeoutSeconds*1000 to the probe executor (900 → 900000; absent → 300000)", async () => {
+    for (const [secs, want] of [[900, 900_000], [undefined, 300_000]] as const) {
+      const { ctx, root, wt } = await makeCtx();
+      if (secs !== undefined) ctx.config.build.verifyTimeoutSeconds = secs;
+      else delete (ctx.config.build as { verifyTimeoutSeconds?: number }).verifyTimeoutSeconds;
+      const seen: (number | undefined)[] = [];
+      const exec: CommandExecutor = async (_ws, cmd, opts) => {
+        seen.push(opts?.timeoutMs);
+        return behavioral(cmd);
+      };
+      const res = await negotiateContract(ctx, item, wt, 1, "", wt, fakeSession(() => "npm test").fn, exec);
+      expect(res.agreed).toBe(true);
+      expect(seen).toEqual([want]);
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(wt, { recursive: true, force: true });
+    }
+  });
+
+  it("a timed-out outcome with `Usage:` in its output AGREES; the same output on exit 2 without a timeout bounces", async () => {
+    let { ctx, root, wt } = await makeCtx();
+    const timedOut: CommandExecutor = async (_ws, cmd) => ({
+      ran: true, command: cmd, exitCode: null, stdout: "Usage: x [opts]", stderr: "", timedOut: true, timeoutMs: 300_000,
+    });
+    const session = fakeSession(() => "npm test");
+    const res = await negotiateContract(ctx, item, wt, 1, "", wt, session.fn, timedOut);
+    expect(res.agreed).toBe(true);
+    expect(session.calls.filter((c) => c.role === "contract-generator")).toHaveLength(1);
+
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(wt, { recursive: true, force: true });
+
+    // Contrast (fresh ctx — the agreed contract above would short-circuit): exit 2 + Usage:,
+    // no timeout → usage → bounced (round 2 sees the probe output).
+    ({ ctx, root, wt } = await makeCtx());
+    const session2 = fakeSession(() => "npm test");
+    let n = 0;
+    const usageThenOk: CommandExecutor = async (_ws, cmd) =>
+      ++n === 1 ? { ran: true, command: cmd, exitCode: 2, stdout: "Usage: x [opts]", stderr: "", timedOut: false } : behavioral(cmd);
+    await negotiateContract(ctx, item, wt, 1, "", wt, session2.fn, usageThenOk);
+    const gen2 = session2.calls.filter((c) => c.role === "contract-generator");
+    expect(gen2).toHaveLength(2);
+    expect(gen2[1]!.prompt).toContain("HARNESS VERIFY-PROBE");
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(wt, { recursive: true, force: true });
+  });
+});

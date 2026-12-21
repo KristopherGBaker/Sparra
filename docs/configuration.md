@@ -159,6 +159,10 @@ build:
                               #   over any prose carveout. The command must prefix-match a
                               #   `build.verifyCommands` entry (no shell expansion, no pipes). Infra
                               #   failures → UNAVAILABLE note; eval proceeds. See docs/role-runner.md.
+  verifyTimeoutSeconds: 300   # per-command timeout (positive integer, default 300) for every harness
+                              #   verify run: probe, rerun gate (+ load pass), evidence, baseline, measure.
+                              #   A killed run is reported as "timed out after Ns", never a failing exit.
+                              #   Single knob: verifyCommands stays a string[] of allowlist prefixes.
   flakinessLoadRerun: false   # the rerun gate (always on) re-runs a PASSING round's contract verify
                               #   commands twice; ANY non-ok result demotes the pass (FLAKY /
                               #   failing-as-shipped / UNSAFE). Off by default. When on, the gate ADDS
