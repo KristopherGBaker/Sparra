@@ -8,7 +8,7 @@ import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, reso
 import { runRoleInTempWorktree } from "../src/build/roleRun.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
 import { realIntegrityDeps } from "../src/build/integrity.ts";
-import { evidenceRunner, makeEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
+import { evidenceRunner, makeEvidenceRepo, makePlainEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
 import { AUTO_REASON_NO_EVIDENCE_COMMANDS, AUTO_REASON_NO_IN_PROCESS_MCP } from "../src/build/evaluatorMode.ts";
 import { branchExists, isLinkedWorktree, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
@@ -6733,6 +6733,50 @@ describe("rr-evidence — runRole", () => {
     const judged = await runOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
     expect(judged.verdict!.verdict).toBe("fail");
     expect(judged.verdict!.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);
+    repo.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 60_000);
+
+  it("rr-fix A6: run_role in place (a plain repo, guard armed by the branch) leaves the gate-changed file as it is and says so; the judge's own write is a violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x"; // arms the guard — and is never read as isolation
+    ctx.config.exercise.sandbox = "workspace-write";
+    const repo = makePlainEvidenceRepo();
+    const contract = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+    let atSession = "";
+    const runOnce = (onSession: () => void) => {
+      const rec = recorder(passJson());
+      const res = evaluate(ctx, {
+        contract, workspace: repo.ws, evaluatorMode: "evidence",
+        runSessionFn: async (p: RunSessionParams) => {
+          onSession();
+          return rec.fn(p);
+        },
+        integrityDeps: realIntegrityDeps(), harnessEvidenceDeps: evidenceRunner({}, repo.ws).deps,
+        provisionFn: worktreeOpts.provisionFn, prewarmSwiftFn: worktreeOpts.prewarmSwiftFn,
+      });
+      return res.then((r) => ({ r, rec }));
+    };
+    const { r, rec } = await runOnce(() => (atSession = repo.read("Package.resolved")));
+    expect(atSession).toBe("rewritten by swift test\n");
+    expect(repo.read("Package.resolved")).toBe("rewritten by swift test\n");
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(r.verdict!.verdict).toBe("pass");
+    expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    const line = r.errors.find((e) => e.includes("Package.resolved"))!;
+    expect(line).toMatch(/left as they are/);
+    expect(line).not.toMatch(/restor/i);
+    const md = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(md).toContain(`- warning: ${line}`);
+    for (const text of [md, rec.calls[0]!.prompt]) {
+      const lines = text.split("\n").filter((l) => l.includes("Package.resolved"));
+      expect(lines.some((l) => /left as they are/.test(l))).toBe(true);
+      for (const l of lines) expect(l).not.toMatch(/restor/i);
+    }
+    expect(JSON.parse(fs.readFileSync(r.evidencePath!, "utf8")).gateDirtied[0].outcome).toBe("left");
+    const judged = await runOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
+    expect(judged.r.verdict!.verdict).toBe("fail");
+    expect(judged.r.verdict!.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);
     repo.cleanup();
     fs.rmSync(dir, { recursive: true, force: true });
   }, 60_000);

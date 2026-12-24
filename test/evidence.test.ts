@@ -2,7 +2,7 @@
  * Harness evidence bundle (`src/build/evidence.ts`): command assembly, the safety rule, status
  * derivation, caps and the pure renderer. Every runner/git/clock seam is injected — nothing spawns.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -15,6 +15,7 @@ import {
   computeHarnessEvidence,
   defaultEvidenceDeps,
   evidenceExcerpt,
+  evidenceTreeDeps,
   evidenceWarnings,
   isTestCommand,
   narrowRerunCommand,
@@ -38,6 +39,8 @@ import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
+import { makePlainEvidenceRepo } from "./helpers/evidenceRepo.ts";
+import { isolatedGitEnv, makeSubmoduleFixture, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 
 function makeCtx(mode: "greenfield" | "existing" = "greenfield"): Ctx {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evidence-"));
@@ -63,7 +66,40 @@ function fakeRunner(per: Record<string, Outcome | Error> = {}) {
 }
 
 /** A tree seam for a non-git workspace: the dirtied-tree check is off, nothing spawns. */
-const noTree: EvidenceDeps["treeFn"] = { trackedChanges: () => null, headBytes: () => null, readBytes: () => null, restore: () => {} };
+const noTree: EvidenceDeps["treeFn"] = { trackedChanges: () => null, headState: () => ({ kind: "missing" }), readState: () => ({ kind: "missing" }), restore: () => {} };
+
+/** A committed tracked entry: text, an executable (0755) file, or a symlink. */
+type Tracked = string | { exec: string } | { link: string };
+
+/** Write `files` into `dir` and commit them (a fresh repo). */
+function commitRepo(dir: string, files: Record<string, Tracked>): (cwd: string, ...a: string[]) => Buffer {
+  const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-C", cwd, ...a], { stdio: "pipe" });
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, "init", "-q");
+  git(dir, "config", "user.email", "t@example.com");
+  git(dir, "config", "user.name", "t");
+  git(dir, "config", "core.fileMode", "true");
+  for (const [rel, f] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    if (typeof f === "string") fs.writeFileSync(abs, f);
+    else if ("exec" in f) {
+      fs.writeFileSync(abs, f.exec);
+      fs.chmodSync(abs, 0o755);
+    } else fs.symlinkSync(f.link, abs);
+  }
+  git(dir, "add", ".");
+  git(dir, "commit", "-q", "-m", "init");
+  return git;
+}
+
+/** A LINKED git worktree (`git worktree add`) holding `files` committed — an isolated checkout. */
+function linkedWorktree(files: Record<string, Tracked>): { base: string; ws: string; cleanup: () => void } {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evtree-")));
+  const git = commitRepo(path.join(base, "main"), files);
+  const ws = path.join(base, "wt");
+  git(path.join(base, "main"), "worktree", "add", "-q", "-b", "sparra/evtree", ws);
+  return { base, ws, cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
+}
 
 const fixed = (over: Partial<EvidenceDeps> = {}): Partial<EvidenceDeps> => ({
   headFn: () => "abc1234",
@@ -815,17 +851,8 @@ describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, u
     expect(b2.commands[0]!.rerun!.command).toBe("vitest run test/b.test.ts");
   });
 
-  it("A10: a gate (or a rerun) that rewrites tracked files is named and restored to its pre-gate bytes, not HEAD", async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evtree-"));
-    const git = (...a: string[]) => execFileSync("git", ["-C", ws, ...a], { stdio: "pipe" });
-    git("init", "-q");
-    git("config", "user.email", "t@example.com");
-    git("config", "user.name", "t");
-    fs.writeFileSync(path.join(ws, "Package.resolved"), "HEAD pins\n");
-    fs.writeFileSync(path.join(ws, "Rerun.lock"), "HEAD lock\n");
-    fs.writeFileSync(path.join(ws, "Other.swift"), "HEAD other\n");
-    git("add", ".");
-    git("commit", "-q", "-m", "init");
+  it("A10: in a linked worktree, a gate (or a rerun) that rewrites tracked files is named and restored to its pre-gate bytes, not HEAD", async () => {
+    const { ws, cleanup } = linkedWorktree({ "Package.resolved": "HEAD pins\n", "Rerun.lock": "HEAD lock\n", "Other.swift": "HEAD other\n" });
     // Uncommitted generator work before the gates: both must survive exactly.
     fs.writeFileSync(path.join(ws, "Package.resolved"), "generator pins\n");
     fs.writeFileSync(path.join(ws, "Other.swift"), "generator other\n");
@@ -839,8 +866,8 @@ describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, u
     };
     const b = await computeHarnessEvidence(ctx, ws, contract("swift test", "swift build"), fixed({ runCommandFn: fn, treeFn: realEvidenceTreeDeps }));
     expect(b.gateDirtied).toEqual([
-      { command: "swift test", files: ["Package.resolved"] },
-      { command: "swift build", rerun: true, files: ["Rerun.lock"] },
+      { command: "swift test", outcome: "restored", files: ["Package.resolved"] },
+      { command: "swift build", rerun: true, outcome: "restored", files: ["Rerun.lock"] },
     ]);
     expect(fs.readFileSync(path.join(ws, "Package.resolved"), "utf8")).toBe("generator pins\n");
     expect(fs.readFileSync(path.join(ws, "Rerun.lock"), "utf8")).toBe("HEAD lock\n");
@@ -849,7 +876,7 @@ describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, u
     expect(block).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
     expect(block).toMatch(/gate rerun `swift build` changed tracked file\(s\) Rerun\.lock/);
     expect(evidenceWarnings(b).filter((l) => l.includes("restored to their pre-gate bytes"))).toHaveLength(2);
-    fs.rmSync(ws, { recursive: true, force: true });
+    cleanup();
   }, 30_000);
 
   it("a hand-built FLAKY entry renders its first exit, and a passing rerun never counts as a finished-gate gap", () => {
@@ -861,4 +888,234 @@ describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, u
     expect(unfinishedTestGates(bundle)).toEqual([]);
     expect(renderHarnessEvidence(bundle)).toMatch(/FLAKY \(failed, then passed on the rerun — not a pass\) · first run exit 1/);
   });
+});
+
+describe("rr-fix — the gate tree watcher restores only in an isolated worktree, by type, never a submodule", () => {
+  /** A runner whose `swift test` runs `gate` (default exit 0). */
+  const gateRunner = (gate: (command: string) => void): EvidenceDeps["runCommandFn"] => async (_w, command) => {
+    gate(command);
+    return { ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  };
+  const st = (ws: string, rel: string) => fs.lstatSync(path.join(ws, rel));
+
+  it("A1+A2: in a plain repo (the real probe) a gate-changed file keeps its new bytes and is named as left, with no restore claim", async () => {
+    const repo = makePlainEvidenceRepo();
+    const ctx = makeCtx();
+    const run = gateRunner(() => fs.writeFileSync(path.join(repo.ws, "Package.resolved"), "rewritten by swift test\n"));
+    const b = await computeHarnessEvidence(ctx, repo.ws, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(repo.read("Package.resolved")).toBe("rewritten by swift test\n");
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "left", files: ["Package.resolved"] }]);
+    const warnings = evidenceWarnings(b);
+    expect(warnings).toHaveLength(1);
+    const block = renderHarnessEvidence(b);
+    for (const text of [warnings[0]!, block]) {
+      expect(text).toMatch(/left as they are/i);
+      expect(text).toContain("Package.resolved");
+      expect(text).toMatch(/not an isolated worktree/);
+      expect(text).not.toMatch(/restor/i);
+      expect(text).not.toMatch(/gate `swift test` changed/);
+    }
+    repo.cleanup();
+  }, 30_000);
+
+  it("A4: an isolation probe that throws is not isolated — nothing on disk changes, even in a linked worktree", async () => {
+    const { ws, cleanup } = linkedWorktree({ "Package.resolved": "HEAD pins\n" });
+    fs.writeFileSync(path.join(ws, "Package.resolved"), "generator pins\n");
+    const run = gateRunner(() => fs.writeFileSync(path.join(ws, "Package.resolved"), "rewritten\n"));
+    const b = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({
+      runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: () => { throw new Error("probe failed"); },
+    }));
+    expect(fs.readFileSync(path.join(ws, "Package.resolved"), "utf8")).toBe("rewritten\n");
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "left", files: ["Package.resolved"] }]);
+    // Contrast: the real probe on the same linked worktree restores.
+    const again = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({
+      runCommandFn: gateRunner(() => fs.writeFileSync(path.join(ws, "Package.resolved"), "rewritten twice\n")), treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn,
+    }));
+    expect(again.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["Package.resolved"] }]);
+    expect(fs.readFileSync(path.join(ws, "Package.resolved"), "utf8")).toBe("rewritten\n");
+    cleanup();
+  }, 30_000);
+
+  it("A5: a restore that throws is recorded as restore-failed with its note, and its line claims no restore", async () => {
+    const repo = makePlainEvidenceRepo();
+    const run = gateRunner(() => {
+      fs.writeFileSync(path.join(repo.ws, "Package.resolved"), "rewritten\n");
+      fs.writeFileSync(path.join(repo.ws, "Other.swift"), "rewritten other\n");
+    });
+    const treeFn: EvidenceDeps["treeFn"] = {
+      ...realEvidenceTreeDeps,
+      restore: (dir, rel, state) => {
+        if (rel === "Package.resolved") throw new Error("disk says no");
+        realEvidenceTreeDeps.restore(dir, rel, state);
+      },
+    };
+    const b = await computeHarnessEvidence(makeCtx(), repo.ws, contract("swift test"), fixed({ runCommandFn: run, treeFn, isolatedFn: () => true }));
+    expect(b.gateDirtied).toEqual([
+      { command: "swift test", outcome: "restored", files: ["Other.swift"] },
+      { command: "swift test", outcome: "restore-failed", files: ["Package.resolved"] },
+    ]);
+    expect(b.notes!.some((n) => n.startsWith("could not restore Package.resolved"))).toBe(true);
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(repo.read("Package.resolved")).toBe("rewritten\n");
+    const lines = evidenceWarnings(b);
+    const failedLine = lines.find((l) => l.includes("Package.resolved"))!;
+    expect(failedLine).not.toMatch(/restored/i);
+    expect(failedLine).toMatch(/could NOT be put back/);
+    expect(lines.find((l) => l.includes("Other.swift"))).toMatch(/restored to their pre-gate bytes/);
+    repo.cleanup();
+  }, 30_000);
+
+  it("A8: a tracked executable swapped for a symlink to identical bytes is caught and restored as a regular 0755 file; the target is untouched", async () => {
+    const body = "#!/bin/sh\necho hi\n";
+    const { base, ws, cleanup } = linkedWorktree({ "run.sh": { exec: body }, "Other.swift": "x\n" });
+    const outside = path.join(base, "outside.sh");
+    fs.writeFileSync(outside, body);
+    const run = gateRunner(() => {
+      fs.rmSync(path.join(ws, "run.sh"));
+      fs.symlinkSync(outside, path.join(ws, "run.sh"));
+    });
+    const b = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["run.sh"] }]);
+    const s = st(ws, "run.sh");
+    expect(s.isSymbolicLink()).toBe(false);
+    expect(s.isFile()).toBe(true);
+    expect(s.mode & 0o100).toBe(0o100);
+    expect(fs.readFileSync(path.join(ws, "run.sh"), "utf8")).toBe(body);
+    expect(fs.readFileSync(outside, "utf8")).toBe(body);
+    expect(fs.lstatSync(outside).isFile()).toBe(true);
+    cleanup();
+  }, 30_000);
+
+  it("A9: a tracked symlink replaced by a same-bytes file, or retargeted to a same-bytes file, is caught and restored as the same link", async () => {
+    const { ws, cleanup } = linkedWorktree({ "a.txt": "same\n", "b.txt": "same\n", cfg: { link: "a.txt" } });
+    const cfg = path.join(ws, "cfg");
+    const asFile = gateRunner(() => {
+      fs.rmSync(cfg);
+      fs.writeFileSync(cfg, "same\n");
+    });
+    const b1 = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: asFile, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b1.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["cfg"] }]);
+    expect(fs.lstatSync(cfg).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(cfg)).toBe("a.txt");
+    const retarget = gateRunner(() => {
+      fs.rmSync(cfg);
+      fs.symlinkSync("b.txt", cfg);
+    });
+    const b2 = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: retarget, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b2.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["cfg"] }]);
+    expect(fs.readlinkSync(cfg)).toBe("a.txt");
+    expect(fs.readFileSync(path.join(ws, "b.txt"), "utf8")).toBe("same\n");
+    cleanup();
+  }, 30_000);
+
+  it("A10 (exec bit): a 0755 file recreated at 0644, and one only chmod'ed to 0644, are caught and get their exec bit back", async () => {
+    const { ws, cleanup } = linkedWorktree({ "x.sh": { exec: "x v1\n" }, "y.sh": { exec: "y v1\n" } });
+    const run = gateRunner(() => {
+      fs.rmSync(path.join(ws, "x.sh"));
+      fs.writeFileSync(path.join(ws, "x.sh"), "x rewritten\n", { mode: 0o644 });
+      fs.chmodSync(path.join(ws, "x.sh"), 0o644);
+      fs.chmodSync(path.join(ws, "y.sh"), 0o644);
+    });
+    const b = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["x.sh", "y.sh"] }]);
+    expect(fs.readFileSync(path.join(ws, "x.sh"), "utf8")).toBe("x v1\n");
+    expect(fs.readFileSync(path.join(ws, "y.sh"), "utf8")).toBe("y v1\n");
+    expect(st(ws, "x.sh").mode & 0o100).toBe(0o100);
+    expect(st(ws, "y.sh").mode & 0o100).toBe(0o100);
+    cleanup();
+  }, 30_000);
+
+  it("a tracked folder swapped for a symlink to a same-bytes copy outside is caught; the restore never writes through it", async () => {
+    const { base, ws, cleanup } = linkedWorktree({ "Other.swift": "x\n" });
+    fs.mkdirSync(path.join(ws, "lib"));
+    fs.writeFileSync(path.join(ws, "lib", "a.txt"), "a\n");
+    execFileSync("git", ["-C", ws, "add", "lib"], { stdio: "pipe" });
+    execFileSync("git", ["-C", ws, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "lib"], { stdio: "pipe" });
+    const outside = path.join(base, "outside");
+    const run = gateRunner(() => {
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "a.txt"), "a\n");
+      fs.rmSync(path.join(ws, "lib"), { recursive: true });
+      fs.symlinkSync(outside, path.join(ws, "lib"));
+    });
+    const b = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["lib/a.txt"] }]);
+    expect(fs.lstatSync(path.join(ws, "lib")).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(ws, "lib", "a.txt"), "utf8")).toBe("a\n");
+    expect(fs.readdirSync(outside)).toEqual(["a.txt"]);
+    cleanup();
+  }, 30_000);
+
+  it("A11: a clean tracked symlink, and one retargeted before the gates and left alone, are never reported", async () => {
+    const { ws, cleanup } = linkedWorktree({ "a.txt": "a\n", "b.txt": "b\n", clean: { link: "a.txt" }, moved: { link: "a.txt" }, "Package.resolved": "HEAD\n" });
+    fs.rmSync(path.join(ws, "moved"));
+    fs.symlinkSync("b.txt", path.join(ws, "moved"));
+    const run = gateRunner(() => fs.writeFileSync(path.join(ws, "Package.resolved"), "gate\n"));
+    const b = await computeHarnessEvidence(makeCtx(), ws, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: defaultEvidenceDeps.isolatedFn }));
+    expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["Package.resolved"] }]);
+    expect(fs.readlinkSync(path.join(ws, "moved"))).toBe("b.txt"); // the pre-gate retarget survives
+    expect(fs.readlinkSync(path.join(ws, "clean"))).toBe("a.txt");
+    cleanup();
+  }, 30_000);
+
+  describe("submodules", () => {
+    let fx: SubmoduleFixture;
+    beforeEach(() => {
+      fx = makeSubmoduleFixture();
+    });
+    afterEach(() => fx.cleanup());
+
+    it("A12: a moved submodule is named as left (never restored, even isolated); a file the same gate changed is restored in its own entry", async () => {
+      const sub = path.join(fx.superRepo, fx.subPath);
+      const run = gateRunner(() => {
+        fx.git(sub, ["checkout", "-q", fx.other]);
+        fs.writeFileSync(path.join(fx.superRepo, "app.txt"), "gate\n");
+      });
+      let spawns = 0;
+      const treeFn = evidenceTreeDeps({ git: (args) => (spawns++, execFileSync("git", args, { encoding: "utf8", env: isolatedGitEnv() })) });
+      const b = await computeHarnessEvidence(makeCtx(), fx.superRepo, contract("swift test"), fixed({ runCommandFn: run, treeFn, isolatedFn: () => true }));
+      expect(spawns).toBeGreaterThan(0); // the submodule probe really ran through the seam
+      expect(b.gateDirtied).toEqual([
+        { command: "swift test", outcome: "restored", files: ["app.txt"] },
+        { command: "swift test", outcome: "left", files: ["vendor/Lib (submodule)"] },
+      ]);
+      expect(fx.git(sub, ["rev-parse", "HEAD"])).toBe(fx.other);
+      expect(fs.readFileSync(path.join(fx.superRepo, "app.txt"), "utf8")).toBe("app\n");
+      const line = evidenceWarnings(b).find((l) => l.includes("vendor/Lib"))!;
+      expect(line).toMatch(/left as (it is|they are)/i);
+      expect(line).not.toMatch(/isolated/i);
+      expect(line).not.toMatch(/restor/i);
+      expect(line).not.toMatch(/gate `[^`]+` changed/);
+      // A gate that only adds an untracked file inside the submodule is reported too.
+      const add = gateRunner(() => fs.writeFileSync(path.join(sub, "new.txt"), "new\n"));
+      const b2 = await computeHarnessEvidence(makeCtx(), fx.superRepo, contract("swift test"), fixed({ runCommandFn: add, treeFn, isolatedFn: () => true }));
+      expect(b2.gateDirtied).toEqual([{ command: "swift test", outcome: "left", files: ["vendor/Lib (submodule)"] }]);
+      expect(fs.readFileSync(path.join(sub, "new.txt"), "utf8")).toBe("new\n");
+    }, 60_000);
+
+    it("A13: a submodule already dirty before the gates and not changed further is not reported", async () => {
+      const sub = path.join(fx.superRepo, fx.subPath);
+      fs.writeFileSync(path.join(sub, "lib.txt"), "wip\n");
+      fs.writeFileSync(path.join(sub, "untracked.txt"), "wip\n");
+      const run = gateRunner(() => fs.writeFileSync(path.join(fx.superRepo, "app.txt"), "gate\n"));
+      const b = await computeHarnessEvidence(makeCtx(), fx.superRepo, contract("swift test"), fixed({ runCommandFn: run, treeFn: realEvidenceTreeDeps, isolatedFn: () => true }));
+      expect(b.gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["app.txt"] }]);
+      expect(fs.readFileSync(path.join(sub, "lib.txt"), "utf8")).toBe("wip\n");
+    }, 60_000);
+  });
+
+  it("A14: a repo without submodules spawns no submodule git", async () => {
+    const repo = makePlainEvidenceRepo();
+    let spawns = 0;
+    const treeFn = evidenceTreeDeps({ git: (args) => (spawns++, execFileSync("git", args, { encoding: "utf8" })) });
+    let n = 0;
+    const run = gateRunner(() => fs.writeFileSync(path.join(repo.ws, "Package.resolved"), `rewritten ${++n}\n`));
+    for (const isolatedFn of [() => false, () => true]) {
+      const b = await computeHarnessEvidence(makeCtx(), repo.ws, contract("swift test"), fixed({ runCommandFn: run, treeFn, isolatedFn }));
+      expect(b.gateDirtied).toHaveLength(1);
+    }
+    expect(spawns).toBe(0);
+    repo.cleanup();
+  }, 30_000);
 });

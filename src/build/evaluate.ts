@@ -355,8 +355,9 @@ export async function evaluateItem(args: {
 
   // Harness evidence (`evidence` mode, or the seam — never `inspect`): run the gates (a failing one
   // once more) before the integrity snapshot and the session, so their caches/writes are part of the
-  // snapshot baseline and never attributed to the evaluator. Tracked files a gate rewrote are restored
-  // inside the bundle step, so the baseline below is taken AFTER that restore.
+  // snapshot baseline and never attributed to the evaluator. Tracked files changed while a gate ran are
+  // put back inside the bundle step only in an isolated linked worktree (in place they are left as
+  // they are); either way the baseline below is taken AFTER the bundle.
   const evidence = !inspect && (mode === "evidence" || args.harnessEvidence)
     ? await prepareHarnessEvidence(
         ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps,

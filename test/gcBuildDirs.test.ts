@@ -11,6 +11,14 @@ import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
+import {
+  BUILD_DIR_GIT_MAX_BUFFER,
+  BUILD_DIR_NAMES,
+  gitTrackedFiles,
+  listBuildDirs,
+  type BuildDirListing,
+  type TrackedFilesBound,
+} from "../src/build/buildDirs.ts";
 
 // A real temp git repo with two registered unit worktrees (u1, u2) and every decoy the listing must
 // ignore: an unregistered sibling, a `sparra build` run worktree, a registry entry git does not list,
@@ -161,5 +169,83 @@ describe("sparra gc — build folders in registered unit worktrees", () => {
     t = 0;
     const text = captureText(() => cmdGc(defaultConfig(), { unitWorktrees: registry }, { ...noScratch, buildDirs: { now: () => t++, budgetMs: 12 } }));
     expect(text).toMatch(/PARTIAL/);
+  });
+});
+
+// rr-fix: a matched folder that holds a tracked file is SOURCE (this repo's own `src/build`), never
+// build output. Its own repo: `src` (tracked src/build/x.ts, untracked node_modules, dist and
+// src/build/node_modules, tracked dist-src/y.ts) and `all6` (an untracked folder per BUILD_DIR_NAMES).
+describe("sparra gc — tracked source folders named like build output", () => {
+  let base: string;
+  let reg: Record<string, { dir: string; branch: string; src: string }>;
+  const wt = (name: string) => path.join(base, `repo-unit-${name}`);
+
+  beforeAll(() => {
+    base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-gcsrc-")));
+    const main = path.join(base, "repo");
+    fs.mkdirSync(main);
+    git(main, "init", "-q");
+    fs.mkdirSync(path.join(main, "src", "build"), { recursive: true });
+    fs.mkdirSync(path.join(main, "dist-src"));
+    fs.writeFileSync(path.join(main, "src", "build", "x.ts"), "export {};\n");
+    fs.writeFileSync(path.join(main, "dist-src", "y.ts"), "export {};\n");
+    git(main, "add", ".");
+    git(main, "commit", "-q", "-m", "init");
+    for (const u of ["src", "all6"]) git(main, "worktree", "add", "-q", "-b", `sparra/${u}`, wt(u));
+    blob(path.join(wt("src"), "node_modules", "a.bin"), 2048);
+    blob(path.join(wt("src"), "dist", "b.bin"), 1024);
+    blob(path.join(wt("src"), "src", "build", "node_modules", "c.bin"), 4096);
+    for (const name of BUILD_DIR_NAMES) blob(path.join(wt("all6"), name, "o.bin"), 512);
+    reg = Object.fromEntries(["src", "all6"].map((u) => [u, { dir: wt(u), branch: `sparra/${u}`, src: main }]));
+  }, 60_000);
+
+  afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const relsOf = (l: BuildDirListing, name: string) => l.rows.filter((r) => r.worktree === name).map((r) => r.rel).sort();
+
+  it("A15: a tracked src/build is skipped and not searched; untracked node_modules and dist are listed (dist-src is no prefix match)", () => {
+    expect(relsOf(listBuildDirs({ src: reg.src! }), "src")).toEqual(["dist", "node_modules"]);
+    // Through cmdGc too.
+    const r = cmdGc(defaultConfig(), { json: true, unitWorktrees: { src: reg.src! } }, { ...noScratch, out: () => {} });
+    expect(r.buildDirs.map((d) => d.rel).sort()).toEqual(["dist", "node_modules"]);
+  });
+
+  it("A16: one tracked-files call per worktree; with no tracked file inside, all six names are listed", () => {
+    const calls: string[] = [];
+    const l = listBuildDirs(reg, { deps: { trackedFiles: (dir) => (calls.push(dir), []) } });
+    expect(calls.sort()).toEqual([wt("all6"), wt("src")].sort());
+    // The seam is the only source of truth: told nothing is tracked, even the real src/build is listed.
+    expect(relsOf(l, "all6")).toEqual([...BUILD_DIR_NAMES, "src/build"].sort());
+    // Contrast: the real git call says src/build is tracked source.
+    expect(relsOf(listBuildDirs({ all6: reg.all6! }), "all6")).toEqual([...BUILD_DIR_NAMES].sort());
+  });
+
+  it("A16: when git can't answer, build/dist/target are skipped and node_modules/.build/DerivedData kept", () => {
+    const calls: string[] = [];
+    const l = listBuildDirs(reg, {
+      deps: {
+        trackedFiles: (dir) => {
+          calls.push(dir);
+          throw new Error("git failed");
+        },
+      },
+    });
+    expect(calls).toHaveLength(2);
+    expect(relsOf(l, "all6")).toEqual([".build", "DerivedData", "node_modules"]);
+    expect(relsOf(l, "src")).toEqual(["node_modules"]);
+  });
+
+  it("A16: the git call is bounded by the remaining budget and a capped buffer; hitting the bound is a failure", () => {
+    const bounds: TrackedFilesBound[] = [];
+    listBuildDirs({ all6: reg.all6! }, { deps: { budgetMs: 4_000, trackedFiles: (dir, b) => (bounds.push(b), gitTrackedFiles(dir, b)) } });
+    expect(bounds).toHaveLength(1);
+    expect(bounds[0]!.timeoutMs).toBeGreaterThan(0);
+    expect(bounds[0]!.timeoutMs).toBeLessThanOrEqual(4_000);
+    expect(bounds[0]!.maxBuffer).toBe(BUILD_DIR_GIT_MAX_BUFFER);
+    // The real call over its output cap throws, and the listing treats that as git failing.
+    expect(() => gitTrackedFiles(wt("src"), { timeoutMs: 10_000, maxBuffer: 1 })).toThrow();
+    const capped = listBuildDirs({ all6: reg.all6! }, { deps: { trackedFiles: (dir, b) => gitTrackedFiles(dir, { ...b, maxBuffer: 1 }) } });
+    expect(relsOf(capped, "all6")).toEqual([".build", "DerivedData", "node_modules"]);
+    expect(gitTrackedFiles(wt("src"), { timeoutMs: 10_000, maxBuffer: BUILD_DIR_GIT_MAX_BUFFER }).sort()).toEqual(["dist-src/y.ts", "src/build/x.ts"]);
   });
 });

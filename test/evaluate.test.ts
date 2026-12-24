@@ -20,7 +20,7 @@ import type { WorkItem } from "../src/build/types.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
 import { realIntegrityDeps } from "../src/build/integrity.ts";
-import { evidenceRunner, makeEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
+import { evidenceRunner, makeEvidenceRepo, makePlainEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
 
 async function makeCtx(): Promise<{ ctx: Ctx; dir: string }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-eval-"));
@@ -2292,8 +2292,46 @@ describe("rr-evidence — evaluateItem", () => {
     const md = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
     expect(md).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
     expect(rec.calls[0]!.prompt).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
-    expect(JSON.parse(fs.readFileSync(out.evidencePath!, "utf8")).gateDirtied).toEqual([{ command: "swift test", files: ["Package.resolved"] }]);
+    expect(JSON.parse(fs.readFileSync(out.evidencePath!, "utf8")).gateDirtied).toEqual([{ command: "swift test", outcome: "restored", files: ["Package.resolved"] }]);
     // A11: the judge's own write to a tracked file is still a violation.
+    const judged = await evalOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
+    expect(judged.verdict.verdict).toBe("fail");
+    expect(judged.verdict.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);
+    repo.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 60_000);
+
+  it("rr-fix A6: in place (a plain repo, guard armed) the gate-changed file is left as it is and named so; only the judge's own write is a violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x"; // arms the guard — and is never read as isolation
+    ctx.config.exercise.sandbox = "workspace-write";
+    const repo = makePlainEvidenceRepo();
+    const contract = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+    let atSession = "";
+    const rec = recorder(passJson());
+    const evalOnce = (onSession: () => void) =>
+      evaluateItem({
+        ctx, item: ITEM, contractText: contract, workspaceDir: repo.ws, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+        runSessionFn: async (p) => {
+          onSession();
+          return rec.fn(p);
+        },
+        integrityDeps: realIntegrityDeps(), evaluatorMode: "evidence", harnessEvidenceDeps: evidenceRunner({}, repo.ws).deps,
+      });
+    const out = await evalOnce(() => (atSession = repo.read("Package.resolved")));
+    expect(atSession).toBe("rewritten by swift test\n"); // left as the gate wrote it
+    expect(repo.read("Package.resolved")).toBe("rewritten by swift test\n");
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(out.verdict.verdict).toBe("pass");
+    expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(false); // baseline taken after the gates
+    const md = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
+    for (const text of [md, rec.calls[0]!.prompt]) {
+      const lines = text.split("\n").filter((l) => l.includes("Package.resolved"));
+      expect(lines.some((l) => /left as they are/.test(l))).toBe(true);
+      for (const l of lines) expect(l).not.toMatch(/restor/i);
+    }
+    expect(JSON.parse(fs.readFileSync(out.evidencePath!, "utf8")).gateDirtied[0].outcome).toBe("left");
+    // Contrast: the judge's own write is still caught by the armed guard.
     const judged = await evalOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
     expect(judged.verdict.verdict).toBe("fail");
     expect(judged.verdict.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);

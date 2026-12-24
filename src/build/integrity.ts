@@ -263,9 +263,10 @@ function cleanAtPin(before: SubmoduleState, now: SubmoduleState): boolean {
  * neither is a submodule that was uninitialized + empty at snapshot and is now initialized at its
  * pinned commit and clean (or still empty) — the judge, or a build it ran, just checked it out.
  * Everything else is: an initialized submodule moved back to its pin over a different snapshot state
- * still changed the artifact under grade (or destroyed a generator's WIP).
+ * still changed the artifact under grade (or destroyed a generator's WIP). Also the evidence-gate
+ * tree watcher's change test for submodules (`src/build/evidence.ts`).
  */
-function submoduleChange(before: SubmoduleState, now: SubmoduleState): string | null {
+export function submoduleChange(before: SubmoduleState, now: SubmoduleState): string | null {
   if (sameSubmoduleState(before, now)) return null;
   const wasEmpty = before.head === null && before.folder !== "replaced" && !before.dirty.length;
   const stillEmpty = now.pin === before.pin && now.folder === "dir" && now.head === null && !now.dirty.length;
