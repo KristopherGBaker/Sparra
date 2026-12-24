@@ -232,7 +232,8 @@ export interface AgentResult {
    *  stopped the session" when nobody did — this count is the ground truth. */
   permissionDenials?: number;
   /** WHICH calls were refused (Claude: the result's `permission_denials`): tool name + the first
-   *  100 chars of its command / target, the first 10 in stream order. Absent when none were. */
+   *  100 chars of its command / target, in stream order: all of them up to 10, else the first 5 and
+   *  the last 5 around a `{ tool: "…", input: "<N> refusals omitted" }` gap marker. Absent when none were. */
   permissionDenied?: PermissionDenied[];
   /** The same refused calls with each input UNTRUNCATED (bounded at 4 KiB) — for the runner, which
    *  holdout-redacts BEFORE cutting to 100 chars so a holdout line split by the cut can't escape.

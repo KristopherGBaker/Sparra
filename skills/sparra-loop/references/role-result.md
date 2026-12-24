@@ -36,7 +36,11 @@ idleTimeout: object? # { minutes, lastActivity?, lastCommand? } — idle watchdo
 hitBudget: boolean?
 budgetExceeded: boolean? # THIS run's own spend reached the cap (telemetry)
 hitMaxTurns: boolean?
-endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials?, permissionDenied?: [{ tool, input }] } — the refused calls named (first 10, input ≤100 chars, holdout-redacted)
+endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenials?, permissionDenied?: [{ tool, input }] } — the refused calls named (all up to 10, else the first 5, a { tool: "…", input: "<N> refusals omitted" } gap marker and the last 5; input ≤100 chars, holdout-redacted)
+configPath: string?  # every result: absolute path of the .sparra/config.yaml that applied, or "defaults"
+workspaceConfigPath: string? # workspace is in ANOTHER git repo whose own .sparra/config.yaml was NOT applied (errors says so)
+priorCritiqueHint: object? # contract-evaluator in a loop given no priorCritiquePaths: { priorCritiquePaths, note } — the ledger's critiques for the unit, to pass next round
+verifyAllowRefused: object[]? # self-verifying generator: [{ command, reason }] contract verify lines NOT auto-approved (program not in build.verifyCommands, or unsafe); the parent summary has verifyAllowRefusedCount
 verifyLint: object[]? # contract-generator / contract-evaluator: [{ command, reason }] verify lines the harness executor would refuse (≤20); on a contract-evaluator it DOWNGRADES an agreement to contractStatus "rejected"
 emptyCompletion: boolean?
 noProgress: boolean?

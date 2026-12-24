@@ -148,6 +148,34 @@ describe("/role — holdout wall", () => {
   });
 });
 
+describe("/role — rr-inputs extraInputs / existingTestCommand", () => {
+  it("maps both to CLI flags (never dropped), each extra input path-guarded", async () => {
+    const root = tmpRoot();
+    const runRole = vi.fn(async (_spec: RunRoleSpec) => CANARY);
+    const routes = createRoleRoutes({ lock: new TargetLock(), runRole });
+    const extra = join(root, "notes.md");
+    const res = await getHandler(routes, "POST", "/role")(
+      makeCtx(baseConfig([root]), new JobStore(), { workspace: root, kind: "evaluator", extraInputs: [extra], existingTestCommand: "npm test" }),
+    );
+    expect(res.status).toBe(200);
+    const args = runRole.mock.calls[0]![0].args;
+    expect(args.slice(args.indexOf("--extra-input"), args.indexOf("--extra-input") + 2)).toEqual(["--extra-input", extra]);
+    expect(args.slice(args.indexOf("--existing-test-command"), args.indexOf("--existing-test-command") + 2)).toEqual(["--existing-test-command", "npm test"]);
+  });
+
+  it("an extraInputs entry outside the allowlist → the path-guard refusal, no role run", async () => {
+    const root = tmpRoot();
+    const runRole = vi.fn(async () => CANARY);
+    const routes = createRoleRoutes({ lock: new TargetLock(), runRole });
+    await expect(
+      getHandler(routes, "POST", "/role")(
+        makeCtx(baseConfig([root]), new JobStore(), { workspace: root, kind: "generator", brief: "b", extraInputs: ["/etc/evil/notes.md"] }),
+      ),
+    ).rejects.toBeInstanceOf(PathGuardError);
+    expect(runRole).not.toHaveBeenCalled();
+  });
+});
+
 describe("/role — path guard before the core runner", () => {
   it("rejects an out-of-allowlist path and NEVER invokes runRole", async () => {
     const root = tmpRoot();

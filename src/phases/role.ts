@@ -1,6 +1,6 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
 import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
-import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, validateExistingTestCommand, validateRoleInputs, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
@@ -76,6 +76,14 @@ async function runRoleCommand(
     return;
   }
   const kind = req.roleKind;
+  try {
+    // Extra inputs + the unreadable-.sparra-mention scan read files, so they run here, before the probe.
+    await validateRoleInputs(req);
+  } catch (e) {
+    err((e as Error).message);
+    process.exitCode = 1;
+    return;
+  }
   await autoProbe(ctx);
 
   info(`role=${kind} backend=${req.backend ?? ctx.config.roles[specKey(kind)]?.backend ?? "claude"} workspace=${req.workspace ?? ctx.root}`);
@@ -106,6 +114,12 @@ async function runRoleCommand(
   if (res.reviewPath) detail(`review persisted: ${res.reviewPath}`);
   if (res.generatorReportPath) detail(`generator report persisted: ${res.generatorReportPath}`);
   if (res.reportPathSource) detail(`generator report source: ${res.reportPathSource}`);
+  if (res.configPath) detail(`config: ${res.configPath}`);
+  if (res.workspaceConfigPath) warn(`workspace config NOT applied: ${res.workspaceConfigPath}`);
+  if (res.priorCritiqueHint)
+    detail(`priorCritiqueHint: ${res.priorCritiqueHint.note} ${res.priorCritiqueHint.priorCritiquePaths.map((p) => `--prior-critique ${p}`).join(" ")}`);
+  if (res.verifyAllowRefused?.length)
+    warn(`verifyAllowRefused: ${res.verifyAllowRefused.map((r) => `\`${r.command}\` (${r.reason})`).join("; ")}`);
   if (res.errors.length) warn(`errors: ${res.errors.join("; ")}`);
   // Not-a-fail signals — the same names/meanings as the MCP payload, so a scripted conductor
   // reading CLI output gets the identical resume-or-accept guidance.
@@ -196,7 +210,28 @@ export function validateRoleRunFlags(
   validateEvaluatorMode(req);
   validateLoopRef(req.loop);
   validateAddendum(req);
+  // `--existing-test-command` is evaluator-only (the `eval` alias included), and its value must pass
+  // the contract-verify-line rule. `""` is a real override (run no existing suite).
+  validateExistingTestCommand(req);
   return req;
+}
+
+/** `--extra-input <path>` (repeatable) → `extraInputs`, given order; absent → undefined. A bare
+ *  `--extra-input` (no value) THROWS — a silently dropped input is the failure this flag exists for. */
+export function extraInputsFromFlag(flag: string | boolean | string[] | undefined): string[] | undefined {
+  if (flag === undefined) return undefined;
+  const values = Array.isArray(flag) ? flag : [flag];
+  if (values.some((v) => typeof v !== "string" || !v)) throw new Error("--extra-input needs a file path: --extra-input <path> (repeatable)");
+  return values as string[];
+}
+
+/** `--existing-test-command <cmd>` → the override; `""` is kept. A bare flag (no value) THROWS. */
+export function existingTestCommandFromFlag(flag: string | boolean | string[] | undefined): string | undefined {
+  if (flag === undefined) return undefined;
+  if (typeof flag !== "string") {
+    throw new Error('--existing-test-command needs one value: --existing-test-command "<cmd>" (or "" to run no existing suite)');
+  }
+  return flag;
 }
 
 /** `--loop <id> --loop-unit <id>` → `loop: { id, unit }`, or undefined when neither is given. THROWS
@@ -239,6 +274,8 @@ export function roleRequestFromFlags(
   brief: { briefText?: string; briefPath?: string }
 ): RoleRunRequest {
   const loop = loopFromFlags(flags);
+  const extraInputs = extraInputsFromFlag(flags["extra-input"]);
+  const existingTestCommand = existingTestCommandFromFlag(flags["existing-test-command"]);
   return {
     ctx,
     roleKind: kind,
@@ -305,6 +342,10 @@ export function roleRequestFromFlags(
     ...(flags["evaluator-mode"] !== undefined
       ? { evaluatorMode: parseEvaluatorMode(flags["evaluator-mode"], "--evaluator-mode") }
       : {}),
+    // `--extra-input <path>` (repeatable, any role): text files the runner inlines as reference data.
+    ...(extraInputs ? { extraInputs } : {}),
+    // `--existing-test-command <cmd>` (evaluator only): this run's existing-suite command; "" = none.
+    ...(existingTestCommand !== undefined ? { existingTestCommand } : {}),
   };
 }
 

@@ -106,8 +106,16 @@ completion failure. A recovered report appears in `resultText` while `errors` re
 by the harness executor. Fix those lines and re-run the contract-evaluator; don't override it.
 
 **Refused commands.** `endReason.permissionDenied` names each refused call (`tool`, first 100 chars
-of `input`). A harmless probe can be ignored; a refused gate (`swift test`, `git commit`) means the
-claim is unverified — re-run with `allowVerify` / a unit worktree, or run the gate yourself.
+of `input`; past 10 refusals the first 5 and the last 5 around a `"<N> refusals omitted"` marker). A
+harmless probe can be ignored; a refused gate (`swift test`, `git commit`) means the
+claim is unverified — re-run with `allowVerify` / a unit worktree, or run the gate yourself. A
+contract gate listed in `verifyAllowRefused` was not auto-approved because its program isn't in
+`build.verifyCommands`: add it there, or run that gate yourself.
+
+**Refused before launch: "exists under .sparra/ but this role cannot read it".** The brief, contract or
+addendum names a `.sparra/` file the role's read wall would deny. Pass it with `--extra-input <path>`
+(MCP `extraInputs`) — or, for a prior critique, `priorCritiquePaths` — or drop the mention. A
+`priorCritiqueHint` on a contract-evaluator result lists the ledger critiques to pass next round.
 
 For MCP resume, pass `resumeSessionId` and `resumeBackend` from the prior result. For CLI resume,
 pass `--resume-session <id>` and `--resume-backend <backend>`. Session IDs are backend-specific.

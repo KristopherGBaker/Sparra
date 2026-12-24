@@ -210,7 +210,8 @@ export interface RunRolePayload {
   budgetExceeded?: boolean;
   /** How the session ended per the backend: terminal/stop reason, refusal, the permission-denial
    *  count (`permissionDenials`) and WHICH calls were refused (`permissionDenied: [{ tool, input }]`,
-   *  first 10, input ≤100 chars, holdout-redacted). */
+   *  all up to 10, else the first 5 + a `"<N> refusals omitted"` gap marker + the last 5; input ≤100
+   *  chars, holdout-redacted). */
   endReason?: RoleRunResult["endReason"];
   hitMaxTurns?: boolean;
   emptyCompletion?: boolean;
@@ -224,6 +225,20 @@ export interface RunRolePayload {
    *  `.sparra` reference is preserved and NOT counted). Present (>0) only when a substitution
    *  occurred; absent for an in-place run or a brief with no `.sparra` prose. Holdout-safe (a count). */
   remapCount?: number;
+  /** Every result: the absolute path of the `.sparra/config.yaml` that applied, or `"defaults"`.
+   *  Holdout-safe (a path). */
+  configPath?: string;
+  /** `workspace` is in a DIFFERENT git repo with its own `.sparra/config.yaml`, which was NOT applied
+   *  (`errors` says so). Holdout-safe (a path). */
+  workspaceConfigPath?: string;
+  /** contract-evaluator in a loop given no `priorCritiquePaths` while the ledger holds critiques for
+   *  the unit: `{ priorCritiquePaths, note }` — absolute paths in ledger order + one fixed note. */
+  priorCritiqueHint?: RoleRunResult["priorCritiqueHint"];
+  /** Self-verifying writer: the contract verify lines NOT admitted to the allow-hook, with why. Full
+   *  envelope only — the parent summary carries {@link verifyAllowRefusedCount}. */
+  verifyAllowRefused?: RoleRunResult["verifyAllowRefused"];
+  /** How many contract verify lines were refused the writer's allow-hook (set when > 0). A count. */
+  verifyAllowRefusedCount?: number;
   /** `contract-evaluator` role only: true when the judge AGREED — including a caveated agreement,
    *  which is agreement with requirements attached, not a rejection. False when it did not agree;
    *  absent for every other role. Lets a conductor detect agreement from a structured field instead

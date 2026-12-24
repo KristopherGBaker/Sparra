@@ -152,7 +152,13 @@ export function calibrationText(ctx: Ctx): string {
 Read them with the Read tool before scoring originality/craft.`;
 }
 
-export function existingTestsText(ctx: Ctx): string {
+/** The judge's EXISTING TEST SUITE line. `override` is the evaluator's per-run `existingTestCommand`:
+ *  a non-empty one is named whatever the store mode, `""` drops the block; absent → the config. */
+export function existingTestsText(ctx: Ctx, override?: string): string {
+  if (override !== undefined) {
+    const cmd = override.trim();
+    return cmd ? `EXISTING TEST SUITE: also run the repo's own tests (\`${cmd}\`) and treat ANY new failure as a HARD FAIL, regardless of the rubric score.` : "";
+  }
   if (ctx.store.data.mode !== "existing" || !ctx.config.exercise.runExistingTests) return "";
   const cmd = ctx.config.exercise.existingTestCommand;
   return `EXISTING TEST SUITE: also run the repo's own tests${cmd ? ` (\`${cmd}\`)` : " (detect the command from CODEBASE_MAP.md)"} and treat ANY new failure as a HARD FAIL, regardless of the rubric score.`;

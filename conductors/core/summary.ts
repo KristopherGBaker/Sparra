@@ -64,6 +64,11 @@ export const PARENT_SAFE_FIELDS = [
   "verifyGateWarning",
   "wipGapWarning",
   "remapCount",
+  // rr-inputs: paths, a count and one fixed note. `verifyAllowRefused` (command text) stays out.
+  "configPath",
+  "workspaceConfigPath",
+  "priorCritiqueHint",
+  "verifyAllowRefusedCount",
   "contractAgreed",
   "contractStatus",
   "caveats",
