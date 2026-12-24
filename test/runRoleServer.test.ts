@@ -128,6 +128,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       verifyLint: true, contractAgreement: true, idleTimeout: true,
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
       configPath: true, workspaceConfigPath: true, priorCritiqueHint: true, verifyAllowRefused: true,
+      scratchHome: true, guardedPathChanges: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -156,6 +157,8 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       configPath: "/p/.sparra/config.yaml", workspaceConfigPath: "/q/.sparra/config.yaml",
       priorCritiqueHint: { priorCritiquePaths: ["/p/.sparra/critiques/c1.critique.md"], note: "n" },
       verifyAllowRefused: [{ command: "cargo test", reason: "program not configured" }],
+      scratchHome: { session: "isolated", gates: "isolated", backend: "codex" },
+      guardedPathChanges: [{ path: "/home/u/.claude", change: "entries-changed", paths: ["/home/u/.claude/skills/x"] }],
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -166,6 +169,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
       "reportMissing", "awaitingUser", "contractMarkerWarning", "resumeHint",
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
+      "scratchHome", "guardedPathChanges",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
@@ -173,7 +177,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "gatesObserved", "evaluatorMode",
-      "reportPathSource", "awaitingUser", "resumeHint",
+      "reportPathSource", "awaitingUser", "resumeHint", "scratchHome", "guardedPathChanges",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -834,6 +838,28 @@ describe("run_role evaluatorMode — validated before the probe, forwarded, and 
     expect(h.autoProbeFn).not.toHaveBeenCalled();
     expect(h.runRoleFn).not.toHaveBeenCalled();
     fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  for (const args of [{ scratchHome: true }, { scratchHome: false }, { guardPaths: ["/x"] }]) {
+    it(`run_role refuses ${JSON.stringify(args)} on a non-evaluator before the probe or the runner`, async () => {
+      const h = harness();
+      const res = await handleRunRole(h.dir, { roleKind: "generator", brief: "b", ...args }, undefined, h.deps);
+      expect(res.isError).toBe(true);
+      expect(res.content[0]!.text).toMatch("guardPaths" in args ? /guardPaths is evaluator-only/ : /scratchHome is evaluator-only/);
+      expect(h.autoProbeFn).not.toHaveBeenCalled();
+      expect(h.runRoleFn).not.toHaveBeenCalled();
+      fs.rmSync(h.dir, { recursive: true, force: true });
+    });
+  }
+
+  it("toRunRoleRequest forwards scratchHome and guardPaths (and omits them when absent)", () => {
+    const ctx = { root: "/proj" } as unknown as Ctx;
+    const req = toRunRoleRequest(ctx, { roleKind: "evaluator", scratchHome: false, guardPaths: ["~/.claude/skills", "/tmp/x"] });
+    expect(req.scratchHome).toBe(false);
+    expect(req.guardPaths).toEqual(["~/.claude/skills", "/tmp/x"]);
+    const bare = toRunRoleRequest(ctx, { roleKind: "evaluator" });
+    expect("scratchHome" in bare).toBe(false);
+    expect("guardPaths" in bare).toBe(false);
   });
 
   it("an evaluator's mode reaches runRole and comes back on the payload", async () => {

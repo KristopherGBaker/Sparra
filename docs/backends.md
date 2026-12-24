@@ -263,6 +263,31 @@ reuses the dependencies the provisioning-time **SwiftPM prewarm** resolved (see
 sandbox's write scope over the tracked source (the integrity guard still governs that). The read-only
 proposer roles (reviewer, contract-generator) keep the plain merged `build.env`.
 
+### `scratchHome`: what each backend can isolate (`evaluator.scratchHome`)
+
+With `scratchHome` on, `HOME`, `CFFIXED_USER_HOME` (macOS), `CLAUDE_CONFIG_DIR` and
+`XDG_{CONFIG,DATA,CACHE,STATE}_HOME` point at an empty `tmp/home` in the evaluator's `sprj-*` scratch.
+Every command the RUNNER spawns always gets it (evidence gates, failing-gate reruns, the exercise tool's
+`run_command`). Whether the judge's own session gets it depends on the backend, recorded per attempt as
+`scratchHome: { session, gates: "isolated", backend, note }` in the envelope (a fallback reports the
+attempt that ran). No credential is ever copied into the scratch.
+
+- **Codex → `isolated`.** The Codex SDK replaces the CLI's env with the one Sparra passes, so the session
+  gets the scratch keys too. `CODEX_HOME` is pinned to the real Codex home (an existing value is kept,
+  else `<real HOME>/.codex`): with `HOME` and `CFFIXED_USER_HOME` moved, `codex login status` is signed
+  in with `CODEX_HOME` set and "Not logged in" without it.
+- **Claude → `gates-only`.** The Claude CLI may sign in through the real home (the macOS Keychain lookup
+  and its `CLAUDE_CONFIG_DIR`), so the session env is left alone and the judge's own Bash sees the real
+  home. Sparra does not rewrite Bash commands to fake it (that would sit in front of the command guards).
+  `errors` carries "only the commands Sparra runs were isolated".
+- **agy → `gates-only`**, for the same reason and with the same `errors` line. Any other backend is
+  treated as `gates-only` too.
+
+For the two `gates-only` backends, add `guardPaths` (e.g. `~/.claude/skills`): it reports a write the
+scratch home could not prevent. On macOS, `HOME` alone does not move Foundation's home lookup — see
+docs/ios.md. Not covered on any backend: `getpwuid` lookups, the Keychain, simulators/CoreSimulator, and
+anything written through an absolute path.
+
 ### Known sandbox-capability matrix (surfaced to the judge)
 The scratch layer fixes **path writability**, but it does **not** lift the sandbox's seatbelt
 **policy**. The Codex judge sandbox denies **`listen(2)` on a Unix-domain socket** even inside a

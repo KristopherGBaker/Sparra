@@ -66,6 +66,9 @@ interface OwnedScratch {
   keep: boolean;
   /** False after a release deleted it; `ensureScratch` flips it back. */
   present: boolean;
+  /** Sub-directories beyond `SCRATCH_SUBDIRS` this scratch carries (the scratch home, when asked
+   *  for) — re-created with the rest by `ensureScratch`, so a retry gets them back too. */
+  extraSubdirs: readonly string[];
 }
 
 /** Every scratch THIS process created. Only these are ever released or removed at exit. */
@@ -76,12 +79,12 @@ function writeOwner(dir: string): void {
   fs.writeFileSync(path.join(dir, SCRATCH_OWNER_FILE), JSON.stringify(owner) + "\n");
 }
 
-function materialize(dir: string): void {
+function materialize(dir: string, extraSubdirs: readonly string[] = []): void {
   // The root is private to this user (0700, chmod'd so a permissive umask can't widen it): the temp
   // dir is shared, and the sweep only ever deletes dirs owned by the current uid.
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
-  for (const sub of SCRATCH_SUBDIRS) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  for (const sub of [...SCRATCH_SUBDIRS, ...extraSubdirs]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
   writeOwner(dir);
 }
 
@@ -90,10 +93,14 @@ function materialize(dir: string): void {
  * Kept SHORT (`sprj-<8hex>`): tsx builds its Unix-domain IPC socket UNDER `TMPDIR`, and socket paths
  * cap at ~104 chars.
  */
-export function createScratch(baseDir: string = os.tmpdir(), opts: { keep?: boolean } = {}): string {
+export function createScratch(
+  baseDir: string = os.tmpdir(),
+  opts: { keep?: boolean; extraSubdirs?: readonly string[] } = {}
+): string {
   const dir = path.join(baseDir, `${SCRATCH_PREFIX}${randomUUID().slice(0, 8)}`);
-  materialize(dir);
-  owned.set(dir, { keep: !!opts.keep || keepScratchFromEnv(), present: true });
+  const extraSubdirs = opts.extraSubdirs ?? [];
+  materialize(dir, extraSubdirs);
+  owned.set(dir, { keep: !!opts.keep || keepScratchFromEnv(), present: true, extraSubdirs });
   installScratchExitCleanup();
   return dir;
 }
@@ -107,7 +114,7 @@ export function isOwnedScratch(dir: string | undefined): dir is string {
 export function ensureScratch(dir: string): void {
   const rec = owned.get(dir);
   if (!rec) return;
-  if (!rec.present || !fs.existsSync(path.join(dir, SCRATCH_OWNER_FILE))) materialize(dir);
+  if (!rec.present || !fs.existsSync(path.join(dir, SCRATCH_OWNER_FILE))) materialize(dir, rec.extraSubdirs);
   rec.present = true;
 }
 
@@ -450,14 +457,68 @@ export function freeBytesAt(p: string): number | undefined {
   }
 }
 
+/** One large build-output folder inside a registered unit worktree, as a disk message names it (the
+ *  full listing is `src/build/buildDirs.ts`; only the fields the message needs live here). */
+export interface DiskHintBuildDir {
+  /** The unit worktree's registry name. */
+  worktree: string;
+  /** The folder's path relative to that worktree (`node_modules`, `pkg/.build`). */
+  rel: string;
+  sizeBytes: number;
+}
+
+/** What a low-disk message can point at. Measured ONLY when the check is not `ok`, so a healthy
+ *  launch measures nothing. Absent → no folder is named and gc is not mentioned. */
+export interface DiskHintScans {
+  /** The biggest build folders in this repo's unit worktrees, biggest first. */
+  buildDirs?: () => DiskHintBuildDir[];
+  /** Bytes `sparra gc --yes` would reclaim (orphaned role scratch). */
+  orphanBytes?: () => number;
+}
+
+/** How many build folders a low-disk message names. */
+export const DISK_HINT_MAX_BUILD_DIRS = 3;
+
+/**
+ * The "what to free" part of a low-disk message. Why: the old text always suggested
+ * `sparra gc --yes`, which once had 0 KB to reclaim while the loop's own unit worktrees held tens of
+ * GB of build output. So gc is named only when it has something to delete, and the biggest build
+ * folders are named with the command that removes their worktree. A scan that throws names nothing.
+ */
+function diskHint(scans: DiskHintScans): string {
+  const attempt = <T>(fn: (() => T) | undefined, fallback: T): T => {
+    try {
+      return fn ? fn() : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const parts: string[] = [];
+  const orphan = attempt(scans.orphanBytes, 0);
+  if (orphan > 0) parts.push(`\`sparra gc --yes\` would reclaim ${formatBytes(orphan)} of orphaned role scratch.`);
+  const dirs = attempt(scans.buildDirs, []).slice(0, DISK_HINT_MAX_BUILD_DIRS);
+  if (dirs.length) {
+    const named = dirs.map((d) => `${formatBytes(d.sizeBytes)} ${d.worktree}/${d.rel}`).join(", ");
+    const commands = [...new Set(dirs.map((d) => d.worktree))].map((n) => `\`sparra role rm-worktree --name ${n}\``);
+    parts.push(
+      `Largest build folders in this repo's unit worktrees: ${named}. Remove a finished worktree with ` +
+        `${commands.join(" or ")} (\`sparra gc\` lists them all).`
+    );
+  }
+  parts.push("Merged unit worktrees: `sparra worktree prune --merged --yes`.");
+  return parts.join(" ");
+}
+
 /**
  * Check free space on the volumes of `paths` against a warn threshold and a hard floor (both GB;
- * 0 disables that check). An unreadable volume is skipped, never a refusal.
+ * 0 disables that check). An unreadable volume is skipped, never a refusal. `scans` feed the
+ * message's hint and run only for a `warn`/`refuse` result.
  */
 export function checkDiskSpace(
   paths: string[],
   limits: { warnFreeGb: number; minFreeGb: number },
-  freeFn: (p: string) => number | undefined = freeBytesAt
+  freeFn: (p: string) => number | undefined = freeBytesAt,
+  scans: DiskHintScans = {}
 ): DiskCheck {
   let worst: { freeBytes: number; path: string } | undefined;
   for (const p of paths) {
@@ -468,16 +529,15 @@ export function checkDiskSpace(
   if (!worst) return { freeBytes: Number.POSITIVE_INFINITY, path: "", level: "ok" };
   const gb = worst.freeBytes / 1024 ** 3;
   const free = `${gb.toFixed(1)} GB free on the volume holding ${worst.path}`;
-  const hint = "Free space with `sparra gc --yes` (orphaned role scratch) and `sparra worktree prune --merged --yes` (merged unit worktrees).";
   if (limits.minFreeGb > 0 && gb < limits.minFreeGb) {
     return {
       ...worst,
       level: "refuse",
-      message: `Refusing to launch the role: only ${free}, below disk.minFreeGb (${limits.minFreeGb} GB). A Swift build inside a role can write 10–40 GB. ${hint}`,
+      message: `Refusing to launch the role: only ${free}, below disk.minFreeGb (${limits.minFreeGb} GB). A Swift build inside a role can write 10–40 GB. ${diskHint(scans)}`,
     };
   }
   if (limits.warnFreeGb > 0 && gb < limits.warnFreeGb) {
-    return { ...worst, level: "warn", message: `Low disk space: ${free}, below disk.warnFreeGb (${limits.warnFreeGb} GB). ${hint}` };
+    return { ...worst, level: "warn", message: `Low disk space: ${free}, below disk.warnFreeGb (${limits.warnFreeGb} GB). ${diskHint(scans)}` };
   }
   return { ...worst, level: "ok" };
 }

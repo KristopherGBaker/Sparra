@@ -9,6 +9,7 @@ import {
   type ScratchEntry,
   type ScratchScanOpts,
 } from "../util/scratch.ts";
+import { listBuildDirs, type BuildDirDeps, type BuildDirRow, type UnitWorktreeRegistry } from "../build/buildDirs.ts";
 import fs from "node:fs";
 
 export interface GcOpts {
@@ -17,6 +18,11 @@ export interface GcOpts {
   /** Override `DEFAULT_ORPHAN_AGE_HOURS` for owner-less folders. */
   olderThanHours?: number;
   json?: boolean;
+  /** The project root (`--root`), named in the printed remove commands. */
+  root?: string;
+  /** This repo's unit-worktree registry (`state.json` `build.unitWorktrees`) — the source of the
+   *  build-folder listing. Absent → no build folders are listed. */
+  unitWorktrees?: UnitWorktreeRegistry;
 }
 
 export interface GcRow extends ScratchEntry {
@@ -29,6 +35,13 @@ export interface GcResult {
   orphanBytes: number;
   removed: string[];
   failed: string[];
+  /** Build-output folders inside this repo's registered unit worktrees, biggest first. LISTED ONLY —
+   *  gc never deletes them, with or without `--yes`. */
+  buildDirs: BuildDirRow[];
+  /** The measuring budget ran out: some sizes are lower bounds / some folders unlisted. */
+  buildDirsPartial: boolean;
+  /** Per listed worktree, the command that removes it (`role rm-worktree`, WIP-safe). */
+  removeCommands: { worktree: string; command: string }[];
 }
 
 export interface GcDeps {
@@ -38,6 +51,8 @@ export interface GcDeps {
   out?: (s: string) => void;
   /** Extra scan options (test seam: `baseDir`, the `lstat`/`uid` ownership seam). */
   scanOpts?: Partial<ScratchScanOpts>;
+  /** Build-folder listing seams (clock, fs, ownership proof). */
+  buildDirs?: BuildDirDeps;
 }
 
 /**
@@ -47,6 +62,10 @@ export interface GcDeps {
  * is an orphan only once idle for `--older-than` (default `DEFAULT_ORPHAN_AGE_HOURS`, 6); a `foreign`
  * entry (a symlink, another uid's dir, or a symlinked / other-uid owner file) is never deleted.
  * Dry-run by default.
+ *
+ * It also LISTS (never deletes) the big build-output folders inside this repo's registered unit
+ * worktrees, biggest first, with the `sparra role rm-worktree …` command that would remove each
+ * worktree — the space gc itself can't reclaim (`src/build/buildDirs.ts`; time-bounded, `partial`).
  */
 export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps: GcDeps = {}): GcResult {
   const scan = deps.scan ?? scanScratch;
@@ -59,7 +78,17 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
     sizeBytes: e.state === "foreign" ? 0 : sizeOf(e.dir),
   }));
   const orphanBytes = rows.filter((r) => r.state === "orphan").reduce((n, r) => n + r.sizeBytes, 0);
-  const result: GcResult = { dryRun: !opts.yes, rows, orphanBytes, removed: [], failed: [] };
+  const listing = listBuildDirs(opts.unitWorktrees, { root: opts.root, deps: deps.buildDirs });
+  const result: GcResult = {
+    dryRun: !opts.yes,
+    rows,
+    orphanBytes,
+    removed: [],
+    failed: [],
+    buildDirs: listing.rows,
+    buildDirsPartial: listing.partial,
+    removeCommands: listing.removeCommands,
+  };
 
   if (opts.yes) {
     for (const r of rows) {
@@ -78,17 +107,28 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
     return result;
   }
   banner("GC");
-  if (!rows.length) {
-    info("No role scratch folders (sprj-*) in the temp dir.");
-    return result;
-  }
+  if (!rows.length) info("No role scratch folders (sprj-*) in the temp dir.");
   for (const r of rows) {
     const line = `${r.state.padEnd(7)}${formatBytes(r.sizeBytes).padStart(9)}  ${r.dir}  (${r.reason})`;
     if (r.state === "orphan") (opts.yes ? (result.removed.includes(r.dir) ? ok : warn) : detail)(line);
     else detail(line);
   }
   const orphans = rows.filter((r) => r.state === "orphan").length;
-  if (!opts.yes) info(`Dry run — ${orphans} orphan(s), ${formatBytes(orphanBytes)} reclaimable. Re-run with --yes to delete them.`);
-  else ok(`Deleted ${result.removed.length} orphan(s), ${formatBytes(orphanBytes)}${result.failed.length ? `; ${result.failed.length} could not be deleted` : ""}.`);
+  if (rows.length) {
+    if (!opts.yes) info(`Dry run — ${orphans} orphan(s), ${formatBytes(orphanBytes)} reclaimable. Re-run with --yes to delete them.`);
+    else ok(`Deleted ${result.removed.length} orphan(s), ${formatBytes(orphanBytes)}${result.failed.length ? `; ${result.failed.length} could not be deleted` : ""}.`);
+  }
+  printBuildDirs(result);
   return result;
+}
+
+/** The text form of the build-folder listing (gc never deletes these). */
+function printBuildDirs(result: GcResult): void {
+  if (!result.buildDirs.length && !result.buildDirsPartial) return;
+  info(
+    `Build folders in this repo's unit worktrees (biggest first; listed only — gc never deletes them)` +
+      (result.buildDirsPartial ? " — PARTIAL: the measuring time budget ran out, sizes are lower bounds:" : ":")
+  );
+  for (const d of result.buildDirs) detail(`${formatBytes(d.sizeBytes).padStart(9)}  ${d.worktree}  ${d.dir}${d.partial ? "  (partial)" : ""}`);
+  for (const c of result.removeCommands) detail(`remove worktree ${c.worktree}: ${c.command}`);
 }

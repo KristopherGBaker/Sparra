@@ -406,3 +406,14 @@ describe("evaluator.maxUnrunFraction (unit ex-env)", () => {
     expect(configTrustHash(commandBearingSubset({ ...base, evaluator: { maxUnrunFraction: 0.2 } }))).toBe(configTrustHash(commandBearingSubset(base)));
   });
 });
+
+describe("rr-home: evaluator.scratchHome / evaluator.guardPaths are not command-bearing", () => {
+  it("absent from COMMAND_BEARING_FIELDS; the trust hash is identical with and without them", () => {
+    expect(COMMAND_BEARING_FIELDS as readonly string[]).not.toContain("evaluator.scratchHome");
+    expect(COMMAND_BEARING_FIELDS as readonly string[]).not.toContain("evaluator.guardPaths");
+    const base = { build: { verifyCommands: ["npm test"] } };
+    const withKnobs = { ...base, evaluator: { scratchHome: true, guardPaths: ["~/.claude/skills", "/tmp/x"] } };
+    expect(configTrustHash(commandBearingSubset(withKnobs))).toBe(configTrustHash(commandBearingSubset(base)));
+    expect(configFromParsed(withKnobs, "/c.yaml").evaluator).toMatchObject({ scratchHome: true, guardPaths: ["~/.claude/skills", "/tmp/x"] });
+  });
+});

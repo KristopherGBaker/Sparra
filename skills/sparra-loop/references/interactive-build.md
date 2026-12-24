@@ -15,6 +15,10 @@ This aliases `sparra role run --kind evaluator` and accepts the evaluator's `--c
 the evaluator exercises the artifact. `--evaluator-mode inspect|evidence|exercise|auto` overrides
 `evaluator.mode` for this run: under the default `auto`, a Codex/agy judge grades a harness-run
 evidence bundle, while `exercise` makes it run the gates itself and `inspect` grades read-only.
+When the unit's feature writes under `~` (skills, config, caches), add `--scratch-home` (MCP
+`scratchHome: true`) and `--guard-path ~/<the dir>` (MCP `guardPaths`): a Codex judge then runs with a
+throwaway home, a Claude/agy judge's gates do (the envelope's `scratchHome.session` says which), and a
+write to the guarded path shows up as `guardedPathChanges` without changing the verdict.
 Optional `--baseline-command <cmd>` requires `--eval-base`
 and runs an allowlisted configured verification command at the base SHA; infrastructure failures
 degrade to an unavailable note rather than laundering a generator claim.

@@ -6,6 +6,8 @@ import { stringProcessEnv } from "./env.ts";
 import { ensureSwiftpmCacheDir } from "../util/provision.ts";
 import { checkDiskSpace, createScratch, SCRATCH_DIR_ENV } from "../util/scratch.ts";
 import { warn } from "../util/log.ts";
+import { diskHintScans, type BuildDirDeps, type UnitWorktreeRegistry } from "./buildDirs.ts";
+import { SCRATCH_HOME_SUBDIRS } from "./scratchHome.ts";
 
 /**
  * Default WRITABLE-SCRATCH env layer for the SANDBOXED build sessions — the two judge role-runs
@@ -105,12 +107,34 @@ export function judgeSandboxEnv(
  * THROWS before any scratch is made, so the role is refused up front instead of hitting ENOSPC mid-run.
  * The env carries `SPARRA_SCRATCH_DIR`, which `runSession` uses to delete the scratch when the session
  * ends (unless `scratch.keep` / `SPARRA_KEEP_SCRATCH=1`).
+ *
+ * `opts.unitWorktrees` (the repo's registry) lets a low-disk message name the biggest build folders
+ * in the loop's own unit worktrees; omitted, it names none. `opts.scratchHome` also creates the empty
+ * scratch-home subdirs (`src/build/scratchHome.ts`) — the env keys themselves are layered per caller,
+ * since what the session may see depends on the backend. `opts.freeFn`/`opts.hintDeps` are test seams.
  */
-export function createSandboxSessionEnv(config: SparraConfig, workspaceDir: string): Record<string, string> {
-  const disk = checkDiskSpace([os.tmpdir(), workspaceDir], config.disk ?? { warnFreeGb: 0, minFreeGb: 0 });
+export function createSandboxSessionEnv(
+  config: SparraConfig,
+  workspaceDir: string,
+  opts: {
+    unitWorktrees?: UnitWorktreeRegistry;
+    scratchHome?: boolean;
+    freeFn?: (p: string) => number | undefined;
+    hintDeps?: BuildDirDeps;
+  } = {}
+): Record<string, string> {
+  const disk = checkDiskSpace(
+    [os.tmpdir(), workspaceDir],
+    config.disk ?? { warnFreeGb: 0, minFreeGb: 0 },
+    opts.freeFn,
+    diskHintScans(opts.unitWorktrees, opts.hintDeps)
+  );
   if (disk.level === "refuse") throw new Error(disk.message);
   if (disk.level === "warn") warn(disk.message!);
-  const scratch = createScratch(os.tmpdir(), { keep: !!config.scratch?.keep });
+  const scratch = createScratch(os.tmpdir(), {
+    keep: !!config.scratch?.keep,
+    ...(opts.scratchHome ? { extraSubdirs: SCRATCH_HOME_SUBDIRS } : {}),
+  });
   return {
     ...sandboxEnv(config, scratch, { swiftpmDir: ensureSwiftpmCacheDir(workspaceDir) }),
     [SCRATCH_DIR_ENV]: scratch,

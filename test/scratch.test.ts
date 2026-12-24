@@ -451,9 +451,65 @@ describe("disk-space preflight", () => {
     expect(checkDiskSpace(["/a", "/b"], { warnFreeGb: 50, minFreeGb: 10 }, free({ "/a": 200 * GB, "/b": 30 * GB })).level).toBe("warn");
     const refuse = checkDiskSpace(["/a"], { warnFreeGb: 50, minFreeGb: 10 }, free({ "/a": 5 * GB }));
     expect(refuse.level).toBe("refuse");
-    expect(refuse.message).toMatch(/Refusing to launch.*sparra gc/);
+    expect(refuse.message).toMatch(/Refusing to launch.*worktree prune --merged --yes/);
     expect(checkDiskSpace(["/a"], { warnFreeGb: 0, minFreeGb: 0 }, free({ "/a": 1 })).level).toBe("ok");
     expect(checkDiskSpace(["/a"], { warnFreeGb: 50, minFreeGb: 10 }, () => undefined).level).toBe("ok");
+  });
+
+  describe("names the biggest unit-worktree build folders; mentions gc only when it can reclaim", () => {
+    const dirs = [
+      { worktree: "u1", rel: "node_modules", sizeBytes: 30 * GB },
+      { worktree: "u2", rel: ".build", sizeBytes: 12 * GB },
+      { worktree: "u2", rel: "DerivedData", sizeBytes: 3 * GB },
+      { worktree: "u3", rel: "dist", sizeBytes: 1024 },
+    ];
+    for (const [level, free] of [["refuse", 5 * GB], ["warn", 30 * GB]] as const) {
+      it(`${level}: top 3 named with worktree + size; gc absent at 0 orphan bytes, present above`, () => {
+        const limits = { warnFreeGb: 50, minFreeGb: 10 };
+        const none = checkDiskSpace(["/a"], limits, () => free, { buildDirs: () => dirs, orphanBytes: () => 0 });
+        expect(none.level).toBe(level);
+        expect(none.message).toContain("30.0 GB u1/node_modules");
+        expect(none.message).toContain("12.0 GB u2/.build");
+        expect(none.message).toContain("3.0 GB u2/DerivedData");
+        expect(none.message).not.toContain("u3/dist");
+        expect(none.message).toContain("`sparra role rm-worktree --name u1`");
+        expect(none.message).not.toContain("sparra gc --yes");
+        const some = checkDiskSpace(["/a"], limits, () => free, { buildDirs: () => dirs, orphanBytes: () => 2 * GB });
+        expect(some.message).toContain("`sparra gc --yes` would reclaim 2.0 GB");
+      });
+    }
+
+    it("ok: nothing is measured (a scan that would throw is never called)", () => {
+      const boom = () => {
+        throw new Error("measured on the ok path");
+      };
+      const r = checkDiskSpace(["/a"], { warnFreeGb: 50, minFreeGb: 10 }, () => 200 * GB, { buildDirs: boom, orphanBytes: boom });
+      expect(r.level).toBe("ok");
+      expect(r.message).toBeUndefined();
+    });
+
+    it("createSandboxSessionEnv passes the registry's build folders into its refusal", () => {
+      const wt = path.join(base, "repo-unit-u9");
+      fs.mkdirSync(path.join(wt, "node_modules", "pkg"), { recursive: true });
+      fs.writeFileSync(path.join(wt, "node_modules", "pkg", "blob.bin"), Buffer.alloc(64 * 1024));
+      const cfg = defaultConfig();
+      cfg.disk = { warnFreeGb: 50, minFreeGb: 10 };
+      const prevTmp = process.env.TMPDIR;
+      process.env.TMPDIR = base;
+      try {
+        expect(() =>
+          createSandboxSessionEnv(cfg, base, {
+            unitWorktrees: { u9: { dir: wt, branch: "sparra/u9", src: base } },
+            freeFn: () => 1 * GB,
+            hintDeps: { verifyRecord: () => null },
+          })
+        ).toThrow(/64 KB u9\/node_modules/);
+      } finally {
+        if (prevTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = prevTmp;
+      }
+      expect(fs.readdirSync(base).some((n) => n.startsWith("sprj-"))).toBe(false);
+    });
   });
 
   it("createSandboxSessionEnv refuses below the floor, before making any scratch", () => {

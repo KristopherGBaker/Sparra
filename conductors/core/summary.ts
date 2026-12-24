@@ -49,6 +49,8 @@ export const PARENT_SAFE_FIELDS = [
   "sameModelGrade",
   "evaluatorMode",
   "gatesObserved",
+  "scratchHome",
+  "guardedPathChanges",
   "fallbackFrom",
   "limitHit",
   "authFailure",

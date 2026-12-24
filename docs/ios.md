@@ -121,6 +121,17 @@ roles:
   evaluator:  { backend: claude, model: opus, effort: high }
 ```
 
+## `scratchHome` and Foundation's home lookup
+
+On macOS, Foundation does not read `HOME`. Observed (Darwin 27.2, Xcode 27.3): with only `HOME` changed,
+`NSHomeDirectory()`, `FileManager.homeDirectoryForCurrentUser`, `~` expansion and Application Support all
+still return the REAL home, so a Swift CLI under a judge would write the real `~/.claude` anyway. With
+`CFFIXED_USER_HOME` set to the same dir, all four return the scratch home, and `swift test`,
+`xcodebuild -version` and `xcrun simctl list` still work. So `evaluator.scratchHome` sets
+`CFFIXED_USER_HOME` with `HOME` on darwin. A cold SwiftPM cache under the fresh home makes the first
+Swift gate slower. Not covered: `getpwuid` lookups, the Keychain, simulators/CoreSimulator (they keep the
+real home), and anything reached through an absolute path — watch those with `evaluator.guardPaths`.
+
 ## Codex judge on Swift: what works
 **Use `evaluator.mode: evidence`** (what `auto` picks for an OS-sandboxed judge on a Swift/Xcode
 project without full access): the harness runs the contract's `swift test` / `make check` gates

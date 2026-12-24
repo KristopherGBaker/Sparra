@@ -549,6 +549,22 @@ export interface SparraConfig {
      * the all-un-run rule. `inspect` is exempt from it (all-un-run still applies). Not command-bearing.
      */
     maxUnrunFraction: number;
+    /**
+     * Point the evaluator's home-directory env (`HOME`, `CFFIXED_USER_HOME` on macOS,
+     * `CLAUDE_CONFIG_DIR`, `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`) into its throwaway session scratch, for
+     * the runner's evidence gates and exercise tool always, and for the session itself on Codex
+     * (Claude/agy: gates only, reported). Default `false`; a per-run `scratchHome` wins. See
+     * `src/build/scratchHome.ts`. Not command-bearing: it only redirects env values of commands that
+     * already run.
+     */
+    scratchHome: boolean;
+    /**
+     * Paths watched around every evaluator run (evidence gates included) by a bounded metadata
+     * snapshot; a change is reported in the verdict file and envelope, never reverted and never
+     * flips the verdict. `~` is the real home. Per-run `guardPaths` are added. Default `[]`. See
+     * `src/build/guardPaths.ts`. Not command-bearing: it runs no command, only `lstat`/`readdir`.
+     */
+    guardPaths: string[];
   };
 
   batch: { K: number };
@@ -719,6 +735,9 @@ export function defaultConfig(): SparraConfig {
       secondOpinion: { enabled: false },
       mode: "auto",
       maxUnrunFraction: 0.5,
+      // Off by default: a scratch home changes what the judge's tools see (npm cache, git identity…).
+      scratchHome: false,
+      guardPaths: [],
     },
     batch: { K: 3 },
     docsDir: "",
@@ -777,6 +796,7 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateScriptHooks(current, configPath);
   validateEvaluatorModeKnob(current);
   validateMaxUnrunFractionKnob(current, configPath);
+  validateEvaluatorHomeKnobs(current, configPath);
   validateVerifyTimeoutKnob(current, configPath);
   validateIdleTimeoutKnob(current, configPath);
   return deepMerge(def, current);
@@ -831,6 +851,22 @@ function validateMaxUnrunFractionKnob(parsed: unknown, configPath: string): void
   const v = parsed.evaluator.maxUnrunFraction;
   if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1) {
     throw new Error(`${configPath}: evaluator.maxUnrunFraction must be a number in [0, 1], got ${typeof v === "number" ? String(v) : JSON.stringify(v)}`);
+  }
+}
+
+/** `evaluator.scratchHome` must be a real boolean (a string `"false"` must not read as on) and
+ *  `evaluator.guardPaths` a list of non-empty strings — checked on the raw value, before the merge. */
+function validateEvaluatorHomeKnobs(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.evaluator)) return;
+  const ev = parsed.evaluator;
+  if ("scratchHome" in ev && typeof ev.scratchHome !== "boolean") {
+    throw new Error(`${configPath}: evaluator.scratchHome must be true or false, got ${JSON.stringify(ev.scratchHome)}`);
+  }
+  if ("guardPaths" in ev) {
+    const v = ev.guardPaths;
+    if (!Array.isArray(v) || v.some((p) => typeof p !== "string" || !p.trim())) {
+      throw new Error(`${configPath}: evaluator.guardPaths must be a list of non-empty paths, got ${JSON.stringify(v)}`);
+    }
   }
 }
 

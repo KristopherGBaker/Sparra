@@ -97,7 +97,7 @@ export async function negotiateContract(
   // cache into a fresh per-run scratch, SWIFTPM_CACHE_DIR at the DURABLE worktree-local cache keyed
   // on the build worktree) — so a verify command the negotiation dry-checks against a Swift package
   // runs AS SHIPPED, matching the generator/evaluator of the same worktree. `build.env` still wins.
-  const sessionEnv = () => createSandboxSessionEnv(ctx.config, wtDir);
+  const sessionEnv = () => createSandboxSessionEnv(ctx.config, wtDir, { unitWorktrees: ctx.store?.data?.build?.unitWorktrees });
   // The contract-EVALUATOR is a sandboxed judge: layer SPARRA_JUDGE_SANDBOX=1 onto its session env
   // (and the harness verify-probe env it drives) so socket-dependent real-bin/tsx suites vitest-SKIP
   // and the full suite is expected green. The contract-GENERATOR keeps the plain scratch env (no flag).

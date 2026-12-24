@@ -148,7 +148,7 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     // SWIFTPM_CACHE_DIR at the DURABLE worktree-local cache the provisioning prewarm filled — so the
     // generator's own `swift build`/`swift test` verify gates run AS SHIPPED (offline, unwritable
     // $HOME) instead of forcing a `--disable-sandbox` workaround. User `build.env` still overrides.
-    env: createSandboxSessionEnv(ctx.config, workspaceDir),
+    env: createSandboxSessionEnv(ctx.config, workspaceDir, { unitWorktrees: ctx.store?.data?.build?.unitWorktrees }),
     skills: skillsForRole(ctx, "generator"),
     // Native-sandbox intent (Codex honors it; Claude ignores it). danger-full-access is gated to
     // THIS generator's workspace being a separate build worktree (a linked worktree that is not

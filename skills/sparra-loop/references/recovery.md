@@ -45,8 +45,13 @@ Classify from the canonical summary before changing the artifact:
   committed its work and left a clean tree is no longer flagged.
 - A report claiming "the user stopped the session": check `endReason.permissionDenials` — the
   permission layer refused that many tool calls and the CLI words each refusal as the user's.
-- A refusal at launch (`disk.minFreeGb`): free space with `sparra gc --yes` (orphaned role scratch)
-  and `sparra worktree prune --merged --yes`, then rerun.
+- A refusal at launch (`disk.minFreeGb`): the message names the biggest build folders in this repo's
+  unit worktrees and the `sparra role rm-worktree --name <n>` that removes a finished one; it names
+  `sparra gc --yes` only when gc has orphaned role scratch to reclaim. `sparra gc` lists both, deleting
+  nothing but orphans. Also `sparra worktree prune --merged --yes`, then rerun.
+- `errors` says "only the commands Sparra runs were isolated" (`scratchHome.session: "gates-only"`,
+  Claude/agy): the judge's own Bash saw the real home. Check `guardedPathChanges`; on a write there,
+  inspect the named path by hand (nothing is reverted) and prefer a Codex evaluator for that unit.
 - `hitMaxTurns: true`: resume the same role/session with a short “continue where you left off”
   brief. Do not pivot. A recovered report does not clear `hitMaxTurns`. To avoid the cap up front on
   a known verify-heavy role, pre-size its turn budget with MCP `run_role`'s `maxTurns` (see its
