@@ -69,7 +69,7 @@ offset).
 | `POST /build` | `{ root, fresh?, only?, step?, budget?, maxTurns? }` | `202 { jobId }` |
 | `POST /reflect` | `{ root, apply? }` | `202 { jobId }` |
 | `POST /resume` | `{ root }` | `202 { jobId }` |
-| `POST /role` | `{ root\|workspace, kind, brief?, briefPath?, contractPath?, holdoutPath?, backend?, model?, effort?, worktree?, unitWorktree?, budget?, maxTurns? }` | `200 ParentSummary` (verbatim, holdout-redacted) |
+| `POST /role` | `{ root\|workspace, kind, brief?, briefPath?, contractPath?, holdoutPath?, backend?, model?, effort?, worktree?, unitWorktree?, budget?, maxTurns?, extraInputs?, existingTestCommand? }` | `200 ParentSummary` (verbatim, holdout-redacted) |
 | `GET /jobs/:id` | — | `200 Job` (`{ id, kind, root?, status, log, exitCode?, result?, createdAt }`) or `404` |
 | `POST /jobs/:id/cancel` | — | `200 Job` (now `status: "canceled"`) or `404` |
 | `GET /events` | — | `200 { events: [BridgeEvent, …], cursor }` — cursor-delta feed across ALL jobs (see below) |
@@ -157,7 +157,8 @@ escape the allowlist), and caps total results at 500 for a deterministic, sorted
   `$SPARRA_BRIDGE_TOKEN` — there is no state in which it comes up allow-all. Bearer comparison is
   constant-time (`checkBearer`), including for a wrong token of the SAME length as the real one.
 - **Path allowlist before any effect.** Every request-supplied path field (`root`/`workspace`,
-  `briefPath`, `contractPath`, `holdoutPath`, `worktree`, `unitWorktree`, and `/plan`'s
+  `briefPath`, `contractPath`, `holdoutPath`, `worktree`, `unitWorktree`, each `/role` `extraInputs` entry
+  (forwarded as `--extra-input`; `existingTestCommand` goes through as `--existing-test-command`), and `/plan`'s
   server-computed `docsDir`-joined write target) is resolved through `resolveWithinAllowlist` BEFORE
   any spawn, read, or write. A `root` and a `workspace` on the same request are each checked
   INDEPENDENTLY, so a caller can't smuggle an out-of-allowlist target behind an in-allowlist one.

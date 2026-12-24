@@ -16,6 +16,20 @@ export function gitToplevel(dir: string): string | null {
   return top || null;
 }
 
+/** The resolved, realpath'd `git rev-parse --git-common-dir` of `dir` — the SAME for a repo and every
+ *  linked worktree of it — or null when `dir` is not inside a git work tree. */
+export function gitCommonDir(dir: string): string | null {
+  const r = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd: dir, encoding: "utf8" });
+  const out = r.status === 0 ? String(r.stdout).trim() : "";
+  if (!out) return null;
+  const abs = path.resolve(dir, out);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
 function git(root: string, args: string[]): { ok: boolean; out: string } {
   const r = spawnSync("git", args, { cwd: root, encoding: "utf8" });
   return { ok: r.status === 0, out: (r.stdout || "") + (r.stderr || "") };

@@ -145,6 +145,28 @@ describe("toParentSummary — evaluatorMode", () => {
   });
 });
 
+describe("toParentSummary — rr-inputs fields", () => {
+  it("keeps configPath / workspaceConfigPath / priorCritiqueHint / verifyAllowRefusedCount, drops verifyAllowRefused", () => {
+    const priorCritiqueHint = { priorCritiquePaths: ["/x/.sparra/critiques/c1.critique.md"], note: "pass these" };
+    const s = toParentSummary({
+      ...fullEnvelope(),
+      configPath: "/x/.sparra/config.yaml",
+      workspaceConfigPath: "/y/.sparra/config.yaml",
+      priorCritiqueHint,
+      verifyAllowRefused: [{ command: `cargo test ${CANARY}`, reason: "not configured" }],
+      verifyAllowRefusedCount: 1,
+    }) as Record<string, unknown>;
+    expect(s.configPath).toBe("/x/.sparra/config.yaml");
+    expect(s.workspaceConfigPath).toBe("/y/.sparra/config.yaml");
+    expect(s.priorCritiqueHint).toEqual(priorCritiqueHint);
+    expect(s.verifyAllowRefusedCount).toBe(1);
+    expect(s).not.toHaveProperty("verifyAllowRefused");
+    expect(JSON.stringify(s)).not.toContain(CANARY);
+    for (const k of ["configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefusedCount"]) expect(PARENT_SAFE_FIELDS).toContain(k);
+    expect(PARENT_SAFE_FIELDS as readonly string[]).not.toContain("verifyAllowRefused");
+  });
+});
+
 describe("toParentSummary — idleTimeout (rr-procs)", () => {
   it("is parent-safe and survives the summary unchanged; absent when the envelope lacks it", () => {
     expect(PARENT_SAFE_FIELDS).toContain("idleTimeout");

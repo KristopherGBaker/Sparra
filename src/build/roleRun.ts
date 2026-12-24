@@ -22,7 +22,22 @@ import { randomUUID } from "node:crypto";
 import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
-import { lintVerifyCommands, runVerifyCommand, timedOutText, verifyTimeoutMs, type VerifyLintFinding } from "./exec.ts";
+import { extractVerifyEntries, lintVerifyCommands, runVerifyCommand, timedOutText, verifyTimeoutMs, type VerifyLintFinding } from "./exec.ts";
+import {
+  assertExtraInputsHoldoutFree,
+  configProvenance,
+  contractVerifyAllowList,
+  existingTestCommandReason,
+  HOLDOUT_MENTION_WARNING,
+  priorCritiqueHint,
+  readExtraInputs,
+  renderExtraInputs,
+  unreadableMentionsError,
+  unreadableSparraMentions,
+  workspaceConfigNote,
+  type ExtraInput,
+  type PriorCritiqueHint,
+} from "./roleInputs.ts";
 import {
   assembleEvidencePlan,
   evidenceWarnings,
@@ -445,6 +460,20 @@ export interface RoleRunRequest {
    *  `CONDUCTOR ADDENDUM (this run only):` for every role. Leak-checked with the brief for the forbid
    *  roles; over {@link ADDENDUM_MAX_BYTES} UTF-8 bytes is rejected pre-launch. Blank → absent. */
   addendum?: string;
+  /** Any role: regular TEXT files the RUNNER reads and inlines into the task, in order, each as a
+   *  labelled, fenced `Extra input N` block marked as reference data (not instructions) — the channel
+   *  for a draft or note under `.sparra/` that a forbid role's read wall would refuse. Capped per file
+   *  and in total (`roleInputs.ts`); missing / directory / binary / over-cap → refused pre-launch,
+   *  naming the file. A forbid role is refused a holdout, verdict, trace or other evaluator-derived
+   *  artifact (lexical + realpath view). `Paths.roleInputDirs` is unchanged. */
+  extraInputs?: string[];
+  /** INTERNAL: the extra inputs `runRole` already read and checked (so the delegate doesn't re-read). */
+  extraInputsRead?: ExtraInput[];
+  /** Evaluator-only: replaces `exercise.existingTestCommand` for THIS run (evidence bundle + the
+   *  judge's EXISTING TEST SUITE line); `""` = no existing-suite command. A non-empty value runs
+   *  whatever the store mode / `runExistingTests`, and must pass the contract-verify-line rule
+   *  (`.sparra/` operand + `unsafeExecReason`) pre-launch. The config is never mutated. */
+  existingTestCommand?: string;
   /** Holdout file (evaluator-only). Defaults to the project holdout. Pass a PATH, never contents.
    *  If given and missing, the run FAILS CLOSED (throws) rather than silently running without it. */
   holdoutPath?: string;
@@ -848,6 +877,17 @@ export interface RoleRunResult {
    *  the `sparra role run` flags to add; MCP callers pass `resumeSessionId`/`resumeBackend`. `resetAt`
    *  (ISO) is the provider's reset time when known (`limitHit.resetAt`). */
   resumeHint?: ResumeHint;
+  /** Every completed run: the absolute path of the `.sparra/config.yaml` that applied, or `"defaults"`. */
+  configPath?: string;
+  /** Set when `workspace` is in a DIFFERENT git repo that has its own `.sparra/config.yaml` — which was
+   *  NOT applied (a warn + `errors` note say so). Absolute path. */
+  workspaceConfigPath?: string;
+  /** contract-evaluator in a loop, given no `priorCritiquePaths`, while the loop ledger already holds
+   *  critique(s) for the unit: the exact paths to pass next time. Nothing was injected. */
+  priorCritiqueHint?: PriorCritiqueHint;
+  /** Self-verifying writer only: the agreed contract's verify lines `contractVerifyAllowList` did NOT
+   *  admit to the allow-hook, with why (warned before the session launched). */
+  verifyAllowRefused?: { command: string; reason: string }[];
 }
 
 /** The exact resume for a run stopped on a provider limit. */
@@ -884,7 +924,8 @@ export interface SessionEndReason {
   stopReason?: string;
   refused?: boolean;
   permissionDenials?: number;
-  /** WHICH calls were refused (first 10, input cut to 100 chars) — the role's own tool inputs,
+  /** WHICH calls were refused (all up to 10, else the first 5, a `"<N> refusals omitted"` gap marker
+   *  and the last 5; input cut to 100 chars) — the role's own tool inputs,
    *  holdout-redacted when a holdout is present. Absent when the backend named none. */
   permissionDenied?: PermissionDenied[];
 }
@@ -1052,7 +1093,8 @@ async function roleSystemPrompt(
   inProcessMcp = true,
   onWorktreeBoundary = false,
   holdoutText?: string,
-  evaluatorMode: EffectiveEvaluatorMode = "exercise"
+  evaluatorMode: EffectiveEvaluatorMode = "exercise",
+  existingTestCommand?: string
 ): Promise<string> {
   // Every forbid role's template passes the system-prompt wall; only the evaluator may see holdout.
   const template =
@@ -1068,7 +1110,8 @@ async function roleSystemPrompt(
     EXERCISE_RUN_INSTRUCTION: exerciseRunInstruction(inProcessMcp),
     // Evaluator template only: the per-attempt mode clause ("" for `exercise`, so unchanged there).
     EVALUATOR_MODE: evaluatorModeClause(evaluatorMode),
-    EXISTING_TESTS: existingTestsText(ctx),
+    // An evaluator's per-run `existingTestCommand` replaces the config's suite here too (same as the bundle).
+    EXISTING_TESTS: existingTestsText(ctx, existingTestCommand),
     RUBRIC: rubricText(ctx),
     CALIBRATION: calibrationText(ctx),
     ASSERTION_MIN: String(CONTRACT_ASSERTION_MIN),
@@ -1565,6 +1608,65 @@ export function validateEvaluatorMode(req: RoleRunRequest): void {
   parseEvaluatorMode(req.evaluatorMode);
 }
 
+/** VALIDATE a per-run `existingTestCommand` pre-launch: evaluator-only, a string, and a non-empty
+ *  value must pass the contract-verify-line rule. Called by the `runRole` choke point, the CLI flag
+ *  validator and the MCP adapter (before its auto-mode probe). No-op when absent; `""` is valid. */
+export function validateExistingTestCommand(req: Pick<RoleRunRequest, "ctx" | "roleKind" | "existingTestCommand">): void {
+  if (req.existingTestCommand === undefined) return;
+  if (req.roleKind !== "evaluator") {
+    throw new Error(`existingTestCommand is evaluator-only; rejected for "${req.roleKind}". Drop it (--existing-test-command), or run an evaluator role.`);
+  }
+  if (typeof req.existingTestCommand !== "string") throw new Error("existingTestCommand: expected a string");
+  const cmd = req.existingTestCommand.trim();
+  if (!cmd) return;
+  const why = existingTestCommandReason(cmd, req.ctx.config.build.verifyCommands);
+  if (why) {
+    throw new Error(
+      `existingTestCommand "${cmd.slice(0, 80)}" refused: ${why}. Pass one runnable test command (a known runner or a build.verifyCommands entry), or "" to run no existing suite.`
+    );
+  }
+}
+
+/**
+ * The pre-launch INPUT checks (rr-inputs), shared by the `runRole` choke point and the CLI/MCP
+ * adapters (which run it before their auto-mode probe): the `existingTestCommand` override, the
+ * `extraInputs` files (caps, text-only, the forbid-role wall, then — forbid roles — no holdout line),
+ * and the brief/contract/addendum scan for `.sparra/` paths this role could not read. THROWS, naming
+ * the path and the remedy, never a file's content. Returns the read inputs and whether the holdout
+ * path itself was mentioned (the caller warns once).
+ */
+export async function validateRoleInputs(req: RoleRunRequest): Promise<{ extraInputs: ExtraInput[]; holdoutMentioned: boolean }> {
+  const { ctx, roleKind } = req;
+  validateExistingTestCommand(req);
+  const extraInputs = readExtraInputs(ctx, roleKind, req.extraInputs, req.holdoutPath);
+  if (extraInputs.length && !isEvaluator(roleKind)) {
+    const holdoutText = req.holdoutPath ? ((exists(req.holdoutPath) ? await readText(req.holdoutPath) : null) ?? "") : await readHoldout(ctx);
+    assertExtraInputsHoldoutFree(roleKind, extraInputs, holdoutText);
+  }
+  const brief = req.brief ?? (req.briefPath ? ((await readText(req.briefPath)) ?? "") : "");
+  const contract = req.contract ?? (req.contractPath ? ((await readText(req.contractPath)) ?? "") : "");
+  const supplied = [
+    ...(req.extraInputs ?? []),
+    ...(req.priorCritiquePaths ?? []),
+    ...(req.priorBlockingPaths ?? []),
+    ...[req.reportPath, req.briefPath, req.contractPath].filter((p): p is string => typeof p === "string"),
+  ];
+  const scan = unreadableSparraMentions({
+    ctx,
+    roleKind,
+    workspace: req.workspace ?? ctx.root,
+    holdoutPath: req.holdoutPath,
+    texts: [
+      { source: "brief", text: brief },
+      { source: "contract", text: contract },
+      { source: "addendum", text: req.addendum ?? "" },
+    ],
+    supplied,
+  });
+  if (scan.refused.length) throw new Error(unreadableMentionsError(roleKind, scan.refused));
+  return { extraInputs, holdoutMentioned: scan.holdoutMentioned };
+}
+
 /** Neutral marker that replaces `.sparra/…` references in a conductor-authored brief — a short
  *  note that the agreed contract is already inlined in the prompt; contains no `.sparra` path. */
 export const BRIEF_SPARRA_MARKER = "[the agreed contract is inlined in this prompt]";
@@ -1795,13 +1897,26 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateAddendum(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
+  // Pre-launch input checks (extraInputs, the unreadable-.sparra-mention scan, the suite override):
+  // before any worktree or session, so a refused input spends nothing.
+  const inputs = await validateRoleInputs(req);
+  if (inputs.holdoutMentioned) warn(`role-run-${req.roleKind}: ${HOLDOUT_MENTION_WARNING}`);
+  // A re-critique given no prior critiques while the ledger has some: say so (read BEFORE this run's
+  // own ledger line is appended). Nothing is injected into the prompt.
+  const critiqueHint =
+    req.roleKind === "contract-evaluator" && loop && !req.priorCritiquePaths?.length
+      ? priorCritiqueHint(parseLoopLedger(await readText(loopLedgerPath(req.ctx.root, loop.id))), loop.unit)
+      : undefined;
+  const provenance = configProvenance(req.ctx, req.workspace);
+  const configNote = provenance.workspaceConfigPath ? workspaceConfigNote(provenance) : undefined;
+  if (configNote) warn(`role-run-${req.roleKind}: ${configNote}`);
   // In a loop, an evaluator with no explicit `reportPath` grades against the unit's newest
   // ledger-recorded generator report. Resolved here, before any route, so the defaulted path goes
   // through the unchanged `resolveReportBlock` (evaluator-only, fail-closed read, holdout scrub).
   const reported = await defaultReportPathFromLoop(req, loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
   // context whose config differs from the loaded one in that one field only.
-  const run = withExerciseMechanism(reported.req);
+  const run = withExerciseMechanism({ ...reported.req, extraInputsRead: inputs.extraInputs });
 
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
@@ -1813,6 +1928,10 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
         ? await runRoleInTempWorktree(run)
         : await runRoleInPlace(run);
   if (reported.source) res.reportPathSource = reported.source;
+  res.configPath = provenance.configPath;
+  if (provenance.workspaceConfigPath) res.workspaceConfigPath = provenance.workspaceConfigPath;
+  if (configNote && !res.errors.includes(configNote)) res.errors = [...res.errors, configNote];
+  if (critiqueHint) res.priorCritiqueHint = critiqueHint;
   // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
   // returns here exactly once. Best-effort: a write failure never throws and leaves the outcome
   // intact, but it is ONE `errors` entry naming the ledger and the code — an unrecorded run is
@@ -2173,7 +2292,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // U-2: pass onLinkedWorktree as the boundary signal so the SELF-VERIFY guidance in the
   // generator's system prompt is enabled deterministically on a worktree boundary — same
   // signal as the guard and the warning predicate (3rd / final call site).
-  const system = await roleSystemPrompt(ctx, roleKind, exerciser?.guidance ?? "", req.allowVerify, true, onLinkedWorktree, holdoutText);
+  const system = await roleSystemPrompt(
+    ctx, roleKind, exerciser?.guidance ?? "", req.allowVerify, true, onLinkedWorktree, holdoutText, undefined, req.existingTestCommand
+  );
 
   // The exercising judges (only) get a relaxed sandbox on an isolated-checkout boundary (a Sparra
   // build branch OR a linked git worktree) so a Codex exercise can write node_modules/.vite-temp etc.;
@@ -2187,7 +2308,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const requestedMode: EvaluatorMode | undefined = evaluator ? (req.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto") : undefined;
   const inspectRun = requestedMode === "inspect";
   // A pure read of the contract + config (nothing runs): `auto` with nothing to run stays `exercise`.
-  const evidencePlan = evaluator ? assembleEvidencePlan(ctx, contract, workspace) : undefined;
+  const suiteOpts = { existingTestCommand: req.existingTestCommand };
+  const evidencePlan = evaluator ? assembleEvidencePlan(ctx, contract, workspace, suiteOpts) : undefined;
   const evidenceCommandCount = evidencePlan?.commands.length ?? 0;
   const exerciseMode = exerciseSandboxMode({
     judge: isSandboxedJudge(roleKind) && !inspectRun,
@@ -2265,12 +2387,15 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   let failingGateBlock: string | undefined;
   const computeEvidence = async (): Promise<HarnessEvidence> => {
     const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
-    return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
+    return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps, suiteOpts);
   };
   if (req.harnessEvidence && evaluator && !inspectRun) evidence = await computeEvidence();
   const contractBlock = contract.trim() ? `\nAGREED CONTRACT (satisfy/grade against THIS):\n---\n${contract.trim()}\n---\n` : "";
   const environment = roleKind === "generator" ? await environmentNotesSection(ctx.paths) : "";
-  let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${contractBlock}${conventions}${memory}`;
+  // Extra inputs (any role): runner-read, labelled, fenced reference data ahead of the contract. Read
+  // and checked by `runRole`; re-read here only for a caller that reached this path another way.
+  const extraBlock = renderExtraInputs(req.extraInputsRead ?? readExtraInputs(ctx, roleKind, req.extraInputs, req.holdoutPath));
+  let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${extraBlock}${contractBlock}${conventions}${memory}`;
   if (evaluator) {
     task += holdoutSection(holdoutText); // injected ONLY here; the evidence block is added per attempt
   } else {
@@ -2302,6 +2427,25 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const onDeny = (d: GuardDenial) => {
     if (denials.length < 50) denials.push(d);
   };
+  // The agreed contract's verify lines join a SELF-VERIFYING writer's allow-hook — the same enabling
+  // condition `scopedWriterGuard` applies — only through `contractVerifyAllowList`'s closed rule (a
+  // program the operator configured in build.verifyCommands). Refused lines are named before the spend.
+  const writerVerifyOn = spec.guard === "writer" && Boolean(ctx.store.data.build.branch || req.allowVerify || onLinkedWorktree);
+  const contractVerify =
+    writerVerifyOn && contract.trim() && ctx.config.build.verifyCommands.length
+      ? contractVerifyAllowList(
+          extractVerifyEntries(contract, { root: workspace, gates: ctx.config.build.verifyCommands }).commands,
+          ctx.config.build.verifyCommands,
+          ctx.config.permission.denyBashContains
+        )
+      : undefined;
+  if (contractVerify?.refused.length) {
+    warn(
+      `role-run-${roleKind}: ${contractVerify.refused.length} contract verify line(s) NOT auto-approved for self-verify — ` +
+        `${contractVerify.refused.map((r) => `\`${r.command}\` (${r.reason})`).join("; ")}. ` +
+        `Add the program to build.verifyCommands, or expect those gates to hit the permission wall.`
+    );
+  }
   const guard: Guard =
     spec.guard === "writer"
       ? scopedWriterGuard(ctx, [workspace], {
@@ -2309,6 +2453,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           verify: true,
           verifyInPlace: req.allowVerify,
           onWorktreeBoundary: onLinkedWorktree,
+          contractVerifyCommands: contractVerify?.accepted,
           // Plain `git add` / `git commit` auto-approved ONLY for a generator that came through
           // `unitWorktree` AND sits on a real linked worktree — never `build.branch`, never in place.
           unitWorktreeGit: roleKind === "generator" && req.viaUnitWorktree === true && onLinkedWorktree,
@@ -2532,7 +2677,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           attemptInProcessMcp,
           onLinkedWorktree, // U-2: same boundary signal for per-attempt re-assembly
           holdoutText,
-          attemptMode?.effective
+          attemptMode?.effective,
+          req.existingTestCommand
         )
       : system;
     // KNOWN-limits block for a JUDGE on THIS attempt's backend (skipped for non-judge roles). A
@@ -2705,6 +2851,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // F1: informational brief-remap neutralization count — present only when > 0 (a worktree remap
     // that neutralized a .sparra prose reference); absent for an in-place run / no-.sparra brief.
     remapCount: remapCount > 0 ? remapCount : undefined,
+    ...(contractVerify?.refused.length ? { verifyAllowRefused: contractVerify.refused } : {}),
     // The bundle is this result's evidence only when the FINAL attempt graded from it (or the seam).
     ...(evidence?.evidencePath && (ranMode?.effective === "evidence" || req.harnessEvidence) ? { evidencePath: evidence.evidencePath } : {}),
     // Same gate minus the path: a bundle whose write failed still graded the attempt, so its count

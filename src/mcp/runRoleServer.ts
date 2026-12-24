@@ -6,7 +6,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
 import { EVALUATOR_MODES, EXERCISE_MECHANISMS, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism } from "../config.ts";
-import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, validateExistingTestCommand, validateRoleInputs, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { EXTRA_INPUT_MAX_BYTES, EXTRA_INPUTS_TOTAL_MAX_BYTES } from "../build/roleInputs.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
@@ -74,6 +75,10 @@ export interface RunRoleToolArgs {
   exerciseMechanism?: ExerciseMechanism;
   /** Evaluator only: HOW the judge obtains its evidence (overrides `evaluator.mode` for this call). */
   evaluatorMode?: EvaluatorMode;
+  /** Any role: text files the runner inlines into the task as labelled reference data (capped). */
+  extraInputs?: string[];
+  /** Evaluator only: replaces `exercise.existingTestCommand` for this run; `""` = no existing suite. */
+  existingTestCommand?: string;
 }
 
 /**
@@ -123,6 +128,9 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     // Validated here too (the zod enum guards the wire): an unknown value throws before any call.
     ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
     ...(args.evaluatorMode !== undefined ? { evaluatorMode: parseEvaluatorMode(args.evaluatorMode) } : {}),
+    ...(args.extraInputs !== undefined ? { extraInputs: args.extraInputs } : {}),
+    // `""` is a real override (no existing suite) — kept, never dropped as falsy.
+    ...(args.existingTestCommand !== undefined ? { existingTestCommand: args.existingTestCommand } : {}),
   };
 }
 
@@ -147,10 +155,19 @@ export function buildRunRolePayload(
   // "is this run stale?" was previously unanswerable from the envelope (see `runnerVersion`).
   const versionField = { runnerVersion: runnerVersion() };
   const judgeIdle = r.roleKind === "evaluator" && !!r.idleTimeout;
+  // rr-inputs: which config applied, the re-critique hint and the refused contract verify lines —
+  // paths, a count and one fixed note (holdout-safe), on both branches.
+  const inputsFields = {
+    ...(r.configPath ? { configPath: r.configPath } : {}),
+    ...(r.workspaceConfigPath ? { workspaceConfigPath: r.workspaceConfigPath } : {}),
+    ...(r.priorCritiqueHint ? { priorCritiqueHint: r.priorCritiqueHint } : {}),
+    ...(r.verifyAllowRefused?.length ? { verifyAllowRefused: r.verifyAllowRefused, verifyAllowRefusedCount: r.verifyAllowRefused.length } : {}),
+  };
   return r.verdict
     ? {
         ...driftField,
         ...versionField,
+        ...inputsFields,
         roleKind: r.roleKind,
         backend: r.backend,
         model: r.model,
@@ -218,6 +235,7 @@ export function buildRunRolePayload(
     : {
         ...driftField,
         ...versionField,
+        ...inputsFields,
         roleKind: r.roleKind,
         backend: r.backend,
         model: r.model,
@@ -445,6 +463,9 @@ export async function handleRunRole(
     validateEvaluatorMode(req);
     validateLoopRef(req.loop);
     validateAddendum(req);
+    // The suite override, the extra inputs and the unreadable-.sparra-mention scan — before the probe.
+    validateExistingTestCommand(req);
+    await validateRoleInputs(req);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
     // the only thing standing between "resume" and "re-run from scratch". Withheld for the
@@ -541,6 +562,18 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           `A one-off conductor instruction for THIS run only (e.g. "use simulator B", "never bind port 8787"), any role. The runner appends it after the brief under "CONDUCTOR ADDENDUM (this run only):", and it goes through the same holdout prompt-leak check as the brief. At most ${ADDENDUM_MAX_BYTES} UTF-8 bytes — over the cap is rejected before any backend call. Blank = absent. The loop ledger records only addendum: true + addendumSha256, never the text.`
+        ),
+      extraInputs: z
+        .array(z.string())
+        .optional()
+        .describe(
+          `Any role: paths to TEXT files the runner reads itself and inlines into the task, in order, each as a labelled, fenced "Extra input N" block marked as reference data (not instructions) — the way to hand a role a draft or note under .sparra/ its read wall would refuse. At most ${EXTRA_INPUT_MAX_BYTES} bytes per file and ${EXTRA_INPUTS_TOTAL_MAX_BYTES} in total; a missing file, a directory, a binary file or one over a cap is refused before any backend call, naming it. A non-evaluator role is refused the holdout, verdicts, traces, evidence and other runner-owned .sparra/ files (symlinks resolved). Also: a brief/contract/addendum that names an existing .sparra/ file this role can't read is refused before launch — pass that file here.`
+        ),
+      existingTestCommand: z
+        .string()
+        .optional()
+        .describe(
+          'Evaluator ONLY: replaces exercise.existingTestCommand for THIS run (the evidence bundle and the judge\'s EXISTING TEST SUITE line); "" = run no existing suite. A non-empty value runs even when the project is not in existing mode, and must pass the contract-verify-line safety rule (a known runner or a build.verifyCommands entry, no chaining, no .sparra/ operand) — refused before any backend call otherwise. The config is not changed.'
         ),
       workspace: z.string().optional().describe("Working dir / artifact dir (default: project root)."),
       holdoutPath: z.string().optional().describe("Holdout file PATH (evaluator-only). Contents are never returned."),

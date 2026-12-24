@@ -127,6 +127,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
       verifyLint: true, contractAgreement: true, idleTimeout: true,
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
+      configPath: true, workspaceConfigPath: true, priorCritiqueHint: true, verifyAllowRefused: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -152,6 +153,9 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       verifyLint: [{ command: "npm test | tail", reason: "pipe" }],
       reportMissing: true, awaitingUser: true, contractMarkerWarning: "Not CONTRACT: AGREED.",
       resumeHint: { resumeSessionId: "session", resumeBackend: "codex", cliArgs: ["--resume-session", "session", "--resume-backend", "codex"] },
+      configPath: "/p/.sparra/config.yaml", workspaceConfigPath: "/q/.sparra/config.yaml",
+      priorCritiqueHint: { priorCritiquePaths: ["/p/.sparra/critiques/c1.critique.md"], note: "n" },
+      verifyAllowRefused: [{ command: "cargo test", reason: "program not configured" }],
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -161,8 +165,10 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
       "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
       "reportMissing", "awaitingUser", "contractMarkerWarning", "resumeHint",
+      "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
+      "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
@@ -181,6 +187,14 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
     expect(evaluator).not.toHaveProperty("traceDir");
     expect(evaluator).not.toHaveProperty("resultText");
     expect(worker).not.toHaveProperty("resultDigest");
+    // rr-inputs: the refused-line count rides both branches; the parent summary keeps the count, not the lines.
+    expect(worker.verifyAllowRefusedCount).toBe(1);
+    expect(evaluator.verifyAllowRefusedCount).toBe(1);
+    const parent = toParentSummary(worker) as Record<string, unknown>;
+    for (const k of ["configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefusedCount"]) expect(parent).toHaveProperty(k);
+    expect(parent).not.toHaveProperty("verifyAllowRefused");
+    for (const k of ["configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefusedCount"]) expect(PARENT_SAFE_FIELDS).toContain(k);
+    expect(PARENT_SAFE_FIELDS).not.toContain("verifyAllowRefused" as never);
 
     const accounted = new Set<keyof RoleRunResult>([
       ...directWorkerFields, ...directEvaluatorFields, "verdict", "verdictPath", "traceDir",
@@ -981,5 +995,92 @@ describe("endReason.permissionDenied rides BOTH payload branches (S1, A12)", () 
     const verdict = { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any;
     expect(buildRunRolePayload(baseResult({ roleKind: "evaluator", verdict, endReason }), 75).endReason).toEqual(endReason);
     expect(buildRunRolePayload(baseResult({ roleKind: "generator", endReason }), 75).endReason).toEqual(endReason);
+  });
+});
+
+// rr-inputs: extraInputs / existingTestCommand over MCP, and configPath on the MCP + CLI --json results.
+describe("run_role rr-inputs — parity, pre-probe validation, configPath", () => {
+  async function realCtx() {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-rr-inputs-mcp-")));
+    const paths = new Paths(dir);
+    await paths.ensureScaffold();
+    const { StateStore } = await import("../src/state.ts");
+    const ctx = { root: dir, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") } as unknown as Ctx;
+    return { dir, ctx };
+  }
+  const fakeSession = async () => ({
+    ok: true, subtype: "success", resultText: "done", sessionId: "s", costUsd: 0, tokens: 1, numTurns: 1,
+    hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+  });
+
+  it("toRunRoleRequest forwards extraInputs and keeps an empty existingTestCommand", () => {
+    const ctx = { root: "/tmp/x", paths: new Paths("/tmp/x"), config: defaultConfig() } as unknown as Ctx;
+    expect(toRunRoleRequest(ctx, { roleKind: "generator", brief: "b", extraInputs: ["a.md", "b.md"] }).extraInputs).toEqual(["a.md", "b.md"]);
+    expect(toRunRoleRequest(ctx, { roleKind: "evaluator", existingTestCommand: "" }).existingTestCommand).toBe("");
+    const bare = toRunRoleRequest(ctx, { roleKind: "evaluator" });
+    expect(bare).not.toHaveProperty("extraInputs");
+    expect(bare).not.toHaveProperty("existingTestCommand");
+  });
+
+  it("the REGISTERED schema accepts extraInputs (string[]) and existingTestCommand (string)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-rr-inputs-schema-"));
+    const realWrite = process.stdout.write;
+    try {
+      await startRunRoleServer(dir);
+    } finally {
+      process.stdout.write = realWrite;
+    }
+    const schema = z.object(mcpTools.shapes.get("run_role") as z.ZodRawShape);
+    expect(schema.safeParse({ roleKind: "evaluator", extraInputs: ["a"], existingTestCommand: "" }).success).toBe(true);
+    expect(schema.safeParse({ roleKind: "evaluator", extraInputs: "a" }).success).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const [label, args, error] of [
+    ["an unsafe override", { roleKind: "evaluator", existingTestCommand: "npm test; rm -rf ." }, /existingTestCommand "npm test; rm -rf \." refused/],
+    ["an override on a generator", { roleKind: "generator", brief: "b", existingTestCommand: "npm test" }, /existingTestCommand is evaluator-only/],
+    ["a missing extra input", { roleKind: "generator", brief: "b", extraInputs: ["/nope/never.md"] }, /extra input not found: \/nope\/never\.md/],
+  ] as const) {
+    it(`${label} → a tool error before the auto-mode probe`, async () => {
+      const { dir, ctx } = await realCtx();
+      const autoProbeFn = vi.fn(async () => {});
+      const runRoleFn = vi.fn(async () => baseResult({}));
+      const res = await handleRunRole(dir, args as never, undefined, {
+        loadCtxFn: (async () => ctx) as never, autoProbeFn: autoProbeFn as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never,
+      });
+      expect(res.isError).toBe(true);
+      expect(res.content[0]!.text).toMatch(error);
+      expect(autoProbeFn).not.toHaveBeenCalled();
+      expect(runRoleFn).not.toHaveBeenCalled();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("configPath rides the MCP run_role output and the CLI --json output", async () => {
+    const { dir, ctx } = await realCtx();
+    fs.writeFileSync(ctx.paths.config, "build: {}\n");
+    const { runRole } = await import("../src/build/roleRun.ts");
+    const runRoleFn = (req: Parameters<typeof runRole>[0]) => runRole({ ...req, runSessionFn: fakeSession as never });
+    const res = await handleRunRole(dir, { roleKind: "contract-generator", brief: "b" }, undefined, {
+      loadCtxFn: (async () => ctx) as never, autoProbeFn: (async () => {}) as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never,
+    });
+    expect(res.isError).toBeUndefined();
+    expect(JSON.parse(res.content[0]!.text).configPath).toBe(path.resolve(ctx.paths.config));
+
+    const { cmdRoleRun } = await import("../src/phases/role.ts");
+    let out = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((c: string | Uint8Array) => {
+      out += typeof c === "string" ? c : Buffer.from(c).toString();
+      return true;
+    });
+    try {
+      await cmdRoleRun(ctx, { kind: "contract-generator", "brief-text": "b", json: true }, runRoleFn as never, (async () => {}) as never);
+    } finally {
+      spy.mockRestore();
+    }
+    const line = out.split("\n").find((l) => l.startsWith("{") && l.includes("configPath"));
+    expect(line).toBeDefined();
+    expect(JSON.parse(line!).configPath).toBe(path.resolve(ctx.paths.config));
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

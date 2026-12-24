@@ -611,7 +611,7 @@ const SPARRA_OPERAND = /(?:^|[=/])\.sparra(?:\/|$)/;
 /** The reason a verify command reads a `.sparra/` path, or null. Checked BEFORE the executor rule:
  *  such a command may be allowlisted and still prove nothing, because `.sparra/` is gitignored and so
  *  absent from the worktree snapshot the evaluator grades — the file is simply not there. */
-function sparraOperandReason(cmd: string): string | null {
+export function sparraOperandReason(cmd: string): string | null {
   const hit = cmd.split(/\s+/).map((t) => t.replace(/^['"]+|['"]+$/g, "")).some((t) => SPARRA_OPERAND.test(t));
   return hit
     ? `reads a .sparra/ path — .sparra/ is gitignored, so its files are not in the evaluator's worktree snapshot ` +

@@ -234,7 +234,7 @@ exercise:
   runExistingTests: true
   sandbox: workspace-write    # read-only | workspace-write | danger-full-access — Codex evaluator's EXERCISE sandbox
                               #   (danger-full-access: opt-in, linked-worktree-gated, for an iOS/macOS gate Seatbelt denies outright)
-  existingTestCommand: ""      # auto-detected from CODEBASE_MAP.md if empty
+  existingTestCommand: ""      # auto-detected from CODEBASE_MAP.md if empty; an evaluator role-run may override it per-run (--existing-test-command / run_role existingTestCommand; "" = none)
   customRecipe: ""
   web: { startCommand: "", baseUrl: "http://localhost:3000" }
   ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios" }   # cli: the default xcodebuildmcp resolves to mobilebuildmcp (MobileBuildMCP's install name) when only that is on PATH; another value is used as written; "" → raw xcrun/xcodebuild; `sparra init` writes the one it finds for an Apple project. platform: "macos" runs the .app on the host + verifies via XCUITest; iOS guidance always carries the screenshot + animation contact-sheet recipe (see docs/ios.md)
@@ -321,6 +321,24 @@ These knobs were never changed by any project and are now fixed in code (they ar
 - **`build.env`** — a string map of environment variables injected into the build's real execution surfaces: agent SDK sessions, evaluator `mcp__exercise__run_command` spawns, and the harness verify/measure command executor. Values must be strings; `FOO: 1`, booleans, objects, and null are rejected at config load with the key named. Sparra merges this map over `process.env` before injection because both shipped SDKs replace inherited env when an env object is supplied; `PATH`, auth variables, and other process env entries are always preserved — a key on the [`build.env` denylist](#buildenv-denylist) is rejected at config load, so it can never override them. Ordinary keys (`DEVELOPER_DIR`, `CI`, `TMPDIR`, …) work as before. Empty/missing `env` preserves prior behavior. `build.env` is a command-bearing field: a config that sets it needs [`sparra trust`](#repo-content-trust-sparra-trust).
 - **default writable-scratch env layer (all sandboxed build sessions)** — the **evaluator**, the **contract-evaluator**, the **generator/writer**, and the **contract-negotiation** sessions run under a native sandbox / an unwritable `$HOME`, which EPERMs otherwise-innocent tooling *before any Sparra code runs*: Vitest's `node_modules/.vite-temp` + `/var/folders` temp writes, the tsx launcher's IPC socket **path** under `os.tmpdir()`, and clang's `~/.cache/clang/ModuleCache`. (The redirect fixes the socket *path*'s writability only — the sandbox still denies unix-socket `listen(2)` as **policy**; so the judge/evaluator sessions ALSO set **`SPARRA_JUDGE_SANDBOX=1`**, under which every real-CLI/tsx-subprocess suite vitest-SKIPS visibly (shared `test/helpers/judgeEnv.ts`), leaving the full suite EXPECTED green and a nonzero exit a REAL signal — no longer UN-RUN / mixed (EXCEPT the runner's own worker/reporter-RPC-timeout signature: whole files aborting on `Timeout calling "onTaskUpdate"`/`onCollected` with zero failing assertions is runner CPU saturation → UN-RUN, confirmed by an isolation re-run, never an artifact FAIL — see [backends → KNOWN RUNNER LIMITS](backends.md#known-runner-limits-cpu-saturation-flake)); see [backends → known-capability matrix](backends.md#known-sandbox-capability-matrix-surfaced-to-the-judge).) So for those sessions Sparra injects a **default env layer** (`src/build/judgeScratch.ts`, `createSandboxSessionEnv`) that redirects `TMPDIR`, `CLANG_MODULE_CACHE_PATH`, and `SWIFTPM_CACHE_DIR`. `TMPDIR` + `CLANG_MODULE_CACHE_PATH` point at a fresh **per-run writable scratch dir** (`<tmp>/sprj-<hex>/…`, regenerable), while **`SWIFTPM_CACHE_DIR`** points at a **durable, worktree-local** cache (`<tmp>/sparra-swiftpm/<hash>`, keyed on the workspace) so an **offline** `swift build` reuses what the provisioning-time **SwiftPM prewarm** (`git.provisionDeps.swiftPackages`) resolved. **Precedence** (lowest→highest): `process.env` → the scratch defaults → your `build.env` — so a `build.env` override of any of those keys still wins, unrelated process env is preserved, and (unlike `build.env`, which can be empty) the scratch keys always reach the SDK. Reviewer/contract-generator roles are untouched (they get the plain merged `build.env`, no scratch keys added). This is independent of `exercise.sandbox`: it only redirects temp/cache roots, it never widens write scope over the tracked source. See [backends](backends.md#per-role-sandbox-codex--the-worktree-safety-gate).
 - **`build.extraReadDirs`** — extra directories the build (generator **and** evaluator) may **read**, beyond the work dir and repo root — added to each backend's `additionalDirectories`. For large assets you don't want in git: pre-stage them once (e.g. a face-recognition model under `~/.cache/…`) and list the dir here, so the sandboxed build reads it **without committing it or opening network**. Paths may be absolute, `~`-prefixed, or relative to the repo root. (Codex grants read+write to these within its sandbox; Claude grants read with writes still gated — treat as read-only intent.)
+
+### Which config a role-run used (`configPath`)
+
+Every `run_role` / `role run --json` result carries `configPath`: the absolute path of the `.sparra/config.yaml`
+that was loaded, or `"defaults"` when there was none. A role-run always uses the config of the project root it was
+started from. When its `workspace` is in a *different* git repo (compared by `git rev-parse --git-common-dir`, so a
+linked worktree of the project counts as the same repo) that has its own `.sparra/config.yaml`, that file is NOT
+applied: the result also carries `workspaceConfigPath` plus a warning and an `errors` line saying so. Start the run
+from that repo's root to use its config.
+
+### Per-run existing-suite override (`existingTestCommand`)
+
+An evaluator role-run can replace `exercise.existingTestCommand` for one run: `--existing-test-command "<cmd>"`
+(CLI `role run --kind evaluator` / `eval`) or `existingTestCommand` (MCP `run_role`). It feeds both the harness
+evidence bundle and the judge's EXISTING TEST SUITE line; `""` runs no existing suite. A non-empty value runs even
+when the project is not in `existing` mode or `runExistingTests` is off, and must pass the same rule as a contract
+verify line (a known runner or a `build.verifyCommands` entry, no chaining/redirect, no `.sparra/` operand) or the
+run is refused before any backend call. The config file and the loaded config are not changed.
 
 ## Role scratch & disk space (`scratch`, `disk`)
 

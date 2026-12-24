@@ -30,6 +30,13 @@ this run with `--addendum "<text>"` (MCP `addendum`, max 4096 bytes); it is appe
 
 Images and other files a role must read live outside `.sparra/`: under `.sparra/` the walled roles
 can read only `.sparra/briefs/` and `.sparra/contracts/`, so anything else there is refused.
+To hand a role a text file it can't read (an earlier draft in `.sparra/drafts/`, a loop note), pass
+it with `--extra-input <path>` (repeatable; MCP `extraInputs`): the runner inlines it as labelled
+reference data (≤64 KiB each, ≤256 KiB total). A brief, contract or addendum that names an existing
+`.sparra/` file the role can't read is refused before launch, naming the path — add it as an extra
+input (or, for a re-critique, `priorCritiquePaths`). An evaluator can swap the existing-suite command
+for one run with `--existing-test-command "<cmd>"` (`""` = none). Every result names the config it
+used in `configPath`.
 
 ## Full-engine checkpoints
 

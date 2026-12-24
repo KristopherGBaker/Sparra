@@ -308,3 +308,43 @@ describe("rr-report: a limit-stopped run's resumeHint.cliArgs are accepted by th
     expect(req.resumeBackend).toBe("claude");
   });
 });
+
+describe("rr-inputs — --extra-input (any role) and --existing-test-command (evaluator only)", () => {
+  const ctxFor = () => ({ root: tmp, paths: new Paths(tmp), config: defaultConfig(), store: StateStore.create(new Paths(tmp), "greenfield") });
+
+  it("repeatable --extra-input is accepted and parses to extraInputs [A, B], for a contract-generator and an evaluator", () => {
+    const argv = ["role", "run", "--kind", "contract-generator", "--brief", briefPath, "--extra-input", "A", "--extra-input", "B", "--json"];
+    expectAccepted(argv, "role run --extra-input ×2");
+    expect(validateRoleRunFlags(ctxFor(), parse(argv).flags).extraInputs).toEqual(["A", "B"]);
+    expectAccepted(["role", "run", "--kind", "evaluator", "--extra-input", "A", "--json"], "evaluator --extra-input");
+    expect(validateRoleRunFlags(ctxFor(), parse(["role", "run", "--kind", "evaluator", "--extra-input", "A"]).flags).extraInputs).toEqual(["A"]);
+    const bare = acceptArgv(["role", "run", "--kind", "generator", "--brief", briefPath, "--extra-input"], { root: tmp });
+    expect(bare.accepted).toBe(false);
+  });
+
+  it("eval --existing-test-command is accepted; \"\" is kept; the bare flag and a non-evaluator kind are rejected", () => {
+    expectAccepted(["eval", ".", "--existing-test-command", "npm test"], "eval --existing-test-command");
+    const { flags } = parse(["eval", ".", "--existing-test-command", "npm test"]);
+    expect(validateRoleRunFlags(ctxFor(), { ...flags, kind: "evaluator" }).existingTestCommand).toBe("npm test");
+    const empty = parse(["role", "run", "--kind", "evaluator", "--existing-test-command", ""]);
+    expect(empty.flags["existing-test-command"]).toBe("");
+    expect(validateRoleRunFlags(ctxFor(), empty.flags).existingTestCommand).toBe("");
+    expect(acceptArgv(["eval", ".", "--existing-test-command"], { root: tmp }).accepted).toBe(false);
+    expect(() => validateRoleRunFlags(ctxFor(), parse(["role", "run", "--kind", "evaluator", "--existing-test-command"]).flags)).toThrow(/needs one value/);
+    const gen = acceptArgv(["role", "run", "--kind", "generator", "--brief", briefPath, "--existing-test-command", "npm test"], { root: tmp });
+    expect(gen.accepted).toBe(false);
+    expect(gen.reason).toMatch(/existingTestCommand is evaluator-only/);
+    expect(acceptArgv(["eval", ".", "--existing-test-command", "npm test; rm -rf ."], { root: tmp }).accepted).toBe(false);
+  });
+
+  it("the bridge maps extraInputs (each path-guarded) and existingTestCommand to flags the validator accepts", () => {
+    const extra = path.join(tmp, "notes.md");
+    fs.writeFileSync(extra, "notes\n");
+    const { spec } = buildRoleSpec({ workspace: tmp, kind: "evaluator", extraInputs: [extra], existingTestCommand: "" }, [tmp]);
+    const at = spec.args.indexOf("--extra-input");
+    expect(fs.realpathSync(spec.args[at + 1]!)).toBe(fs.realpathSync(extra));
+    expect(spec.args.slice(spec.args.indexOf("--existing-test-command"))).toEqual(["--existing-test-command", "", "--json"]);
+    expectAccepted(spec.args, "bridge buildRoleSpec evaluator + rr-inputs");
+    expect(() => buildRoleSpec({ workspace: tmp, kind: "evaluator", extraInputs: ["/etc/passwd"] }, [tmp])).toThrow();
+  });
+});

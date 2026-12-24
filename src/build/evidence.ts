@@ -252,7 +252,12 @@ export interface EvidencePlan {
  * empty `existingTestCommand` adds nothing. Trimmed and de-duplicated; the first occurrence keeps its
  * slot. `root` is the workspace the commands run in (the extractor's lone-path rule resolves there).
  */
-export function assembleEvidencePlan(ctx: Ctx, contractText: string, root: string = ctx.root): EvidencePlan {
+export function assembleEvidencePlan(
+  ctx: Ctx,
+  contractText: string,
+  root: string = ctx.root,
+  opts: EvidenceSuiteOpts = {}
+): EvidencePlan {
   const entries = extractVerifyEntries(contractText, { root, gates: ctx.config.build.verifyCommands });
   const commands = [...entries.commands];
   for (const raw of ctx.config.build.verifyCommands) {
@@ -260,10 +265,8 @@ export function assembleEvidencePlan(ctx: Ctx, contractText: string, root: strin
     if (!entry || entries.commands.some((c) => coversGate(c, entry))) continue;
     if (namesGate(entries.scanText, entry)) commands.push(entry);
   }
-  const ex = ctx.config.exercise;
-  if (ctx.store.data.mode === "existing" && ex.runExistingTests && ex.existingTestCommand.trim()) {
-    commands.push(ex.existingTestCommand);
-  }
+  const suite = existingSuiteCommand(ctx, opts);
+  if (suite) commands.push(suite);
   const dedupe = (list: string[]) => [...new Set(list.map((c) => c.trim()).filter(Boolean))];
   return {
     commands: dedupe(commands),
@@ -272,6 +275,21 @@ export function assembleEvidencePlan(ctx: Ctx, contractText: string, root: strin
     rejected: entries.rejected,
     missingSection: entries.missingSection,
   };
+}
+
+/** A per-run existing-suite override (evaluator `existingTestCommand`): replaces
+ *  `exercise.existingTestCommand` for one run without touching the config. `""` = run no suite. */
+export interface EvidenceSuiteOpts {
+  existingTestCommand?: string;
+}
+
+/** The existing-suite command a run adds, or "" for none. No override → the config's, only for an
+ *  `existing` project with `exercise.runExistingTests` on. A non-empty override always runs (the
+ *  conductor asked for it); `""` drops the suite. */
+export function existingSuiteCommand(ctx: Ctx, opts: EvidenceSuiteOpts = {}): string {
+  if (opts.existingTestCommand !== undefined) return opts.existingTestCommand.trim();
+  const ex = ctx.config.exercise;
+  return ctx.store.data.mode === "existing" && ex.runExistingTests ? ex.existingTestCommand.trim() : "";
 }
 
 /** The commands of {@link assembleEvidencePlan} — what the bundle hands the runner (and what the
@@ -600,7 +618,7 @@ function treeWatch(dir: string, t: EvidenceTreeDeps, notes: string[]) {
 
 /** Options of {@link computeHarnessEvidence}: `logFor` names command `index`'s log file (1-based;
  *  `rerun` for its rerun) — absent ⇒ no logs are written. */
-export interface EvidenceComputeOpts {
+export interface EvidenceComputeOpts extends EvidenceSuiteOpts {
   logFor?: (index: number, rerun: boolean) => string;
 }
 
@@ -647,7 +665,7 @@ export async function computeHarnessEvidence(
   const tree = treeWatch(workspaceDir, d.treeFn, notes);
   const gateDirtied: GateDirtied[] = [];
 
-  const plan = assembleEvidencePlan(ctx, contractText, workspaceDir);
+  const plan = assembleEvidencePlan(ctx, contractText, workspaceDir, { existingTestCommand: opts.existingTestCommand });
   const all = plan.commands;
   const toRun = all.slice(0, EVIDENCE_MAX_COMMANDS);
   const omitted = all.length - toRun.length;
@@ -897,10 +915,12 @@ export async function prepareHarnessEvidence(
   workspaceDir: string,
   contractText: string,
   file: string,
-  deps: Partial<EvidenceDeps> = {}
+  deps: Partial<EvidenceDeps> = {},
+  opts: EvidenceSuiteOpts = {}
 ): Promise<HarnessEvidence> {
   const bundle = await computeHarnessEvidence(ctx, workspaceDir, contractText, deps, {
     logFor: (index, rerun) => ctx.paths.evidenceLogFile(file, index, rerun),
+    existingTestCommand: opts.existingTestCommand,
   });
   const block = renderHarnessEvidence(bundle);
   try {

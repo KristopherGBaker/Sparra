@@ -405,7 +405,7 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
     expect(r.refused).toBeUndefined();
   });
 
-  it("names the refused calls from the stream: first 10 in order, input ≤100 chars (S1, A11)", async () => {
+  it("names the refused calls from the stream: first 5 + gap marker + last 5 in order, input ≤100 chars (S1, A11, rr-inputs 9)", async () => {
     const denials = Array.from({ length: 12 }, (_, i) =>
       i % 2
         ? { tool_name: "Write", tool_use_id: `t${i}`, tool_input: { file_path: `/ws/f${i}.ts`, content: "SECRET BODY" } }
@@ -416,11 +416,13 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
       makeCtx(),
     );
     expect(r.permissionDenials).toBe(12);
-    expect(r.permissionDenied).toHaveLength(10);
-    expect(r.permissionDenied!.map((d) => d.tool)).toEqual(["Bash", "Write", "Bash", "Write", "Bash", "Write", "Bash", "Write", "Bash", "Write"]);
+    expect(r.permissionDenied).toHaveLength(11);
+    expect(r.permissionDenied!.map((d) => d.tool)).toEqual(["Bash", "Write", "Bash", "Write", "Bash", "…", "Write", "Bash", "Write", "Bash", "Write"]);
+    expect(r.permissionDenied![5]).toEqual({ tool: "…", input: "2 refusals omitted" });
     for (const d of r.permissionDenied!) expect(d.input.length).toBeLessThanOrEqual(100);
     expect(r.permissionDenied![0]!.input).toBe(denials[0]!.tool_input.command!.slice(0, 100));
     expect(r.permissionDenied![1]!.input).toBe("/ws/f1.ts");
+    expect(r.permissionDenied![10]!.input).toBe("/ws/f11.ts");
     expect(JSON.stringify(r.permissionDenied)).not.toContain("SECRET BODY");
     // the runner's untruncated copy (for redact-then-truncate) holds the full command
     expect(r.permissionDeniedFull![0]!.input).toBe(denials[0]!.tool_input.command);
@@ -438,6 +440,18 @@ describe("consumeQuery — terminal results survive the SDK's trailing exit-thro
     );
     expect(bare.permissionDenied).toEqual([{ tool: "Bash", input: "" }]);
     expect(JSON.stringify(bare.permissionDenied)).not.toContain("undefined");
+  });
+
+  it("rr-inputs 9: 23 denials → 1–5, a 13-omitted gap marker, 19–23; 10 denials → all, no marker", () => {
+    const mk = (n: number) => Array.from({ length: n }, (_, i) => ({ tool_name: "Bash", tool_input: { command: `cmd${i + 1}` } }));
+    const named = namePermissionDenials(mk(23));
+    expect(named.map((d) => d.input)).toEqual([
+      "cmd1", "cmd2", "cmd3", "cmd4", "cmd5", "13 refusals omitted", "cmd19", "cmd20", "cmd21", "cmd22", "cmd23",
+    ]);
+    expect(named[5]).toEqual({ tool: "…", input: "13 refusals omitted" });
+    const ten = namePermissionDenials(mk(10));
+    expect(ten.map((d) => d.input)).toEqual(Array.from({ length: 10 }, (_, i) => `cmd${i + 1}`));
+    expect(ten.some((d) => d.tool === "…")).toBe(false);
   });
 
   it("a non-Bash, non-path input falls back to compact JSON", () => {

@@ -8,7 +8,7 @@
  * dump, or holdout text.
  *
  * Every request-supplied path (`root`/`workspace`, `briefPath`, `contractPath`, `holdoutPath`,
- * `worktree`, `unitWorktree`) goes through U1's `resolveWithinAllowlist` BEFORE the core runner is
+ * `worktree`, `unitWorktree`, each `extraInputs` entry) goes through U1's `resolveWithinAllowlist` BEFORE the core runner is
  * ever called; `holdoutPath` is forwarded as `--holdout <path>` and never opened here.
  *
  * (The full-unit `/unit` endpoint that used to live beside it, in `handlers/conductor.ts`, was removed
@@ -65,6 +65,8 @@ const roleSchema = z
     unitWorktree: z.string().optional(),
     budget: z.number().optional(),
     maxTurns: z.number().optional(),
+    extraInputs: z.array(z.string()).optional(),
+    existingTestCommand: z.string().optional(),
   })
   .strict()
   .refine((b) => b.root !== undefined || b.workspace !== undefined, {
@@ -107,6 +109,11 @@ export function buildRoleSpec(
     args.push("--unit-worktree", resolveWithinAllowlist(b.unitWorktree, roots));
   if (b.budget !== undefined) args.push("--budget", String(b.budget));
   if (b.maxTurns !== undefined) args.push("--max-turns", String(b.maxTurns));
+  // Each extra input is a request-supplied PATH: guarded like every other one, forwarded as an arg,
+  // and never opened here (the runner reads it, inside its own input checks).
+  for (const p of b.extraInputs ?? []) args.push("--extra-input", resolveWithinAllowlist(p, roots));
+  // Evaluator-only; `""` (no existing suite) is forwarded as a real value, the CLI validates the rest.
+  if (b.existingTestCommand !== undefined) args.push("--existing-test-command", b.existingTestCommand);
   args.push("--json");
   return { spec: { args, cwd: target }, target };
 }

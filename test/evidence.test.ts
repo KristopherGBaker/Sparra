@@ -104,6 +104,45 @@ describe("assembleEvidenceCommands", () => {
   });
 });
 
+describe("rr-inputs 11 — the per-run existingTestCommand override", () => {
+  const c = contract("npm run typecheck");
+
+  it("replaces the config suite for one run; \"\" drops it; greenfield still runs a non-empty one; config unchanged", async () => {
+    const ctx = makeCtx("existing");
+    ctx.config.exercise.runExistingTests = true;
+    ctx.config.exercise.existingTestCommand = "npm test";
+    const before = JSON.stringify(ctx.config);
+    const over = assembleEvidencePlan(ctx, c, ctx.root, { existingTestCommand: "npm test -- test/a.test.ts" });
+    expect(over.commands).toEqual(["npm run typecheck", "npm test -- test/a.test.ts"]);
+    expect(over.commands).not.toContain("npm test");
+    expect(assembleEvidencePlan(ctx, c, ctx.root, { existingTestCommand: "" }).commands).toEqual(["npm run typecheck"]);
+    expect(assembleEvidencePlan(ctx, c, ctx.root).commands).toEqual(["npm run typecheck", "npm test"]);
+    const green = makeCtx("greenfield");
+    green.config.exercise.runExistingTests = false;
+    expect(assembleEvidencePlan(green, c, green.root, { existingTestCommand: "npm test -- test/a.test.ts" }).commands).toContain("npm test -- test/a.test.ts");
+    expect(JSON.stringify(ctx.config)).toBe(before);
+
+    const { existingTestsText } = await import("../src/build/modeText.ts");
+    expect(existingTestsText(ctx, "npm test -- test/a.test.ts")).toContain("`npm test -- test/a.test.ts`");
+    expect(existingTestsText(ctx, "")).toBe("");
+    expect(existingTestsText(green, "npm test -- test/a.test.ts")).toMatch(/^EXISTING TEST SUITE: .*npm test -- test\/a\.test\.ts/);
+    expect(existingTestsText(ctx)).toContain("`npm test`");
+  });
+
+  it("the bundle runs the override (computeHarnessEvidence / prepareHarnessEvidence thread it)", async () => {
+    const ctx = makeCtx("existing");
+    ctx.config.exercise.runExistingTests = true;
+    ctx.config.exercise.existingTestCommand = "npm test";
+    const run = fakeRunner();
+    await computeHarnessEvidence(ctx, ctx.root, c, fixed({ runCommandFn: run.fn }), { existingTestCommand: "npm test -- test/a.test.ts" });
+    expect(run.calls.map((x) => x.command)).toEqual(["npm run typecheck", "npm test -- test/a.test.ts"]);
+    const run2 = fakeRunner();
+    const file = path.join(ctx.paths.evidence, "x.evidence.json");
+    await prepareHarnessEvidence(ctx, ctx.root, c, file, fixed({ runCommandFn: run2.fn, writeFn: async () => {} }), { existingTestCommand: "" });
+    expect(run2.calls.map((x) => x.command)).toEqual(["npm run typecheck"]);
+  });
+});
+
 describe("computeHarnessEvidence — the safety rule and config threading", () => {
   it("never hands an unsafe command to the runner; the safe one in the same contract runs", async () => {
     const ctx = makeCtx();

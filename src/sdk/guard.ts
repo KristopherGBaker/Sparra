@@ -95,9 +95,22 @@ export function formatOptions(ctx: Ctx): FormatOptions {
 export function scopedWriterGuard(
   ctx: Ctx,
   writeRoots: string[],
-  opts: { format?: boolean; verify?: boolean; verifyInPlace?: boolean; onWorktreeBoundary?: boolean; unitWorktreeGit?: boolean; reportWarning?: { maxTurns?: number } } & RoleHookOpts = {}
+  opts: {
+    format?: boolean;
+    verify?: boolean;
+    verifyInPlace?: boolean;
+    onWorktreeBoundary?: boolean;
+    unitWorktreeGit?: boolean;
+    reportWarning?: { maxTurns?: number };
+    /** The agreed contract's verify lines `contractVerifyAllowList` accepted: appended to the SAME
+     *  strict allow-hook's prefixes, and only when verify is on (they never enable it themselves). */
+    contractVerifyCommands?: string[];
+  } & RoleHookOpts = {}
 ): Guard {
-  const verifyCommands = opts.verify && (ctx.store.data.build.branch || opts.verifyInPlace || opts.onWorktreeBoundary) ? ctx.config.build.verifyCommands : [];
+  const verifyCommands =
+    opts.verify && (ctx.store.data.build.branch || opts.verifyInPlace || opts.onWorktreeBoundary) && ctx.config.build.verifyCommands.length
+      ? [...ctx.config.build.verifyCommands, ...(opts.contractVerifyCommands ?? [])]
+      : [];
   let hooks = scopedWriterHooks(writeRoots, ctx.config.permission.denyBashContains, verifyCommands, {
     readScopes: opts.readScopes,
     extraDeny: opts.extraDeny,

@@ -414,29 +414,44 @@ export async function consumeQuery(
   return result;
 }
 
-/** How many refused calls `permissionDenied` names, and how much of each input it keeps. */
+/** How many refused calls `permissionDenied` names in full: all of them up to this many; beyond it the
+ *  first {@link PERMISSION_DENIED_HEAD} and last {@link PERMISSION_DENIED_TAIL} around a gap marker. */
 export const MAX_PERMISSION_DENIED = 10;
+export const PERMISSION_DENIED_HEAD = 5;
+export const PERMISSION_DENIED_TAIL = 5;
+/** The tool name of the gap marker between the kept head and tail refusals. */
+export const PERMISSION_DENIED_GAP_TOOL = "…";
 /** Bound on the UNTRUNCATED input kept for the runner's redact-then-truncate pass. */
 export const PERMISSION_DENIED_FULL_LEN = 4096;
 
-/** Name the refused calls in a result's `permission_denials` (`{ tool_name, tool_input }[]`): the
- *  first {@link MAX_PERMISSION_DENIED}, in order, each as tool + the first `maxLen` (default 100)
+/** Name the refused calls in a result's `permission_denials` (`{ tool_name, tool_input }[]`): all of
+ *  them when there are at most {@link MAX_PERMISSION_DENIED}; otherwise the first five and the LAST
+ *  five (the ones that explain how the run ended), in order, around one gap marker
+ *  `{ tool: "…", input: "<N> refusals omitted" }`. Each as tool + the first `maxLen` (default 100)
  *  chars of its Bash command, else its target path/pattern ({@link denialTarget}), else its compact
  *  JSON input. A missing input reads as `""`. The count stays the ground truth (`permissionDenials`). */
 export function namePermissionDenials(denials: unknown[], maxLen = PERMISSION_DENIED_INPUT_LEN): PermissionDenied[] {
-  return denials.slice(0, MAX_PERMISSION_DENIED).map((d) => {
-    const { tool_name, tool_input } = (d ?? {}) as { tool_name?: unknown; tool_input?: unknown };
-    const tool = typeof tool_name === "string" ? tool_name : "";
-    let input = "";
-    if (tool_input && typeof tool_input === "object") {
-      const cmd = (tool_input as { command?: unknown }).command;
-      input =
-        tool === "Bash" && typeof cmd === "string"
-          ? cmd
-          : denialTarget(tool_input, maxLen) || (Object.keys(tool_input).length ? JSON.stringify(tool_input) : "");
-    }
-    return { tool, input: input.slice(0, maxLen) };
-  });
+  if (denials.length <= MAX_PERMISSION_DENIED) return denials.map((d) => nameDenial(d, maxLen));
+  const omitted = denials.length - PERMISSION_DENIED_HEAD - PERMISSION_DENIED_TAIL;
+  return [
+    ...denials.slice(0, PERMISSION_DENIED_HEAD).map((d) => nameDenial(d, maxLen)),
+    { tool: PERMISSION_DENIED_GAP_TOOL, input: `${omitted} refusals omitted` },
+    ...denials.slice(-PERMISSION_DENIED_TAIL).map((d) => nameDenial(d, maxLen)),
+  ];
+}
+
+function nameDenial(d: unknown, maxLen: number): PermissionDenied {
+  const { tool_name, tool_input } = (d ?? {}) as { tool_name?: unknown; tool_input?: unknown };
+  const tool = typeof tool_name === "string" ? tool_name : "";
+  let input = "";
+  if (tool_input && typeof tool_input === "object") {
+    const cmd = (tool_input as { command?: unknown }).command;
+    input =
+      tool === "Bash" && typeof cmd === "string"
+        ? cmd
+        : denialTarget(tool_input, maxLen) || (Object.keys(tool_input).length ? JSON.stringify(tool_input) : "");
+  }
+  return { tool, input: input.slice(0, maxLen) };
 }
 
 /** Normalize the SDK's epoch (seconds or ms) to ms. */
