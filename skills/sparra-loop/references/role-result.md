@@ -41,6 +41,10 @@ emptyCompletion: boolean?
 noProgress: boolean?
 verifyGateWarning: string?
 remapCount: number?
+reportMissing: true? # writer only: files changed but no completion report, even after the ONE report re-ask (or build.jsonReask off) — the work landed: resume for the report or read the diff, never re-run
+awaitingUser: true? # any role: the final text ends by asking or waiting for the user ("?", "waiting for your go", "You asked me to stop…") — nobody answers a headless role
+contractMarkerWarning: string? # contract-evaluator only: the critique MENTIONS a marker but parsed as rejected (negated/quoted/conditional/mid-sentence) — the first such line, ≤300 chars
+resumeHint: object? # set with limitHit + a sessionId: { resumeSessionId, resumeBackend, cliArgs: ["--resume-session", id, "--resume-backend", be], resetAt?: ISO }
 unitWorktree: object?
 promptDrift: object?
 errors: string[]?
@@ -67,7 +71,16 @@ sandbox/simulator), not a bounce for the generator. It holds only normalized, ho
 assertion ids and numbers, and is in the parent summary.
 
 `resultDigest` is the only optional worker synthesis and may index, never replace, control data.
-Recovered generator reports retain both `resultText` and the recovery note in `errors`.
+Recovered generator reports retain both `resultText` and the recovery note in `errors`. A writer's
+`resultText`/`generatorReportPath`/`outPath` is its real report even when a later short reply came
+after it (e.g. a background shell finishing): that reply is appended under `## Later replies`.
+A persistence failure (verdict, critique, review, report, `--out`, contract, loop ledger) is an
+`errors` entry naming the artifact and code, with that path field absent — the verdict, scores,
+session id and cost are still returned; a `verdict NOT written … not auditable` line means no
+verdict file exists to audit. `contractAgreed` now also accepts a marker closing a completed sentence
+(`…in revision 3. **CONTRACT: AGREED.**`); `contractMarkerWarning` explains a refused mention.
+`resumeHint.cliArgs` are the exact `sparra role run` flags for a limit-stopped run; MCP passes the
+two ids as `resumeSessionId`/`resumeBackend`.
 
 The evaluator payload contains normalized verdict fields and `verdictPath`, but omits
 `resultText` and `traceDir`; its raw output and trace can contain holdout evidence. Other roles

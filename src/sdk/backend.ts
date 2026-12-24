@@ -190,6 +190,10 @@ export interface AgentResult {
   ok: boolean;
   subtype: string;
   resultText: string;
+  /** Every non-empty `success` result text the session yielded, in order (Claude backend; absent
+   *  elsewhere). `resultText` is always the last of them. A later reply (e.g. after a background
+   *  shell's notification) must not erase an earlier report — see `selectReportText`. */
+  resultTexts?: string[];
   /** Parsed structured output when `outputSchema` was requested and produced. */
   structured?: unknown;
   sessionId: string;

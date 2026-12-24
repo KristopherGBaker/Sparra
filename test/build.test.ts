@@ -3881,3 +3881,33 @@ describe("cmdBuild — an ungraded (mostly un-run) round is inconclusive (unit e
     expect(await run(2)).not.toBe("passed");
   });
 });
+
+// rr-report: a round whose verdict file could not be written (ENOSPC) keeps its grade but records NO
+// verdictPath — and the claim-gap append to that (absent) file cannot throw ENOSPC a second time.
+describe("cmdBuild — a round with verdictWriteError (rr-report)", () => {
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+
+  it("completes without throwing, records no verdictPath, and skips the claim-gap append", async () => {
+    const { ctx, dir } = await makeCtx({ maxRoundsPerItem: 1, escalateAfterRounds: 0 });
+    const verdict: Verdict = { ...makeVerdict(false), assertions: [{ id: 1, pass: false, evidence: "broken" }] };
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      // The generator CLAIMS #1 passed; the evaluator says it failed → a calibration gap.
+      generateItem: async () => genOut({ assertionsClaimed: [{ id: 1, claim: "pass" }] }),
+      evaluateItem: async () =>
+        evalOut(false, { verdict, verdictWriteError: "item-001 round 1: verdict NOT written to x (ENOSPC) — this verdict is not auditable on disk" }),
+    };
+    await expect(cmdBuild(ctx, { workspaceOverride: dir }, deps)).resolves.toBeDefined();
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(st.lastScore).toBe(30); // the grade is kept
+    expect(st.lastVerdict?.round).toBe(1);
+    expect(st.lastVerdict).not.toHaveProperty("verdictPath");
+    const recs = readAttemptLedger(buildAttemptLedgerPath(ctx.paths, ctx.store.data.build.runId!, "item-001"));
+    expect(recs.length).toBeGreaterThan(0);
+    for (const r of recs) expect(r.verdictPath).toBeNull();
+    // Nothing was appended to a verdict file that was never written.
+    expect(fs.existsSync(ctx.paths.verdictFile("item-001", 1, ctx.store.data.build.runId))).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

@@ -50,6 +50,20 @@ describe("toParentSummary (the holdout wall)", () => {
     expect(s.remapCount).toBe(3);
   });
 
+  it("rr-report: keeps reportMissing / awaitingUser / contractMarkerWarning / resumeHint, still drops the raw fields", () => {
+    const resumeHint = { resumeSessionId: "s-1", resumeBackend: "claude", cliArgs: ["--resume-session", "s-1", "--resume-backend", "claude"], resetAt: "2026-01-01T00:00:00.000Z" };
+    const s = toParentSummary({
+      ...fullEnvelope(), roleKind: "generator", verdict: undefined,
+      reportMissing: true, awaitingUser: true, contractMarkerWarning: "Not CONTRACT: AGREED.", resumeHint,
+    }) as Record<string, unknown>;
+    expect(s.reportMissing).toBe(true);
+    expect(s.awaitingUser).toBe(true);
+    expect(s.contractMarkerWarning).toBe("Not CONTRACT: AGREED.");
+    expect(s.resumeHint).toEqual(resumeHint);
+    for (const f of ["resultText", "resultDigest", "traceDir"]) expect(s[f]).toBeUndefined();
+    expect(JSON.stringify(s)).not.toContain(CANARY);
+  });
+
   it("drops holdout-bearing fields and the canary", () => {
     const s = toParentSummary(fullEnvelope()) as Record<string, unknown>;
     for (const f of HOLDOUT_BEARING_FIELDS) expect(s[f]).toBeUndefined();

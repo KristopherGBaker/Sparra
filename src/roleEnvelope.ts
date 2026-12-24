@@ -1,6 +1,7 @@
 import type { RoleKind, RoleRunResult } from "./build/roleRun.ts";
+import { matchMarkerLine, type MarkerMatch } from "./util/extract.ts";
 
-/** The line-anchored marker a `contract-evaluator` emits in its critique to signal the contract is
+/** The marker a `contract-evaluator` emits in its critique to signal the contract is
  *  agreed. Single source of truth: the build-loop negotiator and the envelope builder both use it,
  *  so a conductor reads the structured {@link RunRolePayload.contractAgreed} boolean instead of
  *  re-parsing prose. */
@@ -39,21 +40,35 @@ const MAX_CAVEAT_LEN = 400;
  * a judge that writes its conditions as a paragraph yields `agreed-with-caveats` with an empty list,
  * which still beats reporting a flat rejection.
  */
-function isMarker(line: string, marker: string): boolean {
-  return new RegExp("^[\\s>#*_`-]*" + marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\\s.!?,;:*_`)\\]]*$", "i").test(line);
+/** The shared marker rule ({@link matchMarkerLine} — the same one `hasMarker` uses), case-insensitive. */
+function markerMatch(line: string, marker: string): MarkerMatch | null {
+  return matchMarkerLine(line, marker, { ignoreCase: true });
 }
 
-/** True when `line` is, on its own, an agreement marker in EITHER form — the same decoration-tolerant
- *  match {@link parseContractAgreement} uses (`**CONTRACT: AGREED**`, `> CONTRACT: AGREED.`, …). */
+function isMarker(line: string, marker: string): boolean {
+  return markerMatch(line, marker) !== null;
+}
+
+/** Either form's match on `line`, the caveated form first (it contains the bare one). */
+function agreementMatch(line: string): MarkerMatch | null {
+  return markerMatch(line, CONTRACT_AGREED_WITH_CAVEATS_MARKER) ?? markerMatch(line, CONTRACT_AGREED_MARKER);
+}
+
+/** True when `line` is, on its OWN, an agreement marker in EITHER form — the decoration-tolerant
+ *  own-line match (`**CONTRACT: AGREED**`, `> CONTRACT: AGREED.`, …; a backtick-quoted marker is
+ *  NOT one, so it is never stripped and never read as agreement). A marker closing a sentence is
+ *  NOT a marker line: the line also carries text that must never be treated as marker. */
 export function isContractAgreementMarkerLine(line: string): boolean {
-  return isMarker(line, CONTRACT_AGREED_WITH_CAVEATS_MARKER) || isMarker(line, CONTRACT_AGREED_MARKER);
+  return agreementMatch(line)?.form === "own-line";
 }
 
 /**
- * Strip the TRAILING agreement marker line(s) — either form, plus the blank lines around them — from
- * a contract-GENERATOR's draft. Only the contract-evaluator can agree; a drafter that signs its own
+ * Strip the TRAILING agreement marker — either form, plus the blank lines around it — from a
+ * contract-GENERATOR's draft. Only the contract-evaluator can agree; a drafter that signs its own
  * draft `CONTRACT: AGREED` was read as agreement by conductors and worker summaries. Only the final
  * marker line(s) go: a marker quoted anywhere above the last non-marker line is left byte-identical.
+ * A marker CLOSING the last line after a sentence (`Ships as described. CONTRACT: AGREED.`) loses
+ * only the marker: the sentence before it is contract text and is never deleted.
  */
 export function stripTrailingAgreementMarker(text: string): { text: string; stripped: boolean } {
   const lines = (text ?? "").split(/\r?\n/);
@@ -62,14 +77,37 @@ export function stripTrailingAgreementMarker(text: string): { text: string; stri
   for (;;) {
     let i = end;
     while (i > 0 && lines[i - 1]!.trim() === "") i--;
-    if (i > 0 && isContractAgreementMarkerLine(lines[i - 1]!)) {
+    const m = i > 0 ? agreementMatch(lines[i - 1]!) : null;
+    if (m?.form === "own-line") {
       end = i - 1;
       stripped = true;
-    } else break;
+    } else {
+      if (m?.form === "closing") {
+        lines[i - 1] = lines[i - 1]!.slice(0, m.start).trimEnd();
+        end = i;
+        stripped = true;
+      }
+      break;
+    }
   }
   if (!stripped) return { text, stripped: false };
   while (end > 0 && lines[end - 1]!.trim() === "") end--;
   return { text: lines.slice(0, end).join("\n"), stripped: true };
+}
+
+/** Longest quoted line in {@link contractMarkerWarning}. */
+const MARKER_WARNING_LINE_MAX = 300;
+
+/**
+ * The first line that MENTIONS either marker when the critique still parsed as `rejected` — so a
+ * conductor sees WHY an apparent agreement was refused (negated, quoted, conditional, mid-sentence)
+ * instead of a bare `contractAgreed: false`. Trimmed, ≤{@link MARKER_WARNING_LINE_MAX} chars; the
+ * caller holdout-redacts it. `undefined` when the text agrees or never mentions a marker.
+ */
+export function contractMarkerMention(text: string): string | undefined {
+  if (parseContractAgreement(text).status !== "rejected") return undefined;
+  const line = (text ?? "").split(/\r?\n/).find((l) => l.toUpperCase().includes(CONTRACT_AGREED_MARKER));
+  return line === undefined ? undefined : line.trim().slice(0, MARKER_WARNING_LINE_MAX);
 }
 
 export function parseContractAgreement(text: string): ContractAgreement {
@@ -198,6 +236,21 @@ export interface RunRolePayload {
    *  refuse (static lint — `unsafeExecReason` with `build.verifyCommands`, no spawn). On a
    *  contract-evaluator a non-empty list DOWNGRADES an agreement to `contractStatus: "rejected"`. */
   verifyLint?: RoleRunResult["verifyLint"];
+  /** Writer only: files changed but the outcome has no completion report, even after the one bounded
+   *  report re-ask (or with `build.jsonReask` off). `errors` names it. Resume for the report or read
+   *  the diff — the work landed. */
+  reportMissing?: boolean;
+  /** Any role: the final text ends by asking or waiting for the user (`?`, "waiting for your go",
+   *  "You asked me to stop…"). Nobody answers a headless role. Holdout-safe (a flag). */
+  awaitingUser?: boolean;
+  /** `contract-evaluator` only: the critique MENTIONS an agreement marker but parsed as rejected
+   *  (negated, quoted, conditional, mid-sentence…) — the first such line, trimmed, ≤300 chars,
+   *  holdout-redacted. Absent on an agreement or when no marker is mentioned. */
+  contractMarkerWarning?: string;
+  /** Set when `limitHit` is set and the run has a session id: `{ resumeSessionId, resumeBackend,
+   *  cliArgs, resetAt? }` — `cliArgs` are the exact `sparra role run` flags to add, the ids the MCP
+   *  `run_role` args; `resetAt` (ISO) comes from `limitHit.resetAt` when known. Holdout-safe (ids). */
+  resumeHint?: RoleRunResult["resumeHint"];
   /** The guard refused one or more of the role's READ attempts, so its artifact was produced without
    *  an input it went looking for. A conductor should treat this as "check inputs/permissions"
    *  BEFORE reading the artifact as a considered answer — a denied role reconstructs and emits

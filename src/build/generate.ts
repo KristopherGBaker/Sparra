@@ -16,7 +16,7 @@ import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { detectAppleProject } from "../detect.ts";
 import { deviationPolicy, selfVerifyGuidance } from "./modeText.ts";
 import { selectMapContext } from "./mapContext.ts";
-import { reportReaskOverrides, reaskBudgetUsd } from "./jsonReask.ts";
+import { reportReaskOverrides, reaskBudgetUsd, selectReportText } from "./jsonReask.ts";
 import {
   accrueResumedSegment,
   readSessionTotals,
@@ -197,7 +197,10 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
 
   type Report = { report?: string; deviations?: Deviation[]; assertionsClaimed?: AssertionClaim[] };
   const isReport = (v: any) => v && typeof v === "object" && ("report" in v || "deviations" in v);
-  let parsed = extractJsonWhere<Report>(res.resultText, isReport);
+  // The generator's REAL report when the session yielded several result texts: a background shell's
+  // notification opens a later turn whose one-line reply must not replace it (`selectReportText`).
+  const reportText = selectReportText(res.resultTexts, res.resultText);
+  let parsed = extractJsonWhere<Report>(reportText, isReport);
 
   // JSON re-ask (build.jsonReask): resume the SAME session ONCE to re-emit only the report block.
   // Never on a provider-limit reply (the round loop's fallback chain owns those) and skipped when
@@ -211,7 +214,7 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
   //       normally, so re-entering a turn is fine). A wrong-shape block on a clean end still goes to
   //       today's degraded fallback ("re-emit the JSON block" can't fix a block already emitted).
   const itemBudget = args.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem;
-  const noJson = extractAllJson(res.resultText).length === 0;
+  const noJson = extractAllJson(reportText).length === 0;
   const turnCapNoReport = res.hitMaxTurns && !parsed && listChanges(workspaceDir).length > 0;
   const doReask = !parsed && (res.hitMaxTurns ? turnCapNoReport : noJson);
   if (doReask && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)) {
@@ -230,7 +233,7 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     costUsd = spend.run.costUsd;
     tokens = spend.run.tokens;
     hitBudget ||= retry.hitBudget; // a re-ask that ALSO dies on budget still surfaces the death
-    parsed = extractJsonWhere<Report>(retry.resultText, isReport);
+    parsed = extractJsonWhere<Report>(selectReportText(retry.resultTexts, retry.resultText), isReport);
   }
 
   // The session's running total, for the next round's resume of it (numbers + ids only).
@@ -239,7 +242,7 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
   const p = parsed ?? {};
   const deviations = Array.isArray(p.deviations) ? p.deviations : [];
   return {
-    report: p.report ?? res.resultText.slice(0, 500),
+    report: p.report ?? reportText.slice(0, 500),
     deviations,
     assertionsClaimed: Array.isArray(p.assertionsClaimed) ? p.assertionsClaimed : undefined,
     sessionId: res.sessionId,

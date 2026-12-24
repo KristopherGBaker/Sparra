@@ -677,7 +677,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
   // round's repo-relative verdict path once that round was evaluated). Call sites keep their own
   // kind/detail; nothing verdict- or holdout-derived is added beyond those already-redacted strings.
   const appendItemLearning = (st: ItemState, item: WorkItem, l: Learning): Promise<void> => {
-    const evaluated = st.lastVerdict?.round === st.round ? path.relative(ctx.root, st.lastVerdict.verdictPath) : "";
+    const evaluated = st.lastVerdict?.round === st.round && st.lastVerdict.verdictPath ? path.relative(ctx.root, st.lastVerdict.verdictPath) : "";
     const verdictPath = evaluated && !evaluated.startsWith("..") && !path.isAbsolute(evaluated) ? evaluated : undefined;
     return d.appendLearning(ctx.paths, {
       ...l,
@@ -1034,7 +1034,8 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
     // telemetry (never a gate) persisted to `.sparra/runs/<runId>/<itemId>/attempts.jsonl`.
     const attemptLedgerFile = buildAttemptLedgerPath(ctx.paths, runId, item.id);
     let roundKind: AttemptKind = "initial";
-    let roundEval: { score: number; verdict: "pass" | "fail"; verdictPath: string } | undefined;
+    // `verdictPath` is absent for a round whose verdict file could not be written (`verdictWriteError`).
+    let roundEval: { score: number; verdict: "pass" | "fail"; verdictPath?: string } | undefined;
     // The last round produced NO behavioral signal (exercise blocked OR every assertion un-run) — so a
     // terminal record is `terminal-inconclusive` (null verdict), not a behavioral `terminal-fail`.
     let lastRoundInconclusive = false;
@@ -1201,7 +1202,9 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       // the human decision against it. `kind` is a heuristic on resume (the pre-pause generation kind
       // isn't durably tracked): initial for round 1, else patch.
       const pausedKind: AttemptKind = st.round <= 1 ? "initial" : "patch";
-      const pausedVerdictPath = st.lastEvaluatedRound ? ctx.paths.verdictFile(item.id, st.round, runId) : null;
+      // No path when that round's verdict file was never written (its `lastVerdict` carries none).
+      const unwritten = st.lastVerdict?.round === st.round && !st.lastVerdict.verdictPath;
+      const pausedVerdictPath = st.lastEvaluatedRound && !unwritten ? ctx.paths.verdictFile(item.id, st.round, runId) : null;
       const humanWasFail = (st.lastScore ?? 0) < ctx.config.rubric.passThreshold;
       if (res.decision === "abandon") {
         st.status = "abandoned";
@@ -1490,10 +1493,13 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       st.lastScore = ev.verdict.weightedTotal;
       // This round now has a grade — record it for the ledger so a post-evaluation budget halt / a
       // demotion / a terminal record can carry the round's real score + verdict + artifact path.
+      // An unwritten verdict file (`verdictWriteError`, e.g. ENOSPC) records NO path: the grade is
+      // kept, but nothing may point at an artifact that does not exist or read it as auditable.
+      const roundVerdictPath = ev.verdictWriteError ? undefined : ctx.paths.verdictFile(item.id, st.round, runId);
       roundEval = {
         score: ev.verdict.weightedTotal,
         verdict: ev.verdict.verdict === "pass" ? "pass" : "fail",
-        verdictPath: ctx.paths.verdictFile(item.id, st.round, runId),
+        ...(roundVerdictPath ? { verdictPath: roundVerdictPath } : {}),
       };
       // Best-round ratchet: snapshot this evaluated round's full workspace BEFORE any decision (a
       // pivot reset below must not lose it — earlier lineages stay restorable via their refs).
@@ -1510,7 +1516,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         const unrun = assertionKeySet(ev.verdict.unrunAssertionIds);
         st.lastVerdict = {
           round: st.round,
-          verdictPath: ctx.paths.verdictFile(item.id, st.round, runId),
+          ...(roundVerdictPath ? { verdictPath: roundVerdictPath } : {}),
           blocking: ev.verdict.blocking,
           failedAssertions: ev.verdict.assertions
             .filter((a) => !a.pass && !unrun.has(assertionKey(a.id)))
@@ -1525,7 +1531,13 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       const claimGap = diffClaims(gen.assertionsClaimed, ev.verdict.assertions);
       if (claimGap.count > 0) {
         ev.verdict.claimMismatches = claimGap;
-        await appendText(ctx.paths.verdictFile(item.id, st.round, runId), renderClaimGap(claimGap));
+        // Only onto a verdict file that was written — and never fatally: the same full disk that lost
+        // the verdict would otherwise throw here and take the whole round with it.
+        if (roundVerdictPath) {
+          await appendText(roundVerdictPath, renderClaimGap(claimGap)).catch((e: unknown) =>
+            warn(`${item.id} round ${st.round}: calibration gap NOT appended to ${roundVerdictPath} (${(e as NodeJS.ErrnoException)?.code ?? (e as Error)?.message ?? e}).`)
+          );
+        }
         warn(
           `${item.id} round ${st.round}: calibration gap — the generator claimed the opposite of the evaluator on ${claimGap.count} assertion(s) (ids ${claimGap.ids.join(", ")}).`
         );

@@ -2106,3 +2106,53 @@ describe("evaluateItem — Swift/Xcode exercise-sandbox warning and the auto →
     expect(claude.md).not.toContain("- warning:");
   });
 });
+
+// rr-report: ENOSPC while writing the verdict file threw out of evaluateItem — no score, no session id
+// after ten minutes of grading. It now resolves with the real (redacted) verdict + a plain error.
+describe("evaluateItem — a failed verdict write never loses the grade (rr-report)", () => {
+  const HOLDOUT = "The export must round-trip every byte of the original file.";
+
+  it("ENOSPC on the verdict file → resolves with verdict, sessionId, cost and a verdictWriteError (not auditable)", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(ctx.paths.holdout, `# Holdout\n\n- ${HOLDOUT}\n`);
+    const quoting =
+      '```json\n{"assertions":[{"id":1,"pass":false,"evidence":"' + HOLDOUT + '"}],' +
+      '"scores":{"design":50,"originality":50,"craft":50,"functionality":50},"verdict":"fail","blocking":["' + HOLDOUT + '"],"notes":"' + HOLDOUT + '"}\n```';
+    const rec = recorder(quoting);
+    let wouldHold = "";
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: "contract", workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: async (p) => ({ ...(await rec.fn(p)), sessionId: "e-sess", costUsd: 1.75 }),
+      integrityDeps: cleanIntegrityDeps,
+      writeTextFn: async (_file, content) => {
+        wouldHold = content;
+        throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      },
+    });
+    expect(out.verdict.verdict).toBe("fail");
+    // The same score a successful write would have recorded (the harness's own computed total).
+    const control = await run(ctx, dir, recorder(quoting), cleanIntegrityDeps);
+    expect(out.verdict.weightedTotal).toBe(control.verdict.weightedTotal);
+    expect(out.verdict.weightedTotal).toBeGreaterThan(0);
+    fs.rmSync(ctx.paths.verdictFile(ITEM.id, 1), { force: true });
+    expect(out.sessionId).toBe("e-sess");
+    expect(out.costUsd).toBe(1.75);
+    expect(out.verdictWriteError).toContain("ENOSPC");
+    expect(out.verdictWriteError).toContain("verdict NOT written");
+    expect(out.verdictWriteError).toContain("not auditable");
+    // Redacted exactly as the file would have been.
+    expect(JSON.stringify(out.verdict)).not.toContain(HOLDOUT);
+    expect(out.raw).not.toContain(HOLDOUT);
+    expect(wouldHold).not.toContain(HOLDOUT);
+    expect(fs.existsSync(ctx.paths.verdictFile(ITEM.id, 1))).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a successful write carries no verdictWriteError", async () => {
+    const { ctx, dir } = await makeCtx();
+    const out = await run(ctx, dir, recorder(), cleanIntegrityDeps);
+    expect(out.verdictWriteError).toBeUndefined();
+    expect(fs.existsSync(ctx.paths.verdictFile(ITEM.id, 1))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

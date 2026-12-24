@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { acceptArgv } from "./helpers/argvAcceptance.ts";
-import { roleRequestFromFlags } from "../src/phases/role.ts";
+import { roleRequestFromFlags, validateRoleRunFlags } from "../src/phases/role.ts";
+import { parse } from "../src/util/args.ts";
+import { resumeHintFor } from "../src/build/roleRun.ts";
+import { Paths } from "../src/paths.ts";
+import { StateStore } from "../src/state.ts";
+import { defaultConfig } from "../src/config.ts";
 import { buildRoleSpec } from "../conductors/http/handlers/role.ts";
 
 /**
@@ -286,5 +291,20 @@ describe("--baseline-failing-gates (T8: evaluator-only, requires --eval-base) th
     expect(dot.kind).toBe("evaluator");
     const dir = acceptArgv(["eval", repo, "--baseline-failing-gates", "--eval-base", "HEAD"], { root: repo });
     expect(dir.accepted, dir.reason).toBe(true);
+  });
+});
+
+describe("rr-report: a limit-stopped run's resumeHint.cliArgs are accepted by the real CLI", () => {
+  it("role run --kind generator --brief f ...cliArgs → accepted, resumeSessionId s-1, resumeBackend claude", () => {
+    const hint = resumeHintFor({ kind: "usage", resetAt: 1767225600000, raw: "limited" }, "s-1", "claude")!;
+    const argv = ["role", "run", "--kind", "generator", "--brief", briefPath, ...hint.cliArgs];
+    expectAccepted(argv, "resume hint argv");
+    const { flags } = parse(argv);
+    const req = validateRoleRunFlags(
+      { root: tmp, paths: new Paths(tmp), config: defaultConfig(), store: StateStore.create(new Paths(tmp), "greenfield") },
+      flags
+    );
+    expect(req.resumeSessionId).toBe("s-1");
+    expect(req.resumeBackend).toBe("claude");
   });
 });

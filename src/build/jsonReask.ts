@@ -1,4 +1,5 @@
 import type { RunSessionParams } from "../sdk/session.ts";
+import { extractJsonWhere } from "../util/extract.ts";
 
 /**
  * The shared JSON re-ask: resume a session ONCE to re-emit only the final report/verdict JSON
@@ -201,4 +202,36 @@ export function reportReaskOverrides(opts: {
         }
       : {}),
   };
+}
+
+/** A writer's completion report: a JSON block carrying `report` or `deviations` (the shape the
+ *  generator prompt asks for). The un-gameable test both re-asks key on — prose, a refusal, or an
+ *  incidental `{"cmd":…}` block is not a report. */
+export function hasCompletionReport(text: string): boolean {
+  const isReport = (v: any) => v && typeof v === "object" && ("report" in v || "deviations" in v);
+  return !!extractJsonWhere(text, isReport);
+}
+
+/** The heading later replies are appended under, after the selected report. */
+export const LATER_REPLIES_HEADING = "## Later replies";
+
+/**
+ * A WRITER's outcome when its session yielded several result texts. A background shell that finishes
+ * after the report opens another short turn, and its one-line reply ("Background build finished.")
+ * used to REPLACE the report everywhere it was read. So: the outcome is the LAST text with the
+ * report shape ({@link hasCompletionReport}); with none, the LONGEST (the most likely to be the real
+ * answer). Texts that came after the selected one are appended under {@link LATER_REPLIES_HEADING}
+ * — never dropped. One text (or none) → that text, unchanged.
+ *
+ * Writer/report capture ONLY: a verdict, critique or structured output keeps the LAST text, so a
+ * later verdict still wins over an earlier one.
+ */
+export function selectReportText(texts: readonly string[] | undefined, fallback: string): string {
+  const all = texts?.length ? texts : [fallback];
+  if (all.length === 1) return all[0]!;
+  let at = -1;
+  for (let i = all.length - 1; i >= 0 && at === -1; i--) if (hasCompletionReport(all[i]!)) at = i;
+  if (at === -1) for (let i = 0; i < all.length; i++) if (at === -1 || all[i]!.length > all[at]!.length) at = i;
+  const later = all.slice(at + 1).filter((t) => t.trim());
+  return later.length ? `${all[at]!.trimEnd()}\n\n${LATER_REPLIES_HEADING}\n\n${later.map((t) => t.trim()).join("\n\n")}` : all[at]!;
 }

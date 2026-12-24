@@ -143,21 +143,29 @@ describe("loop ledger — one line per role-run under the project root (A1)", ()
     expect(fs.existsSync(path.join(dir, ".sparra", "loop"))).toBe(false);
   });
 
-  it("a failing ledger write (injected throw OR a real fs error) leaves the result unchanged", async () => {
+  it("a failing ledger write (injected throw OR a real fs error) keeps the outcome and adds exactly ONE ledger error", async () => {
     const { ctx, dir } = await makeCtx();
     const { contractPath, holdoutPath } = plant(dir);
     const strip = (r: Record<string, unknown>) => {
-      const { traceDir: _t, verdictPath: _v, ...rest } = r;
+      const { traceDir: _t, verdictPath: _v, errors: _e, ...rest } = r;
       return rest;
     };
     const base = await runRole({ ctx, roleKind: "evaluator", brief: "Grade it.", contractPath, holdoutPath, runSessionFn: recorder().fn });
     const injected = await runRole({
       ctx, roleKind: "evaluator", brief: "Grade it.", contractPath, holdoutPath, loop: LOOP, runSessionFn: recorder().fn,
       loopLedgerAppendFn: () => {
-        throw new Error("disk full");
+        throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
       },
     });
+    // Deliberately updated (rr-report): everything but `errors` equals the no-loop run, and `errors`
+    // gains exactly the ledger entry — naming the ledger and the code — instead of staying silent.
     expect(strip(injected as never)).toEqual(strip(base as never));
+    const added = injected.errors.filter((e) => !base.errors.includes(e));
+    expect(added).toHaveLength(1);
+    expect(injected.errors).toHaveLength(base.errors.length + 1);
+    expect(added[0]).toMatch(/loop ledger NOT written/);
+    expect(added[0]).toContain("ENOSPC");
+    expect(added[0]).toContain(loopLedgerPath(dir, LOOP.id));
     // A real failure: the loop dir path is a regular FILE, so mkdir/append fail with ENOTDIR/EEXIST.
     fs.mkdirSync(path.join(dir, ".sparra", "loop"), { recursive: true });
     fs.writeFileSync(path.join(dir, ".sparra", "loop", "blocked"), "not a dir");
@@ -165,6 +173,9 @@ describe("loop ledger — one line per role-run under the project root (A1)", ()
       ctx, roleKind: "evaluator", brief: "Grade it.", contractPath, holdoutPath, loop: { id: "blocked", unit: "u1" }, runSessionFn: recorder().fn,
     });
     expect(strip(real as never)).toEqual(strip(base as never));
+    const realAdded = real.errors.filter((e) => !base.errors.includes(e));
+    expect(realAdded).toHaveLength(1);
+    expect(realAdded[0]).toMatch(/loop ledger NOT written .*\((ENOTDIR|EEXIST)\)/);
     expect(fs.readFileSync(path.join(dir, ".sparra", "loop", "blocked"), "utf8")).toBe("not a dir");
   });
 
