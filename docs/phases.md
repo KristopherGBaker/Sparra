@@ -181,7 +181,11 @@ The dry runs work on an untrusted config; a `--yes` needs a trusted one (`sparra
 `.build`, `DerivedData`, `build`, `dist`, `target` — inside this repo's registered unit worktrees, biggest
 first with size and worktree name, and prints the `sparra role rm-worktree --name <n>` that would remove
 each worktree. Only registry entries that re-derive from their name and git count (the proof
-`remove_unit_worktree` uses); a `sparra build` run worktree is not listed. The search and sizing never
+`remove_unit_worktree` uses); a `sparra build` run worktree is not listed. A matched folder that holds
+any git-tracked file is source (this repo's own `src/build`), not build output: it is skipped and not
+searched further, from one bounded `git ls-files` per worktree. When git can't answer, that worktree's
+`build`, `dist` and `target` matches (names often used for source) are skipped and `node_modules`,
+`.build` and `DerivedData` kept. The search and sizing never
 follow a symlink and share a time budget; past it the listing says `PARTIAL` (`buildDirsPartial` in
 `--json`). The low-disk refusal/warning names the top three and mentions `gc --yes` only when gc has
 orphaned scratch to reclaim.

@@ -400,7 +400,10 @@ isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lan
   dry-run by default. It also lists, read-only and biggest first, the build folders (`node_modules`,
   `.build`, `DerivedData`, `build`, `dist`, `target`) inside this repo's registered unit worktrees, with
   the `sparra role rm-worktree --name <n>` command that would remove each worktree. gc never deletes
-  them, with or without `--yes`. Measuring is time-bounded (`partial` when the budget runs out) and never
+  them, with or without `--yes`. A matched folder holding any git-tracked file (a source `src/build`)
+  is source, not build output: skipped and not searched further (one bounded `git ls-files` per
+  worktree); when git can't answer, that worktree's `build`/`dist`/`target` matches are skipped and
+  `node_modules`/`.build`/`DerivedData` kept. Measuring is time-bounded (`partial` when the budget runs out) and never
   follows a symlink; `--json` carries `buildDirs`, `buildDirsPartial` and `removeCommands`.
 - **Disk preflight** — before a session launches, free space on the temp and workspace volumes is
   checked: below `disk.warnFreeGb` it warns, below `disk.minFreeGb` the role is refused. Only then (an
@@ -573,7 +576,8 @@ your-project/
    ├─ evidence/        # HARNESS EVIDENCE bundles (JSON): the gates the runner ran in the graded
    │  ├─ <run>/<item>.rN.evidence.json      #   workspace for an evaluator (exit codes, timeouts,
    │  ├─ <run>/<item>.rN.cmdK.log           #   refusals, failure-aware excerpts, reruns, gate-dirtied
-   │  ├─ <run>/<item>.rN.cmdK.rerun.log     #   files); beside each JSON, every command's FULL output
+   │  ├─ <run>/<item>.rN.cmdK.rerun.log     #   files — restored only in a linked worktree, else left
+   │  │                #   as they are: `gateDirtied[].outcome`); beside each JSON, every command's FULL output
    │  │                #   log (cmdK = its 1-based slot; .rerun = its one rerun), capped at 2,000,000
    │  │                #   chars (EVIDENCE_LOG_CAP; over it: head + end around a truncation marker);
    │  │                #   evaluator-only like the bundle (forbid roles are denied .sparra/)

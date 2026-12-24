@@ -72,9 +72,14 @@ Classify from the canonical summary before changing the artifact:
   bundle — raise the knob or narrow the command (`make test FILTER=X`), then re-grade.
 - **Evidence entry `FLAKY` / `flaky: true`** — the gate failed, then passed on its one rerun. Not a
   pass: read both results (and the `log:` files beside the bundle) before sending it back or re-grading.
-- **`errors` says "evidence gate `<cmd>` changed tracked file(s) …"** — a gate (e.g. `swift test`
-  rewriting `Package.resolved`) dirtied the tree; the harness restored the pre-gate bytes before the
-  judge started, so it is not an integrity violation. Nothing to do unless the gate should not write.
+- **`errors` says "evidence gate `<cmd>` changed tracked file(s) … — restored to their pre-gate
+  bytes"** — a gate (e.g. `swift test` rewriting `Package.resolved`) dirtied the tree of an isolated
+  linked worktree; the harness put the files back before the judge started, so it is not an integrity
+  violation. Nothing to do unless the gate should not write.
+- **`errors` says "tracked file(s) … changed while evidence gate `<cmd>` ran — left as they are"** —
+  an in-place grade (no worktree): the harness changes nothing on disk there, since the change may be
+  the person's own edit. Check those files (`git diff`) before committing; not an integrity violation.
+  The same wording for `submodule(s) …` means a submodule moved or got dirty — never rewritten.
 - **`gatesObserved: 0` / `errors` says "evidence mode observed no gate: N command(s) refused/skipped"**
   — the evaluator graded without one runner-observed exit code: every verify line was refused,
   skipped as a script block, timed out or not found (the next `errors` line names them). Don't send

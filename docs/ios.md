@@ -138,8 +138,10 @@ project without full access): the harness runs the contract's `swift test` / `ma
 **outside** the judge's sandbox (a failing gate gets one rerun; fail-then-pass reads FLAKY), and the
 Codex judge grades the bundle. Each gate's full output is in a log beside the bundle, and the excerpt
 keeps the `✘` / `Test Case … failed` / `Executed N tests` lines, so a failing test is named even when
-the tail is compiler progress. A gate that rewrites a tracked `Package.resolved` is named and the file
-is put back to its pre-gate bytes before the judge starts — it is not an integrity violation. A
+the tail is compiler progress. A gate that rewrites a tracked `Package.resolved` is named; in an
+isolated linked worktree the file is put back to its pre-gate bytes before the judge starts, while
+in your own checkout (`sparra eval .`) it is left as it is (it may be your edit). Either way it is
+not an integrity violation. A
 `swift test` that times out names `build.verifyTimeoutSeconds`; a contract test gate that never
 finished can't back a pass. Write `FILTER=` lines in backticks or plainly — a plain
 `make test FILTER=X` line counts when `make test` is a configured `build.verifyCommands` entry, and the

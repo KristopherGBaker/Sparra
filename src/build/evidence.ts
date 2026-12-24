@@ -14,8 +14,8 @@ import {
   type VerifySkip,
 } from "./exec.ts";
 import { mergedBuildEnv } from "./env.ts";
-import { realIntegrityDeps } from "./integrity.ts";
-import { isDirty, revParse } from "../util/git.ts";
+import { hasUnsafeAncestor, realIntegrityDeps, submoduleChange, type IntegrityGitRunner, type SubmoduleState } from "./integrity.ts";
+import { isDirty, isLinkedWorktree, revParse } from "../util/git.ts";
 import { writeText } from "../util/io.ts";
 import { warn } from "../util/log.ts";
 
@@ -33,8 +33,11 @@ import { warn } from "../util/log.ts";
  * passes the executor's safety rule first (`unsafeExecReason`); a refused one is recorded, never
  * spawned; a script fence is recorded as `skipped`. `gatesObserved` counts the entries whose FIRST
  * run reached an exit code — 0 is the loud case (a note here, an `errors` line on the run_role
- * envelope). Tracked files a gate rewrote (`swift test` → `Package.resolved`) are named and put back
- * to their pre-gate bytes before the judge starts, so the integrity baseline taken after the bundle
+ * envelope). Tracked files that changed while a gate ran (`swift test` → `Package.resolved`; type and
+ * symlink target count, and so does a submodule's commit or dirty state) are named. Only in an
+ * isolated linked worktree are the files put back to their pre-gate state before the judge starts; in
+ * the person's own checkout they are left as they are (the change may be their own edit), and a
+ * submodule is never rewritten. Either way the integrity baseline is taken after the bundle, so it
  * never blames the judge. Degrade-don't-throw, like `computeVerifiedBaseline`: an infra failure
  * becomes a not-run entry or a note, never an exception that would abort the eval.
  *
@@ -102,10 +105,20 @@ export interface EvidenceCommand {
   flaky?: boolean;
 }
 
-/** Tracked files a gate (or its rerun) changed, restored to their pre-gate bytes afterwards. */
+/** What happened to a {@link GateDirtied} entry's files after the gates:
+ *  - `restored`: put back to their pre-gate state (an isolated linked worktree only);
+ *  - `left`: nothing on disk was touched — the workspace is not an isolated worktree (the change may
+ *    be the person's own edit), or the entry names a submodule (never rewritten here);
+ *  - `restore-failed`: isolated, but the contained restore threw (a `could not restore …` note says why). */
+export type GateDirtiedOutcome = "restored" | "left" | "restore-failed";
+
+/** Tracked files that changed while a gate (or its rerun) ran. One entry per outcome: a gate whose
+ *  files fared differently gets one entry each. A submodule is named `<path> (submodule)`. */
 export interface GateDirtied {
   command: string;
   rerun?: boolean;
+  /** Absent on bundles written before the outcome existed — those were always restored. */
+  outcome?: GateDirtiedOutcome;
   files: string[];
 }
 
@@ -119,7 +132,8 @@ export interface EvidenceBundle {
   /** Entries that ran to an exit code (see `observed`). 0 ⇒ the evaluator graded without one gate. */
   gatesObserved: number;
   commands: EvidenceCommand[];
-  /** Gates that rewrote tracked files (restored before the judge started). */
+  /** Tracked files that changed while a gate ran (restored before the judge started only in an
+   *  isolated linked worktree — see each entry's `outcome`). */
   gateDirtied?: GateDirtied[];
   /** Infra notes (a failed dirty probe, commands over the cap, unwritten logs). */
   notes?: string[];
@@ -137,17 +151,32 @@ export interface EvidenceRunOpts {
   sink?: (chunk: string, stream: "stdout" | "stderr") => void;
 }
 
+/** A tracked path's state, by type: a regular file (bytes + owner exec bit), a symlink (its own
+ *  target, never followed), nothing, or something else in its place (a directory, a gitlink, a path
+ *  reached through a non-directory ancestor). */
+export type TreeEntryState =
+  | { kind: "file"; bytes: Buffer; exec: boolean }
+  | { kind: "symlink"; target: string }
+  | { kind: "missing" }
+  | { kind: "other" };
+
 /** The git/fs seam behind the dirtied-tree check (tests fake it; the real one shells out to git). */
 export interface EvidenceTreeDeps {
   /** Tracked paths (relative) whose working-tree content differs from HEAD; null ⇒ not a git tree
    *  (the check is off, silently). */
   trackedChanges: (dir: string) => string[] | null;
-  /** HEAD's bytes of `rel`, null when HEAD has no such file. */
-  headBytes: (dir: string, rel: string) => Buffer | null;
-  /** The file's current bytes, null when absent. */
-  readBytes: (abs: string) => Buffer | null;
-  /** Put `rel` back to `bytes` (null ⇒ remove it). */
-  restore: (dir: string, rel: string, bytes: Buffer | null) => void;
+  /** HEAD's entry at `rel` (`missing` when HEAD has none). */
+  headState: (dir: string, rel: string) => TreeEntryState;
+  /** The current entry at `rel` (lstat/readlink — never follows a link). */
+  readState: (dir: string, rel: string) => TreeEntryState;
+  /** Put `rel` back to `state`, contained to `dir` (never through a link, never outside it). */
+  restore: (dir: string, rel: string, state: TreeEntryState) => void;
+  /** The workspace's submodule paths, given the tracked paths changed before the gates. Optional, like
+   *  `submoduleState`: with either absent no submodule is watched. Real impl: the integrity guard's
+   *  `listSubmodules` — no git spawn unless `.gitmodules` exists or a listed path is a directory. */
+  listSubmodules?: (dir: string, changed: readonly string[]) => string[];
+  /** A submodule's commit + dirty state (the integrity guard's `submoduleState`). */
+  submoduleState?: (dir: string, rel: string) => SubmoduleState;
 }
 
 /** Injectable seams — tests fake them, so no command or git process is ever spawned;
@@ -161,40 +190,117 @@ export interface EvidenceDeps {
   writeFn: (file: string, content: string) => Promise<void>;
   writeLogFn: (file: string, content: string) => Promise<void>;
   treeFn: EvidenceTreeDeps;
+  /** Whether the graded workspace is an ISOLATED checkout (a linked git worktree), probed live when a
+   *  gate changed a tracked file — never read from persisted state. Only then are those files put
+   *  back; anywhere else (the person's own checkout) they are left as they are. Throwing ⇒ not
+   *  isolated. Default: `isLinkedWorktree`. */
+  isolatedFn: (dir: string) => boolean;
 }
 
 function realGit(dir: string, args: string[]): Buffer {
   return execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
 }
 
-export const realEvidenceTreeDeps: EvidenceTreeDeps = {
-  trackedChanges: (dir) => {
-    try {
-      return realGit(dir, ["-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", "-z", "HEAD"]).toString("utf8").split("\0").filter(Boolean);
-    } catch {
-      return null;
-    }
-  },
-  headBytes: (dir, rel) => {
-    try {
-      return realGit(dir, ["show", `HEAD:${rel}`]);
-    } catch {
-      return null;
-    }
-  },
-  readBytes: (abs) => {
-    try {
-      return fs.readFileSync(abs);
-    } catch {
-      return null;
-    }
-  },
-  // The integrity guard's contained, no-follow restore: never writes through a link or outside `dir`.
-  restore: (dir, rel, bytes) => {
-    if (bytes === null) fs.rmSync(path.join(dir, rel), { force: true });
-    else realIntegrityDeps().restoreFile!(dir, rel, bytes);
-  },
-};
+/** lstat without throwing (undefined when absent). */
+function lstatOrUndefined(p: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The owner exec bit — what git's 100755 mode records. */
+function ownerExec(mode: number): boolean {
+  return (mode & 0o100) !== 0;
+}
+
+/** Set (or clear) the exec bits of the regular file at `abs`, opened O_NOFOLLOW so a link planted in
+ *  its place is never chmod'ed through. Exec goes wherever read is (0644 → 0755). */
+function setExec(abs: string, exec: boolean): void {
+  const fd = fs.openSync(abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`not a regular file: ${abs}`);
+    const mode = st.mode & 0o7777;
+    const next = exec ? mode | ((mode & 0o444) >> 2) | 0o100 : mode & ~0o111;
+    if (next !== mode) fs.fchmodSync(fd, next);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The real tree seam. `opts.git` replaces the submodule probe's git runner (the integrity guard's
+ *  submodule helpers spawn through it — tests count those spawns). */
+export function evidenceTreeDeps(opts: { git?: IntegrityGitRunner } = {}): EvidenceTreeDeps {
+  // The integrity guard's contained, no-follow restores and its submodule state helpers.
+  const integrity = realIntegrityDeps(opts.git ? { git: opts.git } : {});
+  return {
+    trackedChanges: (dir) => {
+      try {
+        return realGit(dir, ["-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", "-z", "HEAD"]).toString("utf8").split("\0").filter(Boolean);
+      } catch {
+        return null;
+      }
+    },
+    headState: (dir, rel) => {
+      let entry: string;
+      try {
+        entry = realGit(dir, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel]).toString("utf8").split("\0")[0] ?? "";
+      } catch {
+        return { kind: "missing" };
+      }
+      const m = /^(\d{6}) \w+ ([0-9a-f]+)\t/.exec(entry);
+      if (!m) return { kind: "missing" };
+      if (m[1] !== "100644" && m[1] !== "100755" && m[1] !== "120000") return { kind: "other" };
+      const bytes = realGit(dir, ["cat-file", "blob", m[2]!]);
+      return m[1] === "120000" ? { kind: "symlink", target: bytes.toString("utf8") } : { kind: "file", bytes, exec: m[1] === "100755" };
+    },
+    readState: (dir, rel) => {
+      // A path reached through a symlinked (or non-directory) ancestor is never read through.
+      if (hasUnsafeAncestor(dir, rel)) return { kind: "other" };
+      const abs = path.join(dir, rel);
+      const st = lstatOrUndefined(abs);
+      if (!st) return { kind: "missing" };
+      try {
+        if (st.isSymbolicLink()) return { kind: "symlink", target: fs.readlinkSync(abs) };
+        if (st.isFile()) return { kind: "file", bytes: fs.readFileSync(abs), exec: ownerExec(st.mode) };
+      } catch {
+        // vanished or unreadable between the lstat and the read
+      }
+      return { kind: "other" };
+    },
+    restore: (dir, rel, state) => {
+      if (state.kind === "file") {
+        integrity.restoreFile!(dir, rel, state.bytes);
+        setExec(path.join(fs.realpathSync(dir), rel), state.exec);
+      } else if (state.kind === "symlink") {
+        integrity.restoreLink!(dir, rel, state.target);
+      } else if (state.kind === "missing") {
+        if (hasUnsafeAncestor(dir, rel)) throw new Error(`an ancestor of ${rel} is not a real directory`);
+        const abs = path.join(dir, rel);
+        const st = lstatOrUndefined(abs);
+        if (st?.isDirectory()) fs.rmSync(abs, { recursive: true, force: true }); // rm -r never follows links inside
+        else if (st) fs.unlinkSync(abs); // a link is removed, never its target
+      } else {
+        throw new Error(`${rel} was neither a file nor a symlink before the gates`);
+      }
+    },
+    listSubmodules: (dir, changed) => integrity.listSubmodules!(dir, changed),
+    submoduleState: (dir, rel) => integrity.submoduleState!(dir, rel),
+  };
+}
+
+export const realEvidenceTreeDeps: EvidenceTreeDeps = evidenceTreeDeps();
+
+/** Whether `dir` is an isolated checkout — never throws (a failed probe is "not isolated"). */
+function probeIsolated(dir: string, fn: (dir: string) => boolean): boolean {
+  try {
+    return fn(dir) === true;
+  } catch {
+    return false;
+  }
+}
 
 export const defaultEvidenceDeps: EvidenceDeps = {
   runCommandFn: runVerifyCommand,
@@ -204,6 +310,7 @@ export const defaultEvidenceDeps: EvidenceDeps = {
   writeFn: writeText,
   writeLogFn: writeText,
   treeFn: realEvidenceTreeDeps,
+  isolatedFn: (dir) => isLinkedWorktree(dir),
 };
 
 function escapeRegExp(s: string): string {
@@ -355,12 +462,36 @@ export function timeoutLines(bundle: EvidenceBundle): string[] {
   return out;
 }
 
-/** One line per gate that rewrote tracked files — the judge is not to blame for those. */
+/** The suffix that marks a {@link GateDirtied} file as a submodule. */
+const SUBMODULE_SUFFIX = " (submodule)";
+
+/** Whether a {@link GateDirtied} entry names submodules (never files: one entry per outcome kind). */
+function namesSubmodules(g: GateDirtied): boolean {
+  return g.files.length > 0 && g.files.every((f) => f.endsWith(SUBMODULE_SUFFIX));
+}
+
+/**
+ * One line per {@link GateDirtied} entry — the judge is not to blame for those files (the integrity
+ * baseline is taken after the gates). The wording says what really happened: `restored` (an isolated
+ * linked worktree), `restore-failed`, or `left` — which never claims a restore and never says the
+ * gate certainly made the change: in a person's own checkout it may be their edit.
+ */
 export function gateDirtiedLines(bundle: EvidenceBundle): string[] {
   return (bundle.gateDirtied ?? []).map((g) => {
-    const shown = g.files.slice(0, 10).join(", ");
-    const more = g.files.length > 10 ? ` (+${g.files.length - 10} more)` : "";
-    return `evidence gate${g.rerun ? " rerun" : ""} \`${clip(g.command, 120)}\` changed tracked file(s) ${shown}${more} — restored to their pre-gate bytes before the judge started (not an integrity violation)`;
+    const sub = namesSubmodules(g);
+    const names = sub ? g.files.map((f) => f.slice(0, -SUBMODULE_SUFFIX.length)) : g.files;
+    const shown = `${names.slice(0, 10).join(", ")}${names.length > 10 ? ` (+${names.length - 10} more)` : ""}`;
+    const gate = `evidence gate${g.rerun ? " rerun" : ""} \`${clip(g.command, 120)}\``;
+    if (sub) {
+      return `submodule(s) ${shown} changed while ${gate} ran — left as they are: Sparra never rewrites a submodule after a gate (it may hold someone's own work); the integrity baseline is taken after the gates, so this is not an integrity violation`;
+    }
+    if (g.outcome === "left") {
+      return `tracked file(s) ${shown} changed while ${gate} ran — left as they are, because this is not an isolated worktree (the change may be the person's own edit); the integrity baseline is taken after the gates, so this is not an integrity violation`;
+    }
+    if (g.outcome === "restore-failed") {
+      return `${gate} changed tracked file(s) ${shown} — could NOT be put back to their pre-gate state (see the notes), so they stay as the gate left them (not an integrity violation)`;
+    }
+    return `${gate} changed tracked file(s) ${shown} — restored to their pre-gate bytes before the judge started (not an integrity violation)`;
   });
 }
 
@@ -567,53 +698,124 @@ export function narrowRerunCommand(command: string, output: string): string {
   return [argv[0]!, ...keep, ...failed].join(" ");
 }
 
-function sameBytes(a: Buffer | null, b: Buffer | null): boolean {
-  return a === null || b === null ? a === b : a.equals(b);
+/** Same type and same content: bytes + exec bit for a file, the target for a symlink. */
+function sameEntry(a: TreeEntryState, b: TreeEntryState): boolean {
+  if (a.kind === "file" && b.kind === "file") return a.exec === b.exec && a.bytes.equals(b.bytes);
+  if (a.kind === "symlink" && b.kind === "symlink") return a.target === b.target;
+  return a.kind === b.kind;
+}
+
+/** What one gate run changed: tracked files and submodule paths. */
+interface TreeHits {
+  files: string[];
+  submodules: string[];
 }
 
 /**
  * Watches the tracked tree across the gates: the state BEFORE the first gate is the reference
- * (dirty files by their bytes, clean ones by HEAD's), `check` names the files that newly diverge from
- * it after a gate, and `restore` puts every one back. Off (silently) outside a git tree; a failed
- * probe is a note.
+ * (dirty paths by their own state, clean ones by HEAD's — type-aware, never following a link), and
+ * `check` names the files that newly diverge from it after a gate, plus every submodule whose commit
+ * or own dirty state changed (the integrity guard's `submoduleChange`; one already dirty and not
+ * changed further is not a change). `restore` puts the FILES back — only ever called for an isolated
+ * worktree — and returns the ones it could not; submodules are never rewritten. Off (silently)
+ * outside a git tree; a failed probe is a note.
  */
 function treeWatch(dir: string, t: EvidenceTreeDeps, notes: string[]) {
-  let before: Map<string, Buffer | null> | null = null;
+  let before: Map<string, TreeEntryState> | null = null;
+  const subs = new Map<string, SubmoduleState>();
   try {
     const changed = t.trackedChanges(dir);
-    if (changed) before = new Map(changed.map((rel) => [rel, t.readBytes(path.join(dir, rel))]));
+    if (changed) {
+      if (t.listSubmodules && t.submoduleState) {
+        for (const rel of t.listSubmodules(dir, changed)) subs.set(rel, t.submoduleState(dir, rel));
+      }
+      before = new Map(changed.filter((rel) => !inSubmodule(rel, subs)).map((rel) => [rel, t.readState(dir, rel)]));
+    }
   } catch (e) {
     notes.push(`tree check failed before the gates (${errText(e)}); gate writes are not detected`);
   }
-  const expected = new Map<string, Buffer | null>();
+  const expected = new Map<string, TreeEntryState>();
+  const reportedSubs = new Set<string>();
   return {
-    check(): string[] {
-      if (!before) return [];
+    check(): TreeHits {
+      if (!before) return { files: [], submodules: [] };
+      const ref = before;
       try {
-        const hits: string[] = [];
-        for (const rel of new Set([...(t.trackedChanges(dir) ?? []), ...before.keys()])) {
-          if (expected.has(rel)) continue;
-          const ref = before.has(rel) ? before.get(rel)! : t.headBytes(dir, rel);
-          if (sameBytes(ref, t.readBytes(path.join(dir, rel)))) continue;
-          expected.set(rel, ref);
-          hits.push(rel);
+        const files: string[] = [];
+        for (const rel of new Set([...(t.trackedChanges(dir) ?? []), ...ref.keys()])) {
+          if (expected.has(rel) || inSubmodule(rel, subs)) continue;
+          const was = ref.get(rel) ?? t.headState(dir, rel);
+          if (sameEntry(was, t.readState(dir, rel))) continue;
+          expected.set(rel, was);
+          files.push(rel);
         }
-        return hits.sort();
+        const submodules: string[] = [];
+        for (const [rel, was] of subs) {
+          if (reportedSubs.has(rel) || submoduleChange(was, t.submoduleState!(dir, rel)) === null) continue;
+          reportedSubs.add(rel);
+          submodules.push(rel);
+        }
+        return { files: files.sort(), submodules: submodules.sort() };
       } catch (e) {
         notes.push(`tree check failed (${errText(e)})`);
-        return [];
+        return { files: [], submodules: [] };
       }
     },
-    restore(): void {
-      for (const [rel, bytes] of expected) {
+    /** Whether any FILE changed (the only thing a restore would touch). */
+    hasFiles: () => expected.size > 0,
+    restore(): Set<string> {
+      const failed = new Set<string>();
+      for (const [rel, state] of expected) {
         try {
-          t.restore(dir, rel, bytes);
+          t.restore(dir, rel, state);
         } catch (e) {
+          failed.add(rel);
           notes.push(`could not restore ${clip(rel, 120)} after a gate changed it (${errText(e)})`);
         }
       }
+      return failed;
     },
   };
+}
+
+/**
+ * After the gates: decide what happens to the files they changed, and record it truthfully. Only an
+ * ISOLATED workspace (`isolatedFn`, probed now — default `isLinkedWorktree`; a throwing probe is not
+ * isolated) gets its files put back: a throwaway judge snapshot, a unit or a build worktree. Anywhere
+ * else — `sparra eval .`, `run_role` with no worktree: the person's own checkout, where a file saved
+ * while a gate ran is theirs — nothing on disk is touched. Submodules are reported, never rewritten.
+ * One entry per gate run and outcome, so no entry makes a mixed claim.
+ */
+function settleGateDirtied(
+  dir: string,
+  tree: ReturnType<typeof treeWatch>,
+  runs: readonly ({ command: string; rerun: boolean } & TreeHits)[],
+  isolatedFn: (dir: string) => boolean
+): GateDirtied[] {
+  const isolated = tree.hasFiles() && probeIsolated(dir, isolatedFn);
+  const failed = isolated ? tree.restore() : new Set<string>();
+  const out: GateDirtied[] = [];
+  for (const r of runs) {
+    const head = { command: r.command, ...(r.rerun ? { rerun: true } : {}) };
+    const push = (outcome: GateDirtiedOutcome, files: string[]) => {
+      if (files.length) out.push({ ...head, outcome, files });
+    };
+    if (isolated) {
+      push("restored", r.files.filter((f) => !failed.has(f)));
+      push("restore-failed", r.files.filter((f) => failed.has(f)));
+    } else {
+      push("left", r.files);
+    }
+    push("left", r.submodules.map((s) => `${s}${SUBMODULE_SUFFIX}`));
+  }
+  return out;
+}
+
+/** Whether `rel` is one of the submodule paths, or lies inside one. */
+function inSubmodule(rel: string, subs: ReadonlyMap<string, unknown>): boolean {
+  if (!subs.size) return false;
+  for (const sub of subs.keys()) if (rel === sub || rel.startsWith(`${sub}/`)) return true;
+  return false;
 }
 
 /** Options of {@link computeHarnessEvidence}: `logFor` names command `index`'s log file (1-based;
@@ -639,8 +841,9 @@ interface RunRecord {
  * Run the bundle in `workspaceDir` — the exact tree the evaluator grades. Each safe command runs via
  * the injected runner (default `runVerifyCommand`) with the project's `build.verifyCommands` as the
  * allowlist opt-in and its `build.env`, exactly like the rerun gate; a failing one (nonzero exit, not
- * 127) is rerun once, up to {@link EVIDENCE_MAX_RERUNS}. Tracked files the gates rewrote are restored
- * before this returns. Never throws.
+ * 127) is rerun once, up to {@link EVIDENCE_MAX_RERUNS}. Tracked files that changed while the gates
+ * ran are put back before this returns ONLY in an isolated linked worktree (`isolatedFn`); elsewhere
+ * they are named and left as they are. Never throws.
  */
 export async function computeHarnessEvidence(
   ctx: Ctx,
@@ -666,7 +869,7 @@ export async function computeHarnessEvidence(
   }
   const createdAt = new Date(d.nowFn()).toISOString();
   const tree = treeWatch(workspaceDir, d.treeFn, notes);
-  const gateDirtied: GateDirtied[] = [];
+  const dirtiedRuns: ({ command: string; rerun: boolean } & TreeHits)[] = [];
 
   const plan = assembleEvidencePlan(ctx, contractText, workspaceDir, { existingTestCommand: opts.existingTestCommand });
   const all = plan.commands;
@@ -714,8 +917,10 @@ export async function computeHarnessEvidence(
         firstLogError ||= errText(e);
       }
     }
-    const files = outcome?.ran ? tree.check() : [];
-    if (files.length) gateDirtied.push({ command: clip(command), ...(rerun ? { rerun: true } : {}), files });
+    if (outcome?.ran) {
+      const hits = tree.check();
+      if (hits.files.length || hits.submodules.length) dirtiedRuns.push({ command: clip(command), rerun, ...hits });
+    }
     return rec;
   };
 
@@ -783,7 +988,7 @@ export async function computeHarnessEvidence(
     if (ran) sources[i]!.rerun = rec.excerpt;
     if (ran && ran.exitCode === 0 && !ran.timedOut) c.flaky = true;
   }
-  tree.restore();
+  const gateDirtied = settleGateDirtied(workspaceDir, tree, dirtiedRuns, d.isolatedFn);
   if (logFailures) notes.push(`${logFailures} log file(s) not written (${firstLogError}); the excerpts still stand`);
 
   // A script fence is recorded, never split and never handed to the runner: its lines only run as

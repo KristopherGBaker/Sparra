@@ -2453,8 +2453,9 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // contract text under a generator-report label. Throws on a bad path / wrong role kind before any
   // backend call. "" when no reportPath was supplied.
   const reportBlock = await resolveReportBlock(req, holdoutText);
-  // Harness evidence: the runner runs the gates (a failing one once more, then restores any tracked
-  // file a gate rewrote) in THIS workspace — after dep provisioning above
+  // Harness evidence: the runner runs the gates (a failing one once more; tracked files changed while
+  // they ran are put back only in a linked worktree, else left as they are) in THIS workspace — after
+  // dep provisioning above
   // (so they can run) and the fail-closed input reads (so a rejected request spends nothing), and
   // before the integrity snapshot and the session, so its test caches/writes are part of the baseline
   // the integrity guard compares against and are never attributed to the evaluator. The

@@ -5,28 +5,54 @@ import path from "node:path";
 import type { EvidenceDeps } from "../../src/build/evidence.ts";
 import type { ExecOutcome } from "../../src/build/exec.ts";
 
-/**
- * rr-evidence fixtures shared by the two verdict paths' tests: a temp git repo whose tracked
- * `Package.resolved` carries an uncommitted generator edit (plus one other dirty file), and a fake
- * evidence runner whose `swift test` rewrites `Package.resolved` the way SwiftPM does.
- */
-export function makeEvidenceRepo(): { ws: string; read: (rel: string) => string; cleanup: () => void } {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evrepo-"));
-  const git = (...a: string[]) => execFileSync("git", ["-C", ws, ...a], { stdio: "pipe" });
-  git("init", "-q");
-  git("config", "user.email", "t@example.com");
-  git("config", "user.name", "t");
-  fs.writeFileSync(path.join(ws, "Package.resolved"), "HEAD pins\n");
-  fs.writeFileSync(path.join(ws, "Other.swift"), "HEAD other\n");
-  git("add", ".");
-  git("commit", "-q", "-m", "init");
+/** An evidence fixture: `ws` is the graded workspace; `cleanup` removes everything it made. */
+export interface EvidenceRepo {
+  ws: string;
+  read: (rel: string) => string;
+  cleanup: () => void;
+}
+
+/** A temp git repo at `dir` with a committed `Package.resolved` + `Other.swift`. */
+function initRepo(dir: string): (dir: string, ...a: string[]) => Buffer {
+  const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-C", cwd, ...a], { stdio: "pipe" });
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, "init", "-q");
+  git(dir, "config", "user.email", "t@example.com");
+  git(dir, "config", "user.name", "t");
+  fs.writeFileSync(path.join(dir, "Package.resolved"), "HEAD pins\n");
+  fs.writeFileSync(path.join(dir, "Other.swift"), "HEAD other\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "-q", "-m", "init");
+  return git;
+}
+
+/** The uncommitted generator edits both fixtures carry before the gates. */
+function dirty(ws: string): EvidenceRepo {
   fs.writeFileSync(path.join(ws, "Package.resolved"), "generator pins\n");
   fs.writeFileSync(path.join(ws, "Other.swift"), "generator other\n");
-  return {
-    ws,
-    read: (rel) => fs.readFileSync(path.join(ws, rel), "utf8"),
-    cleanup: () => fs.rmSync(ws, { recursive: true, force: true }),
-  };
+  return { ws, read: (rel) => fs.readFileSync(path.join(ws, rel), "utf8"), cleanup: () => {} };
+}
+
+/**
+ * rr-evidence fixtures shared by the two verdict paths' tests: a LINKED git worktree (`git worktree
+ * add` off a temp repo — an isolated checkout, so gate writes are put back) whose tracked
+ * `Package.resolved` carries an uncommitted generator edit (plus one other dirty file).
+ */
+export function makeEvidenceRepo(): EvidenceRepo {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evrepo-")));
+  const main = path.join(base, "main");
+  const git = initRepo(main);
+  const ws = path.join(base, "wt");
+  git(main, "worktree", "add", "-q", "-b", "sparra/evidence-wt", ws);
+  return { ...dirty(ws), cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
+}
+
+/** The in-place variant: the same edits in a PLAIN repo (a person's own checkout — not isolated, so
+ *  gate writes are left as they are). */
+export function makePlainEvidenceRepo(): EvidenceRepo {
+  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evplain-")));
+  initRepo(ws);
+  return { ...dirty(ws), cleanup: () => fs.rmSync(ws, { recursive: true, force: true }) };
 }
 
 /** A fake evidence runner: per-command outcome (default exit 0); `swift test` rewrites the repo's
@@ -47,7 +73,12 @@ export function evidenceRunner(per: Record<string, Partial<Extract<ExecOutcome, 
 }
 
 /** The tree seam for a non-git workspace (no git spawned). */
-export const NO_TREE: EvidenceDeps["treeFn"] = { trackedChanges: () => null, headBytes: () => null, readBytes: () => null, restore: () => {} };
+export const NO_TREE: EvidenceDeps["treeFn"] = {
+  trackedChanges: () => null,
+  headState: () => ({ kind: "missing" }),
+  readState: () => ({ kind: "missing" }),
+  restore: () => {},
+};
 
 /** A model verdict over `total` assertions, the last `unrun` of them un-run, saying `pass` at ~90. */
 export function passJson(total = 1, unrun = 0): string {

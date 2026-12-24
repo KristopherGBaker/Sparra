@@ -567,7 +567,13 @@ the run ended**, and every writer result carries:
   existing-suite command) the runner ran in the graded workspace before the session (a failing gate reruns once; fail-then-pass is `flaky`), as JSON
   under `.sparra/evidence/` (see [build-loop](build-loop.md#evaluator-modes)). Present only when the
   FINAL attempt ran in `evidence` mode (`evaluatorMode`, or `auto` on Codex/agy) and the write
-  succeeded. Holdout-safe (a path; commands come from the contract/config only).
+  succeeded. Holdout-safe (a path; commands come from the contract/config only). Tracked files that
+  changed while a gate ran are named in its `gateDirtied` and in `errors`. They are put back to their
+  pre-gate state only when the graded workspace is a linked git worktree (`worktree: true`, a unit
+  worktree); a run with no `worktree` grades your own checkout in place, so those files are **left as
+  they are** (`outcome: "left"` — the change may be your own edit) and nothing on disk is rewritten.
+  A changed submodule is named `<path> (submodule)` and never rewritten. The integrity baseline is
+  taken after the gates in both cases.
 - **`gatesObserved`** (evaluator only) — how many bundle entries ran to an exit code. Same gate as
   `evidencePath` but also set when the bundle write failed; absent on an `exercise`/`inspect` run.
   Kept in the parent summary. When it is **0** the evaluator graded without a single observed gate,

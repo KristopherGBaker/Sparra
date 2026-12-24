@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,11 @@ import { scanScratch, type DiskHintScans, type ScratchScanOpts } from "../util/s
  * worktree root and visits at most {@link BUILD_DIR_SEARCH_MAX_ENTRIES} entries; every size walk
  * shares one wall-clock budget ({@link BUILD_DIR_BUDGET_MS}). Past it the listing is marked
  * `partial` and the sizes measured so far are kept. Symlinks are never followed (lstat throughout).
+ *
+ * A name match is not enough: a matched folder holding any git-tracked file (this very folder, a
+ * `build` under `src`) is SOURCE, so it is skipped and not searched further. One bounded `git ls-files` per
+ * worktree says what is tracked; when git can't answer, that worktree's `build` / `dist` / `target`
+ * matches (names often used for source) are skipped and `node_modules` / `.build` / `DerivedData` kept.
  */
 
 /** Folder names treated as build output. */
@@ -58,7 +64,17 @@ export interface BuildDirStat {
   isSymbolicLink(): boolean;
 }
 
-/** Injectable seams — tests fake the clock (and may fake fs/the ownership proof). */
+/** The bound on the one tracked-files git call per worktree: never longer than the listing's
+ *  remaining budget, output capped. Hitting either is a git failure. */
+export interface TrackedFilesBound {
+  timeoutMs: number;
+  maxBuffer: number;
+}
+
+/** Output cap (bytes) of the tracked-files git call. */
+export const BUILD_DIR_GIT_MAX_BUFFER = 32 * 1024 * 1024;
+
+/** Injectable seams — tests fake the clock (and may fake fs/the ownership proof/git). */
 export interface BuildDirDeps {
   lstat?: (p: string) => BuildDirStat;
   readdir?: (p: string) => string[];
@@ -66,6 +82,41 @@ export interface BuildDirDeps {
   /** The ownership proof a registry record must pass (default `verifyUnitWorktreeRecord`). */
   verifyRecord?: (name: string, rec: { dir: string; branch: string; src: string }) => string | null;
   budgetMs?: number;
+  /** The worktree's git-tracked paths (relative, `/`-separated), ONE call per worktree; throws when
+   *  git can't answer within `bound` (default {@link gitTrackedFiles}). */
+  trackedFiles?: (worktreeDir: string, bound: TrackedFilesBound) => string[];
+}
+
+/** Matched names that are often SOURCE (a source `build` folder, a `dist` package): when git can't say what is
+ *  tracked, these are skipped rather than listed as build output. */
+const SOURCE_LIKE_NAMES: ReadonlySet<string> = new Set(["build", "dist", "target"]);
+
+/** `git ls-files -z` in `dir`, within `bound` (a timeout or an over-cap output throws). */
+export function gitTrackedFiles(dir: string, bound: TrackedFilesBound): string[] {
+  const out = execFileSync("git", ["-C", dir, "-c", "core.quotepath=off", "ls-files", "-z"], {
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: bound.timeoutMs,
+    maxBuffer: bound.maxBuffer,
+    encoding: "utf8",
+  });
+  return out.split("\0").filter(Boolean);
+}
+
+/** Every directory (relative) that holds a tracked file, down to the search depth — or null when git
+ *  could not answer. One bounded git call. */
+function trackedDirsOf(dir: string, deps: BuildDirDeps, timeoutMs: number): Set<string> | null {
+  let files: string[];
+  try {
+    files = (deps.trackedFiles ?? gitTrackedFiles)(dir, { timeoutMs, maxBuffer: BUILD_DIR_GIT_MAX_BUFFER });
+  } catch {
+    return null;
+  }
+  const dirs = new Set<string>();
+  for (const file of files) {
+    const segs = file.split("/").slice(0, -1).slice(0, BUILD_DIR_SEARCH_DEPTH);
+    for (let i = 1; i <= segs.length; i++) dirs.add(path.join(...segs.slice(0, i)));
+  }
+  return dirs;
 }
 
 export type UnitWorktreeRegistry = Record<string, { dir: string; branch: string; src: string }> | undefined;
@@ -74,6 +125,8 @@ interface Walker {
   lstat: (p: string) => BuildDirStat;
   readdir: (p: string) => string[];
   expired: () => boolean;
+  /** What is left of the budget (ms, at least 1). */
+  remainingMs: () => number;
 }
 
 function walker(deps: BuildDirDeps, deadline: number): Walker {
@@ -82,6 +135,7 @@ function walker(deps: BuildDirDeps, deadline: number): Walker {
     lstat: deps.lstat ?? ((p) => fs.lstatSync(p)),
     readdir: deps.readdir ?? ((p) => fs.readdirSync(p)),
     expired: () => now() > deadline,
+    remainingMs: () => Math.max(1, deadline - now()),
   };
 }
 
@@ -110,8 +164,16 @@ export function boundedSizeBytes(dir: string, w: Walker): { bytes: number; parti
   return { bytes, partial: false };
 }
 
-/** The build folders under one worktree (relative paths), not descending into one once found. */
-function findBuildDirs(root: string, w: Walker): { rels: string[]; partial: boolean } {
+/** Whether matched folder `rel` (named `name`) is build output: not when it holds a tracked file
+ *  (`tracked` — then it is source), and, when git could not answer (`tracked` null), not for a name
+ *  that is often source. */
+function isBuildOutput(rel: string, name: string, tracked: ReadonlySet<string> | null): boolean {
+  return tracked ? !tracked.has(rel) : !SOURCE_LIKE_NAMES.has(name);
+}
+
+/** The build folders under one worktree (relative paths), not descending into one once found — nor
+ *  into a matched folder that is really source (see {@link isBuildOutput}). */
+function findBuildDirs(root: string, w: Walker, tracked: ReadonlySet<string> | null): { rels: string[]; partial: boolean } {
   const rels: string[] = [];
   let visited = 0;
   const queue: { rel: string; depth: number }[] = [{ rel: "", depth: 0 }];
@@ -136,8 +198,9 @@ function findBuildDirs(root: string, w: Walker): { rels: string[]; partial: bool
       }
       // A symlink is never a build folder here and never descended into: its bytes live elsewhere.
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
-      if (BUILD_DIR_NAMES.includes(name)) rels.push(childRel);
-      else if (depth + 1 < BUILD_DIR_SEARCH_DEPTH && !name.startsWith(".")) queue.push({ rel: childRel, depth: depth + 1 });
+      if (BUILD_DIR_NAMES.includes(name)) {
+        if (isBuildOutput(childRel, name, tracked)) rels.push(childRel);
+      } else if (depth + 1 < BUILD_DIR_SEARCH_DEPTH && !name.startsWith(".")) queue.push({ rel: childRel, depth: depth + 1 });
     }
   }
   return { rels, partial: false };
@@ -173,7 +236,7 @@ export function listBuildDirs(registry: UnitWorktreeRegistry, opts: { root?: str
       problem = (e as Error).message;
     }
     if (problem) continue;
-    const found = findBuildDirs(rec.dir, w);
+    const found = findBuildDirs(rec.dir, w, trackedDirsOf(rec.dir, deps, w.remainingMs()));
     partial ||= found.partial;
     for (const rel of found.rels) {
       const dir = path.join(rec.dir, rel);
