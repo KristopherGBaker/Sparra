@@ -79,19 +79,62 @@ export function extractJsonWhere<T = unknown>(text: string, pred: (v: any) => bo
   return null;
 }
 
+/** How a line carries a marker: alone on it (`own-line`), or closing it after a completed sentence
+ *  (`closing`). `start` is the offset where the marker part begins (after the sentence's punctuation),
+ *  so a caller can strip just the marker and keep the sentence. */
+export interface MarkerMatch {
+  form: "own-line" | "closing";
+  start: number;
+}
+
 /**
- * Does the model output contain an explicit agreement marker on its OWN line?
+ * THE marker rule — one function behind both `hasMarker` (build-loop negotiation) and the envelope's
+ * `parseContractAgreement`. A false agreement is worse than a false rejection, so it is narrow:
  *
- * Line-anchored, so the marker embedded in a sentence ("not CONTRACT: AGREED yet")
- * does NOT match — but tolerant of decoration an evaluator commonly adds around an
- * otherwise-clean marker line: leading list/quote/emphasis prefixes and trailing
- * whitespace / terminal punctuation / emphasis. This is why "CONTRACT: AGREED." (a
- * stray trailing period — a recurring false-negative) and "**CONTRACT: AGREED**"
- * both count, while "CONTRACT: AGREED, pending fixes" (trailing words) still does not.
+ *  - `own-line`: the marker alone on its line, tolerant of the decoration an evaluator adds around an
+ *    otherwise-clean marker (leading list/quote/emphasis, trailing whitespace/punctuation/emphasis):
+ *    `CONTRACT: AGREED.`, `**CONTRACT: AGREED**`, `> CONTRACT: AGREED.`. Backticks are NOT
+ *    decoration: they QUOTE the marker (a judge citing the token it would emit), so a backtick-wrapped
+ *    marker is refused even alone on its line, with or without a list/quote prefix or emphasis.
+ *  - `closing`: the marker CLOSES the line right after a completed sentence — only whitespace or
+ *    emphasis between the sentence's `.`/`!`/`?` and the marker, only terminal punctuation/emphasis
+ *    after it: `I found no gap in revision 3. **CONTRACT: AGREED.**` (read as a rejection before).
+ *
+ * Refused: a negated, quoted (backticks/quotation marks), conditional or mid-sentence mention, one
+ * after a colon or comma, and one followed by words — `not CONTRACT: AGREED yet`, `Not CONTRACT:
+ * AGREED.`, ``The marker is `CONTRACT: AGREED`.``, `CONTRACT: AGREED, pending fixes`.
+ */
+export function matchMarkerLine(line: string, marker: string, opts: { ignoreCase?: boolean } = {}): MarkerMatch | null {
+  const esc = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const flags = opts.ignoreCase ? "i" : "";
+  // No backtick in either class: a backtick quotes the marker, it does not decorate it.
+  const lead = "[\\s>#*_-]*"; // leading whitespace / list / quote / emphasis decoration
+  const trail = "[\\s.!?,;:*_)\\]]*"; // trailing whitespace / punctuation / closing emphasis
+  if (new RegExp("^" + lead + esc + trail + "$", flags).test(line)) return { form: "own-line", start: 0 };
+  // Closing form: no quote/backtick/comma may touch the marker, and the text before it must END a
+  // sentence. The lazy prefix keeps the first marker occurrence that closes the line.
+  const closing = new RegExp("^(.*?[.!?])([\\s*_]*" + esc + "[\\s.!?*_]*)$", flags).exec(line);
+  if (closing && /[^\s>#*_`.!?-]/.test(closing[1]!) && !NEGATION_SENTENCE.test(lastSentence(closing[1]!))) {
+    return { form: "closing", start: closing[1]!.length };
+  }
+  return null;
+}
+
+/** A sentence that is ONLY a refusal ("Not yet.", "No!", "**Never.**") — a marker after it is a
+ *  negation, not an agreement, even though it technically closes the line after a sentence. */
+const NEGATION_SENTENCE = /^(?:not(?: yet| quite| really| agreed| ready)?|no(?:pe| way)?|never|rejected|disagree)[.!?]+$/i;
+
+/** The last sentence of `prefix` (which ends in `.`/`!`/`?`), stripped of emphasis decoration. */
+function lastSentence(prefix: string): string {
+  const body = prefix.replace(/[.!?]+$/, "");
+  const start = Math.max(body.lastIndexOf("."), body.lastIndexOf("!"), body.lastIndexOf("?")) + 1;
+  return prefix.slice(start).replace(/[\s>#*_`-]/g, " ").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Does the model output contain an explicit agreement marker that closes a line — alone on it, or
+ * right after a completed sentence? See {@link matchMarkerLine} for the one shared rule.
  */
 export function hasMarker(text: string, marker: string): boolean {
-  const esc = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const lead = "[\\s>#*_`-]*"; // leading whitespace / list / quote / emphasis decoration
-  const trail = "[\\s.!?,;:*_`)\\]]*"; // trailing whitespace / punctuation / closing emphasis
-  return new RegExp("^" + lead + esc + trail + "$", "m").test(text);
+  return (text ?? "").split(/\r?\n/).some((line) => matchMarkerLine(line, marker) !== null);
 }

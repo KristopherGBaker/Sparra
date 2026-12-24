@@ -17,7 +17,9 @@ import { containedJoin, isSafeId, SAFE_ID_MAX } from "./util/safeId.ts";
  *
  * PATHS AND METADATA ONLY: a record never carries verdict, contract, brief, report or holdout text,
  * and never a holdout path (the contract's bytes are only HASHED). Writing is best-effort: a failure
- * is logged and never changes the role-run's result.
+ * never throws and leaves the verdict/report/session fields intact — `appendLoopLedger` returns the
+ * error and its code, and the runner adds ONE `errors` entry naming the ledger (an unrecorded run
+ * is otherwise invisible to the next loop step that reads the ledger).
  *
  * Every path under `.sparra/loop/` is built with `containedJoin`, and both ids pass `isSafeId`
  * before anything runs (`validateLoopRef`).
@@ -187,16 +189,23 @@ function defaultAppend(file: string, line: string): void {
   fs.appendFileSync(file, line);
 }
 
-/** Append one role-run to `<root>/.sparra/loop/<loopId>/ledger.jsonl`. Best-effort: returns false
- *  (and warns) on any failure, never throws. */
-export function appendLoopLedger(root: string, rec: LoopLedgerRecord, deps: Pick<LoopLedgerDeps, "append"> = {}): boolean {
+/** The outcome of {@link appendLoopLedger}: the ledger file, and on failure the error + its code
+ *  (`ENOSPC`, `EACCES`, …; absent for a code-less throw). */
+export type LoopLedgerAppendOutcome = { ok: true; file: string } | { ok: false; file: string; error: string; code?: string };
+
+/** Append one role-run to `<root>/.sparra/loop/<loopId>/ledger.jsonl`. Best-effort: never throws —
+ *  on any failure it warns and returns the error and code, so the caller can surface it. */
+export function appendLoopLedger(root: string, rec: LoopLedgerRecord, deps: Pick<LoopLedgerDeps, "append"> = {}): LoopLedgerAppendOutcome {
+  let file = "";
   try {
-    const file = loopLedgerPath(root, rec.loop);
+    file = loopLedgerPath(root, rec.loop);
     (deps.append ?? defaultAppend)(file, `${JSON.stringify(rec)}\n`);
-    return true;
+    return { ok: true, file };
   } catch (e) {
-    warn(`loop ledger: could not record the ${rec.role} run for ${rec.unit}@${rec.loop}: ${(e as Error).message} (the role-run is unaffected)`);
-    return false;
+    const error = e instanceof Error ? e.message : String(e);
+    const code = (e as NodeJS.ErrnoException | undefined)?.code;
+    warn(`loop ledger: could not record the ${rec.role} run for ${rec.unit}@${rec.loop}: ${error} (the outcome is still returned)`);
+    return { ok: false, file, error, ...(typeof code === "string" ? { code } : {}) };
   }
 }
 

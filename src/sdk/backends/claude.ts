@@ -237,6 +237,11 @@ export async function consumeQuery(
             result.structured = m.structured_output;
             if (!result.resultText.trim()) result.resultText = JSON.stringify(m.structured_output);
           }
+          // A session can yield several `success` results: a background shell finishing after the
+          // report opens another short turn, whose one-line reply would otherwise be all that
+          // survives. `resultText` stays the LAST (verdict/critique/structured meaning unchanged);
+          // the full ordered list lets a writer's caller keep its real report.
+          if (result.resultText.trim()) (result.resultTexts ??= []).push(result.resultText);
         } else if (m.subtype === "error_max_structured_output_retries") {
           // The model never produced schema-valid output within the SDK's retries. A behavioral
           // failure of THIS request — not a usage/rate/auth limit, so no limitHit (a limit would

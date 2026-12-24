@@ -59,14 +59,14 @@ import { provisionWorkspaceDeps, provisionSubmodules, prewarmSwiftPackages } fro
 import { appleSandboxWarning, exerciseSandboxMode, fullAccessRefusalWarning } from "./exerciseScratch.ts";
 import { budgetExceeded, costUsdOrZero } from "./budget.ts";
 import { readSessionTotals, recordSessionTotals, sessionCostLedgerPath, splitResumedSpend, type UsageTotals } from "./sessionCost.ts";
-import { reaskBudgetUsd, reaskOverageNote, VERDICT_REASK_PROMPT, reportReaskOverrides } from "./jsonReask.ts";
+import { reaskBudgetUsd, reaskOverageNote, VERDICT_REASK_PROMPT, reportReaskOverrides, hasCompletionReport, selectReportText, LATER_REPLIES_HEADING } from "./jsonReask.ts";
 import { normalizeOutCapture } from "./outCapture.ts";
 import { mergedBuildEnv } from "./env.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
 import { appendLoopLedger, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef } from "../loopLedger.ts";
-import { parseContractAgreement, stripTrailingAgreementMarker, type ContractAgreement } from "../roleEnvelope.ts";
+import { contractMarkerMention, parseContractAgreement, stripTrailingAgreementMarker, type ContractAgreement } from "../roleEnvelope.ts";
 import { contractHashOf } from "../lineage.ts";
 
 /**
@@ -615,6 +615,10 @@ export interface RoleRunRequest {
   loop?: { id: string; unit: string };
   /** Injectable for tests: the ledger line writer (default: mkdir + append under ctx.root). */
   loopLedgerAppendFn?: (file: string, line: string) => void;
+  /** Injectable for tests: the artifact writer for the verdict, `out`, critique, review, generator
+   *  report and contract files (default: the real `writeText`). A throw (ENOSPC, EACCES…) becomes an
+   *  `errors` entry; the outcome is still returned. */
+  writeTextFn?: (file: string, content: string) => Promise<void>;
 }
 
 /** One input a role asked for and the guard refused. Paths/tool names only. */
@@ -813,13 +817,43 @@ export interface RoleRunResult {
    *  worktree remap; absent/zero for an in-place run (workspace == root) or a brief with no `.sparra`
    *  prose. Informational — lets a conductor see a brief was neutralized without reading logs. */
   remapCount?: number;
+  /** WRITER only: the run changed files but its outcome still carries no completion report — after
+   *  the one bounded report re-ask, or because `build.jsonReask` is off. `errors` names it. The work
+   *  landed; the conductor resumes the session for the report (or reads the diff), never re-runs. */
+  reportMissing?: boolean;
+  /** The FINAL text ends by asking or waiting for the user (`?`, "waiting for your go", "You asked me
+   *  to stop…") — a headless role has nobody to answer. Any role. */
+  awaitingUser?: boolean;
+  /** `contract-evaluator` only: the critique MENTIONS an agreement marker but parsed as `rejected`
+   *  (negated, quoted, conditional, mid-sentence…). Quotes the first such line, trimmed, ≤300 chars,
+   *  holdout-redacted — so an agreement read as a rejection is explained, not silent. */
+  contractMarkerWarning?: string;
+  /** Set when {@link limitHit} is set and the run has a session id: the exact resume. `cliArgs` are
+   *  the `sparra role run` flags to add; MCP callers pass `resumeSessionId`/`resumeBackend`. `resetAt`
+   *  (ISO) is the provider's reset time when known (`limitHit.resetAt`). */
+  resumeHint?: ResumeHint;
 }
 
-/** True when `text` carries a parseable GENERATOR completion report — a JSON block with a
- *  `report`/`deviations` field (the writer's self-report shape, mirroring `generate.ts`'s
- *  `isReport`). Used to decide whether a turn-capped writer forfeited its report: empty text,
- *  prose with no JSON, and incidental/wrong-shape JSON all return false (→ recover via re-ask),
- *  while a properly-shaped report returns true (→ nothing to recover). */
+/** The exact resume for a run stopped on a provider limit. */
+export interface ResumeHint {
+  resumeSessionId: string;
+  resumeBackend: string;
+  cliArgs: string[];
+  resetAt?: string;
+}
+
+/** A resume hint for a limit-stopped run, or `undefined` without a limit or a session id. */
+export function resumeHintFor(limitHit: LimitHit | undefined, sessionId: string | undefined, backend: string): ResumeHint | undefined {
+  if (!limitHit || !sessionId) return undefined;
+  const resetAt = typeof limitHit.resetAt === "number" && Number.isFinite(limitHit.resetAt) ? new Date(limitHit.resetAt).toISOString() : undefined;
+  return {
+    resumeSessionId: sessionId,
+    resumeBackend: backend,
+    cliArgs: ["--resume-session", sessionId, "--resume-backend", backend],
+    ...(resetAt ? { resetAt } : {}),
+  };
+}
+
 /** An `auth` limit surfaced to the conductor: whose credentials failed and how to fix them.
  *  Holdout-safe (backend/model ids + a fixed per-backend hint). */
 export interface AuthFailure {
@@ -878,9 +912,43 @@ export function looksLikeContract(text: string): boolean {
   return /^#{1,6}\s+\S/m.test(text) && /assertion/i.test(text);
 }
 
-function hasCompletionReport(text: string): boolean {
-  const isReport = (v: any) => v && typeof v === "object" && ("report" in v || "deviations" in v);
-  return !!extractJsonWhere(text, isReport);
+/** Last non-empty line asks or waits for the user — a headless role has nobody to answer. */
+const AWAITING_USER_RE =
+  /\b(?:waiting (?:for|on) (?:your |a |the )?(?:go(?:-ahead)?|confirmation|approval|input|instructions?|response|reply|answer)|you asked me to stop|let me know (?:if|when|whether|how)|shall i\b|should i (?:proceed|continue|go ahead)|awaiting (?:your )?(?:go|confirmation|approval|input|instructions?))/i;
+
+/**
+ * Does the role's FINAL text end by asking or waiting for the user? Generators ended rounds with
+ * "You asked me to stop…" or "waiting for go" when nobody had said anything — work done, no report,
+ * nobody to answer. Keys on the last non-empty line only: it ends with `?` (after trailing emphasis),
+ * or names a waiting/stop phrase. A normal report ending "All 12 tests pass." is not flagged.
+ */
+export function endsAwaitingUser(text: string): boolean {
+  const last = (text ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
+  if (!last) return false;
+  return /\?[\s*_)"'”]*$/.test(last) || AWAITING_USER_RE.test(last);
+}
+
+/**
+ * `normalizeOutCapture` for a WRITER's selected report: the capture drops everything before the first
+ * markdown heading, so the appended `## Later replies` heading would swallow a heading-less report.
+ * Normalize the report part alone, then keep the later replies verbatim after it.
+ */
+function normalizeReportCapture(text: string): string {
+  const sep = `\n\n${LATER_REPLIES_HEADING}\n\n`;
+  const at = text.lastIndexOf(sep);
+  if (at === -1) return normalizeOutCapture(text).text;
+  return `${normalizeOutCapture(text.slice(0, at)).text.trimEnd()}${sep}${text.slice(at + sep.length).trim()}\n`;
+}
+
+/** The write-failure `errors` line: the artifact, the path and the error code (or message). An
+ *  unwritten VERDICT says so plainly — it must never be mistaken for a pass that can be audited. */
+export function writeFailureNote(roleKind: RoleKind, artifact: string, file: string, e: unknown): string {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  const why = typeof code === "string" ? code : e instanceof Error ? e.message : String(e);
+  const lead = artifact === "verdict"
+    ? `verdict NOT written to ${file} (${why}) — the returned verdict is not auditable on disk`
+    : `${artifact} NOT written to ${file} (${why})`;
+  return `role-run-${roleKind}: ${lead}; the outcome is returned in this envelope only.`;
 }
 
 /** True when `text` carries a parseable EVALUATOR verdict — a JSON block with a `scores` OBJECT and a
@@ -1723,9 +1791,17 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
         : await runRoleInPlace(run);
   if (reported.source) res.reportPathSource = reported.source;
   // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
-  // returns here exactly once. Best-effort: a write failure is logged, the result is unchanged.
+  // returns here exactly once. Best-effort: a write failure never throws and leaves the outcome
+  // intact, but it is ONE `errors` entry naming the ledger and the code — an unrecorded run is
+  // otherwise invisible to the next loop step (e.g. the evaluator's report default).
   if (loop) {
-    appendLoopLedger(req.ctx.root, loopLedgerRecord(loop, req, res, { hash: contractHashOf }), { append: req.loopLedgerAppendFn });
+    const appended = appendLoopLedger(req.ctx.root, loopLedgerRecord(loop, req, res, { hash: contractHashOf }), { append: req.loopLedgerAppendFn });
+    if (!appended.ok) {
+      const msg =
+        `role-run-${res.roleKind}: loop ledger NOT written to ${appended.file || `the ${loop.id} ledger`} (${appended.code ?? appended.error}); ` +
+        `this run is missing from the loop ledger — the outcome is returned in this envelope only.`;
+      if (!res.errors.includes(msg)) res.errors = [...res.errors, msg];
+    }
   }
   return res;
 }
@@ -2567,7 +2643,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     roleKind,
     backend: ranRole.backend ?? "claude",
     model: ranRole.model,
-    resultText: res.resultText,
+    // A WRITER keeps its real report when the session yielded several result texts (a background
+    // shell's notification opens a later turn whose one-line reply used to replace it). Every other
+    // role keeps the LAST text, so a later verdict/critique still wins over an earlier one.
+    resultText: isWriter ? selectReportText(res.resultTexts, res.resultText) : res.resultText,
     traceDir,
     sessionId: res.sessionId,
     costUsd,
@@ -2702,9 +2781,17 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // the cap hit and the report came from a re-ask; on a failed/disabled re-ask, today's behavior
   // stands (flags surface, the conductor decides). Never fires without landed work and never more
   // than once (no loop).
-  const turnCapNoReport =
-    result.hitMaxTurns === true && isWriter && (filesChanged ?? 0) > 0 && !hasCompletionReport(res.resultText);
-  if ((result.emptyCompletion || turnCapNoReport) && !res.limitHit && ctx.config.build.jsonReask) {
+  //   (c) a CLEAN end (`ok`, no cap) with landed work whose selected text has no report shape —
+  //       "You asked me to stop…", "waiting for go": the work is done and the report never came.
+  //       Same resume, same tight cap; only a REPORT-shaped reply counts as recovered here.
+  // Whatever the shape, a writer still without a report afterwards (or with the re-ask off) is
+  // flagged `reportMissing` with an `errors` line — never a silent prose "report".
+  const landedNoReport = isWriter && (filesChanged ?? 0) > 0 && !hasCompletionReport(result.resultText);
+  const turnCapNoReport = result.hitMaxTurns === true && landedNoReport;
+  const cleanNoReport = landedNoReport && res.ok && !res.hitMaxTurns && !res.hitBudget && !res.emptyCompletion && !res.limitHit;
+  // The last text the session actually produced (a re-ask's reply replaces it) — `awaitingUser` reads it.
+  let finalText = res.resultText;
+  if ((result.emptyCompletion || turnCapNoReport || cleanNoReport) && !res.limitHit && ctx.config.build.jsonReask) {
     const reaskBudget = reaskBudgetUsd(costUsd, effectiveUsdCap);
     const retry = await run({
       ...commonReq,
@@ -2721,21 +2808,46 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       }),
     });
     const reaskSpend = accrueReask(retry, result);
-    if (retry.resultText.trim() && !retry.emptyCompletion && !retry.limitHit) {
+    if (retry.resultText.trim()) finalText = retry.resultText;
+    const retryText = selectReportText(retry.resultTexts, retry.resultText);
+    const usable = retry.resultText.trim() && !retry.emptyCompletion && !retry.limitHit && (!cleanNoReport || hasCompletionReport(retryText));
+    if (usable) {
       // The report was recovered — surface it and clear the empty-report flag, but KEEP the cap
       // telemetry (hitBudget, hitMaxTurns, filesChanged) so the summary still records that a cap was
       // hit and the report came from a re-ask. `hitMaxTurns` is deliberately left set on the turn-cap
       // path: recovery never launders a capped run as complete.
-      result.resultText = retry.resultText;
+      // Every recovery path takes the SELECTED text: the re-ask session can itself end on a late reply.
+      result.resultText = isWriter ? retryText : retry.resultText;
       result.emptyCompletion = undefined;
-      const recovered =
-        `role-run-${roleKind}: recovered the final report via a one-shot re-ask (build.jsonReask) after the cap — ` +
-        `the cap telemetry above still stands.` +
-        reaskOverageNote(reaskSpend.costUsd, reaskBudget, effectiveUsdCap);
+      const recovered = cleanNoReport
+        ? `role-run-${roleKind}: recovered the final report via a one-shot re-ask (build.jsonReask) — the run ended ` +
+          `cleanly with ${filesChanged} changed file(s) but no completion report.` +
+          reaskOverageNote(reaskSpend.costUsd, reaskBudget, effectiveUsdCap)
+        : `role-run-${roleKind}: recovered the final report via a one-shot re-ask (build.jsonReask) after the cap — ` +
+          `the cap telemetry above still stands.` +
+          reaskOverageNote(reaskSpend.costUsd, reaskBudget, effectiveUsdCap);
       if (!result.errors.includes(recovered)) result.errors = [...result.errors, recovered];
       info(recovered);
     }
   }
+  if ((result.emptyCompletion || turnCapNoReport || cleanNoReport) && !res.limitHit && !hasCompletionReport(result.resultText)) {
+    result.reportMissing = true;
+    const msg =
+      `role-run-${roleKind}: completion report missing — ${filesChanged} file(s) changed but the run ended without a ` +
+      `report-shaped reply (${ctx.config.build.jsonReask ? "the one report re-ask did not produce one" : "build.jsonReask is off"}). ` +
+      `The work landed: resume the session (sessionId=${result.sessionId}) for the report, or read the diff; do NOT re-run.`;
+    if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+    warn(msg);
+  }
+  if (endsAwaitingUser(finalText)) {
+    result.awaitingUser = true;
+    const msg = `role-run-${roleKind}: the final reply ends by asking or waiting for the user — nobody answers a headless role.`;
+    if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+  }
+  // A limit-stopped run carries its exact resume, so a conductor never has to dig out the session id
+  // and compose the flags by hand.
+  const resumeHint = resumeHintFor(result.limitHit, result.sessionId, result.backend);
+  if (resumeHint) result.resumeHint = resumeHint;
 
   // One-shot VERDICT re-ask (build.jsonReask) — the interactive EVALUATOR analogue of the writer
   // re-ask above and of generate.ts's report re-ask (shared `jsonReask.ts` mechanics, no forked
@@ -2805,6 +2917,22 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     ...new Set([...earlierMutations, ...(snap ? enforceArtifactIntegrity(workspace, snap, integrityDeps) : [])]),
   ].sort();
 
+  // Fail-safe persistence: a write that throws (ENOSPC, EACCES…) after minutes of model work must
+  // not lose the outcome. It becomes ONE `errors` entry naming the artifact, path and code; the path
+  // field stays unset (never a path to a file that wasn't written) and the run still returns.
+  const writeArtifact = req.writeTextFn ?? writeText;
+  const persist = async (artifact: string, file: string, content: string): Promise<boolean> => {
+    try {
+      await writeArtifact(file, content);
+      return true;
+    } catch (e) {
+      const msg = writeFailureNote(roleKind, artifact, file, e);
+      if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+      warn(msg);
+      return false;
+    }
+  };
+
   if (evaluator) {
     // Redact any holdout the evaluator quoted, so it can't reach the conductor via
     // the returned verdict or the `--out` file (the evaluator may cite holdout in
@@ -2873,13 +3001,14 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     const verdictPath = ctx.paths.roleRunVerdictFile(roleKind, token);
     // Unsafe (index-replaced) ids are scrubbed from the raw output too, not just the parsed verdict.
     const safeRaw = redactRawAssertionIds(holdoutLines(holdoutText).length ? redactHoldout(result.resultText, holdoutText) : result.resultText);
-    await writeText(verdictPath, `${header}\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`);
-    result.verdictPath = verdictPath;
+    // The returned verdict is the same redacted one the file would hold, written or not.
+    if (await persist("verdict", verdictPath, `${header}\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`)) {
+      result.verdictPath = verdictPath;
+    }
     if (req.out) {
       // `out` is a SEPARATE, caller-chosen destination — byte-identical to today (header only, no raw
       // block) — and distinct from the auto-persisted `verdictPath` above.
-      await writeText(req.out, header);
-      result.outPath = req.out;
+      if (await persist("--out", req.out, header)) result.outPath = req.out;
     }
   } else {
     // A non-evaluator scratch-enabled judge (the contract-evaluator on an isolated checkout) has no
@@ -2917,10 +3046,15 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         // Holdout-free by construction (a forbid role never sees it); redacted anyway, for the same
         // reason the verdict path is — defense in depth costs nothing when there is nothing to strip.
         const safe = holdoutLines(holdoutText).length ? redactHoldout(critique, holdoutText) : critique;
-        await writeText(critiquePath, `${downgraded ? `${safe}\n\n${verifyLintNote(lint)}` : safe}\n`);
-        result.critiquePath = critiquePath;
+        if (await persist("critique", critiquePath, `${downgraded ? `${safe}\n\n${verifyLintNote(lint)}` : safe}\n`)) {
+          result.critiquePath = critiquePath;
+        }
       }
       if (downgraded) warn(`role-run-${roleKind}: agreement downgraded to rejected — ${lint.length} verify line(s) the harness executor would refuse.`);
+      // A critique that MENTIONS the marker yet parsed as rejected gets its line quoted back: a
+      // refused mention ("I would write CONTRACT: AGREED if…") is then explained, not silent.
+      const mention = contractMarkerMention(result.resultText);
+      if (mention) result.contractMarkerWarning = holdoutLines(holdoutText).length ? redactHoldout(mention, holdoutText) : mention;
     }
     // Runner-owned REVIEW and GENERATOR-REPORT persistence, the same pattern as the critique: the
     // reviewer's findings and the generator's report otherwise exist only in `resultText` (and a
@@ -2928,26 +3062,24 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // report is what a loop evaluator is defaulted to (`reportPath`, via the ledger). Both roles are
     // forbid roles (holdout-free by construction); redacted anyway — defense in depth.
     if (roleKind === "reviewer" || roleKind === "generator") {
-      const text = normalizeOutCapture(result.resultText).text.trim();
+      const text = (isWriter ? normalizeReportCapture(result.resultText) : normalizeOutCapture(result.resultText).text).trim();
       if (text) {
         const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
         const safe = holdoutLines(holdoutText).length ? redactHoldout(text, holdoutText) : text;
         if (roleKind === "reviewer") {
           const reviewPath = ctx.paths.roleRunReviewFile(roleKind, token);
-          await writeText(reviewPath, `${safe}\n`);
-          result.reviewPath = reviewPath;
+          if (await persist("review", reviewPath, `${safe}\n`)) result.reviewPath = reviewPath;
         } else {
           const generatorReportPath = ctx.paths.roleRunGeneratorReportFile(roleKind, token);
-          await writeText(generatorReportPath, `${safe}\n`);
-          result.generatorReportPath = generatorReportPath;
+          if (await persist("generator report", generatorReportPath, `${safe}\n`)) result.generatorReportPath = generatorReportPath;
         }
       }
     }
     if (req.out) {
       // `result.resultText` (not the raw `res.resultText`) so a report recovered by the cap-death
       // re-ask above is what lands in the --out file; identical to `res.resultText` otherwise.
-      await writeText(req.out, normalizeOutCapture(result.resultText).text);
-      result.outPath = req.out;
+      const outText = isWriter ? normalizeReportCapture(result.resultText) : normalizeOutCapture(result.resultText).text;
+      if (await persist("--out", req.out, outText)) result.outPath = req.out;
     }
 
     // Runner-owned contract persistence (contract-generator): the role runs READ-ONLY, so it cannot
@@ -2977,8 +3109,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
           warn(msg);
         }
-        await writeText(req.contractPath, `${signed.text}\n`);
-        result.outPath = req.contractPath;
+        if (await persist("contract", req.contractPath, `${signed.text}\n`)) result.outPath = req.contractPath;
         // Static verify lint over the text just persisted: advisory for the drafter (still ok) —
         // the contract-evaluator run is where an agreement over these lines is downgraded.
         const lint = lintVerifyCommands(signed.text, ctx.config.build.verifyCommands, { root: workspace });

@@ -207,6 +207,10 @@ export function buildRunRolePayload(
         // relevant: the artifact below was built WITHOUT something the role went looking for.
         degraded: r.degraded,
         deniedInputs: r.deniedInputs,
+        // The final text ends by asking/waiting for the user (a flag — no text crosses). Holdout-safe.
+        ...(r.awaitingUser ? { awaitingUser: true } : {}),
+        // limitHit + sessionId → the exact resume (ids + flags only). Holdout-safe.
+        ...(r.resumeHint ? { resumeHint: r.resumeHint } : {}),
         errors: r.errors,
       }
     : {
@@ -277,6 +281,14 @@ export function buildRunRolePayload(
         // Inputs the guard refused this role (see above).
         degraded: r.degraded,
         deniedInputs: r.deniedInputs,
+        // writer: files changed but no completion report, even after the one report re-ask.
+        ...(r.reportMissing ? { reportMissing: true } : {}),
+        // The final text ends by asking/waiting for the user — nobody answers a headless role.
+        ...(r.awaitingUser ? { awaitingUser: true } : {}),
+        // contract-evaluator: the marker was MENTIONED but refused — the quoted line says why.
+        ...(r.contractMarkerWarning ? { contractMarkerWarning: r.contractMarkerWarning } : {}),
+        // limitHit + sessionId → the exact resume: `cliArgs` for the CLI, the ids for MCP.
+        ...(r.resumeHint ? { resumeHint: r.resumeHint } : {}),
         errors: r.errors,
       };
 }

@@ -16,6 +16,9 @@ const sdk = vi.hoisted(() => ({
   calls: [] as any[],
   /** Result message for each query() call (the last repeats). */
   results: [] as Record<string, unknown>[],
+  /** When set, ONE query() yields ALL of these result messages in order (a session whose background
+   *  shell finished after the report, opening another short turn). */
+  stream: null as Record<string, unknown>[] | null,
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
@@ -23,10 +26,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
   query: vi.fn(({ options }) => {
     const i = sdk.calls.length;
     sdk.calls.push(options);
-    const result = sdk.results[Math.min(i, sdk.results.length - 1)]!;
+    const results = sdk.stream ?? [sdk.results[Math.min(i, sdk.results.length - 1)]!];
     return (async function* () {
       yield { type: "system", subtype: "init", session_id: "claude-session", model: "mock" };
-      yield { type: "result", session_id: "claude-session", total_cost_usd: 0.01, num_turns: 1, ...result };
+      for (const result of results) yield { type: "result", session_id: "claude-session", total_cost_usd: 0.01, num_turns: 1, ...result };
     })();
   }),
 }));
@@ -42,6 +45,7 @@ const baseReq = (over: Partial<AgentRequest> = {}): AgentRequest => ({
 beforeEach(() => {
   sdk.calls = [];
   sdk.results = [];
+  sdk.stream = null;
 });
 afterAll(() => fs.rmSync(traceDir, { recursive: true, force: true }));
 
@@ -187,6 +191,62 @@ describe("Claude completed-session limit → ok:false + limitHit through runRole
     const payload = JSON.parse(stdout);
     expect(payload.ok).toBe(false);
     expect(payload.limitHit.kind).toBe("usage");
+  });
+});
+
+// rr-report: a background shell that finished AFTER the generator's report opened another short
+// turn, and that turn's one-line reply replaced the report (229–773 bytes left). The backend now
+// keeps EVERY success text in order; `resultText` stays the last one (verdict/critique meaning).
+describe("Claude backend — several result messages in one session (rr-report)", () => {
+  const REPORT_JSON = '```json\n{"report":"Implemented the widget and its tests.","deviations":[]}\n```';
+  const PROSE = "Implementation notes. ".repeat(60); // ≥1 KB of prose around the report
+  const REPORT_1 = `${PROSE}\n\n${REPORT_JSON}`;
+  const LATE = "Background build finished.";
+  const STREAM = () => [
+    { subtype: "success", result: REPORT_1, total_cost_usd: 1.5, num_turns: 40 },
+    { subtype: "success", result: LATE, total_cost_usd: 1.62, num_turns: 41 },
+  ];
+
+  it("resultTexts holds both texts; resultText, cost and turns come from the FINAL result", async () => {
+    expect(REPORT_1.length).toBeGreaterThan(1024);
+    sdk.stream = STREAM();
+    const r = await claudeBackend.runTask(baseReq());
+    expect(r.resultTexts).toHaveLength(2);
+    expect(r.resultTexts).toEqual([REPORT_1, LATE]);
+    expect(r.resultText).toBe(LATE);
+    expect(r.costUsd).toBe(1.62);
+    expect(r.numTurns).toBe(41);
+    expect(r.ok).toBe(true);
+  });
+
+  it("a single result still yields a one-element resultTexts equal to resultText", async () => {
+    sdk.results = [{ subtype: "success", result: "plain text" }];
+    const r = await claudeBackend.runTask(baseReq());
+    expect(r.resultTexts).toEqual(["plain text"]);
+    expect(r.resultText).toBe("plain text");
+  });
+
+  it("through runRole (real consumeQuery): the generator report file, --out and resultText keep report #1", async () => {
+    const { Paths } = await import("../src/paths.ts");
+    const { StateStore } = await import("../src/state.ts");
+    const { defaultConfig } = await import("../src/config.ts");
+    const { runRole } = await import("../src/build/roleRun.ts");
+    const { runSession } = await import("../src/sdk/session.ts");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-claude-multi-"));
+    const paths = new Paths(dir);
+    await paths.ensureScaffold();
+    const ctx = { root: dir, paths, config: defaultConfig(), store: StateStore.create(paths, "greenfield") };
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    sdk.stream = STREAM();
+    const out = path.join(dir, "gen-out.md");
+    const res = await runRole({ ctx, roleKind: "generator", brief: "build", out, runSessionFn: (p) => runSession(p) });
+    for (const text of [res.resultText, fs.readFileSync(res.generatorReportPath!, "utf8"), fs.readFileSync(out, "utf8")]) {
+      expect(text.startsWith(PROSE.trim().slice(0, 40))).toBe(true);
+      expect(text).toContain(REPORT_JSON);
+      expect(text).toMatch(/## Later replies\s+Background build finished\./);
+      expect(text.length).toBeGreaterThan(1024);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 

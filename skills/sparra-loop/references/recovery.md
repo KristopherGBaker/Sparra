@@ -3,7 +3,22 @@
 Classify from the canonical summary before changing the artifact:
 
 - `limitHit`: provider unavailable/limited. Do not send behavioral FAIL feedback; use the fallback
-  chain, change backend/model, or retry later.
+  chain, change backend/model, or retry later. `resumeHint` gives the exact resume: wait until
+  `resumeHint.resetAt` (ISO, when known), then re-run the same role adding `resumeHint.cliArgs`
+  (`--resume-session <id> --resume-backend <b>`) on the CLI, or `resumeSessionId`/`resumeBackend`
+  on MCP `run_role` — no digging for the session id.
+- `reportMissing: true` (writer, `filesChanged > 0`): the run ended — cleanly or on a cap — without
+  a completion report, and the one automatic report re-ask did not produce one (or
+  `build.jsonReask` is off). The work landed: resume the same session asking ONLY for the report,
+  or verify the diff yourself; never rerun the item.
+- `awaitingUser: true`: the final reply asks or waits for a user ("waiting for your go", "You asked
+  me to stop…", a trailing question). Nobody told it to stop. Resume the session with an explicit
+  instruction (finish / emit the report) — don't read the question as the role's answer.
+- A persistence failure (`… NOT written to <path> (ENOSPC|EACCES…)` in `errors`, its path field
+  absent): the outcome in the envelope is still real — verdict, scores, session id, cost. Free space
+  (`sparra gc --yes`) or fix permissions. `verdict NOT written … not auditable` means there is no
+  verdict file to audit: re-grade once the disk is fixed if you need one; a `loop ledger NOT written`
+  line means this run is missing from the ledger (record it in your notes).
 - `authFailure` (with `limitHit.kind: "auth"`): the named backend's login expired or is missing.
   The runner did NOT fall back, and you shouldn't either — another model would only hide it. Stop,
   tell the human the `authFailure.hint` (Codex: `codex logout && codex login`; Claude:

@@ -44,7 +44,8 @@ export interface ItemState {
    *  (blocking/evidence), UN-RUN assertion ids excluded — never raw evaluator output or holdout. */
   lastVerdict?: {
     round: number;
-    verdictPath: string;
+    /** Absent when that round's verdict file could not be written (`EvalOutput.verdictWriteError`). */
+    verdictPath?: string;
     blocking: string[];
     failedAssertions: { id: AssertionId; evidence: string }[];
   };

@@ -61,6 +61,10 @@ export interface EvalOutput {
   /** The requested / effective evaluator mode and the `auto` reason (`src/build/evaluatorMode.ts`).
    *  Always set by `evaluateItem`; optional so injected build-loop fakes needn't carry it. */
   evaluatorMode?: EvaluatorModeResolution;
+  /** Set when the verdict file could NOT be written (ENOSPC, EACCES…): the error line, which says
+   *  plainly `verdict NOT written … not auditable`. The verdict above is still the real, redacted
+   *  one; the build loop records no `verdictPath` for this round. */
+  verdictWriteError?: string;
 }
 
 /** Normalize the rubric weights and compute the weighted total ourselves (don't trust model arithmetic). */
@@ -218,6 +222,8 @@ export async function evaluateItem(args: {
   harnessEvidence?: boolean;
   /** Injectable seams for the evidence bundle (tests fake the runner/git/clock). */
   harnessEvidenceDeps?: Partial<EvidenceDeps>;
+  /** Injectable for tests: the verdict-file writer (default: the real `writeText`). */
+  writeTextFn?: (file: string, content: string) => Promise<void>;
 }): Promise<EvalOutput> {
   const { ctx, item, contractText, workspaceDir, round } = args;
   const role = args.role ?? ctx.config.roles.evaluator;
@@ -703,10 +709,24 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   // Durable, holdout-SAFE retirement section (keyed by holdoutId, names the cited clause) — the
   // channel later rounds thread from (`readPriorRetirements`), mirroring the ACCEPTED-BLOCKING file.
   const retirementSection = retiredRecords.length ? `\n\n${renderRetiredHoldouts(retiredRecords)}` : "";
-  await writeText(
-    ctx.paths.verdictFile(item.id, round, args.runId),
-    `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
-  );
+  // A failed verdict write (ENOSPC, EACCES…) after a full grading session must not lose the grade:
+  // the verdict is still returned (already redacted, exactly what the file would hold), with a
+  // `verdictWriteError` saying plainly that it is NOT on disk — so it is never read as auditable.
+  const verdictFile = ctx.paths.verdictFile(item.id, round, args.runId);
+  let verdictWriteError: string | undefined;
+  try {
+    await (args.writeTextFn ?? writeText)(
+      verdictFile,
+      `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | undefined)?.code;
+    const why = typeof code === "string" ? code : e instanceof Error ? e.message : String(e);
+    verdictWriteError =
+      `${item.id} round ${round}: verdict NOT written to ${verdictFile} (${why}) — this verdict is not auditable on disk; ` +
+      `it lives in the run state only.`;
+    warn(verdictWriteError);
+  }
 
   if (verdict.verdict === "pass") ok(`${item.id} PASSED round ${round} (${verdict.weightedTotal}).`);
   else warn(`${item.id} FAILED round ${round} (${verdict.weightedTotal}); ${verdict.blocking.length} blocking issue(s).`);
@@ -720,5 +740,6 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     tokens,
     ...(evidencePath ? { evidencePath } : {}),
     evaluatorMode: modeRes,
+    ...(verdictWriteError ? { verdictWriteError } : {}),
   };
 }

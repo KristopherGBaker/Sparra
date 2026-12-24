@@ -796,6 +796,52 @@ submodule is judged by commit + dirty state and never counted as a file). When t
 `overridden to fail: exercise blocked; un-run #5, #6 (model said pass, 83.9 ≥ 75)`. It holds only
 assertion ids (normalized and holdout-redacted like everywhere else) and numbers, never assertion text.
 
+### A finished run never loses its outcome
+
+- **Report selection (writers).** A Claude session can yield several `success` results: a background
+  shell that finishes after the report opens another short turn, and its one-line reply ("Background
+  build finished.") used to replace the report in `resultText`, `outPath` and `generatorReportPath`.
+  The backend now keeps every text (`AgentResult.resultTexts`); a writer's outcome is the LAST text
+  with the report shape (a JSON block with `report`/`deviations`), or the longest when none has it,
+  and any text after it is appended under `## Later replies` — never dropped. The build loop's
+  generator uses the same `selectReportText`. Verdicts, critiques and structured output keep the
+  LAST text (a later verdict still wins); cost, turns, session id and limits come from the final result.
+- **`reportMissing`** (writer). The cap-death report re-ask also fires for a writer that ended `ok`
+  with `filesChanged > 0` and no report-shaped text ("You asked me to stop…", "waiting for go"):
+  the same single tight-capped, text-only resume — there it counts as recovered only when the reply
+  has the report shape. Still none (or `build.jsonReask: false`) → `reportMissing: true` plus an
+  `errors` line. The work landed: resume for the report or read the diff; never re-run.
+- **`awaitingUser`** (any role). The final text's last non-empty line ends with `?` or names a
+  waiting/stop phrase ("waiting for your go", "You asked me to stop", "let me know if", "shall I").
+  Nobody answers a headless role — re-brief it or resume with an explicit instruction.
+- **The marker rule** (`matchMarkerLine` in `src/util/extract.ts` — one rule behind `hasMarker` and
+  `parseContractAgreement`). Accepted: the marker alone on its line (decoration-tolerant:
+  `**CONTRACT: AGREED**`, `> CONTRACT: AGREED.`), or CLOSING the line right after a completed
+  sentence, with only whitespace/emphasis between the `.`/`!`/`?` and the marker and only terminal
+  punctuation/emphasis after it (`I found no gap in revision 3. **CONTRACT: AGREED.**`). Refused:
+  negated (`Not CONTRACT: AGREED.`, `Not yet. CONTRACT: AGREED`), quoted (backticks or quotation
+  marks — backticks are quotation, not decoration, so a marker wrapped in backticks is refused even
+  alone on its line, with any list/quote prefix or emphasis around it), conditional (`I would write CONTRACT: AGREED if …`, `If you fix #3, CONTRACT: AGREED.`),
+  after a colon/comma, or followed by words (`CONTRACT: AGREED, pending fixes`). The caveats marker
+  follows the same rule. A false agreement is worse than a false rejection. A contract-generator's
+  self-signed marker that closes a sentence loses only the marker — the sentence is kept.
+- **`contractMarkerWarning`** (contract-evaluator). The critique mentions a marker but parsed as
+  rejected: the first such line, trimmed, ≤300 chars, holdout-redacted — so a refused agreement is
+  explained instead of a bare `contractAgreed: false`.
+- **Write failures.** A verdict, `--out`, critique, review, generator-report or `contractPath` write
+  that throws (ENOSPC, EACCES…) becomes an `errors` entry naming the artifact, path and code; its
+  path field is left unset (never a path to a file that wasn't written), and the envelope still
+  returns the verdict, scores, session id and cost with the same holdout redaction the file would
+  have had. An unwritten verdict says so plainly: `verdict NOT written … not auditable on disk` —
+  never treat it as a pass someone can audit. (Test seam: `writeTextFn`, default `writeText`.)
+- **`resumeHint`.** When `limitHit` is set and there is a session id: `{ resumeSessionId,
+  resumeBackend, cliArgs, resetAt? }`. `cliArgs` are the exact flags to add to `sparra role run`
+  (`--resume-session <id> --resume-backend <b>`); MCP callers pass the two ids as
+  `resumeSessionId`/`resumeBackend`. `resetAt` is `limitHit.resetAt` as ISO when the provider gave it.
+
+All four flags (`reportMissing`, `awaitingUser`, `contractMarkerWarning`, `resumeHint`) are on the
+conductor parent-summary allowlist.
+
 ### Loop ledger
 
 A `/sparra-loop` conductor runs many loops over a project's life (one per feature or batch of
@@ -816,8 +862,11 @@ skill's `references/loop-plan.md`) and the runner writes `ledger.jsonl`.
   `sameModelGrade`.
 - **Paths and metadata only.** Never verdict, contract, brief, report or holdout text, and never a
   holdout path. The paths are built with `containedJoin`.
-- **Best-effort.** A write failure is logged as a warning; the role-run's result, envelope and exit
-  code are unchanged. The `RunRolePayload` envelope does not change.
+- **Best-effort, but never silent.** A write failure never throws and never changes the verdict,
+  report, session id, cost or exit code — but `errors` gains exactly ONE entry naming the ledger file
+  and the error code (`loop ledger NOT written to <file> (ENOSPC); this run is missing from the loop
+  ledger …`), because the next loop step (an evaluator's report default, `sparra trace`) reads the
+  ledger and would otherwise miss this run without a word.
 
 Read it for session ids to resume, costs and verdict paths. `sparra loop trailer <loop-id>
 <unit-id>` prints the `Sparra-Unit: <unit> · loop <loop-id>[ · contract sha256:<hex>]` line for the

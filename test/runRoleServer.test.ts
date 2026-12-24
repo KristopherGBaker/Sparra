@@ -80,6 +80,30 @@ describe("buildRunRolePayload — contract agreement is three-state", () => {
     expect(rejected.contractStatus).toBe("rejected");
   });
 
+  it("rr-report: a marker closing a completed sentence is agreement (the field report's critique)", () => {
+    const p = critique("I found no correctness-critical gap in revision 3. **CONTRACT: AGREED.**");
+    expect(p.contractAgreed).toBe(true);
+    expect(p.contractStatus).toBe("agreed");
+    const c = critique("Looks solid. CONTRACT: AGREED WITH CAVEATS\n- keep #4\n");
+    expect(c.contractStatus).toBe("agreed-with-caveats");
+    expect(c.caveats).toEqual(["keep #4"]);
+    for (const t of ["**CONTRACT: AGREED**", "> CONTRACT: AGREED."]) expect(critique(t).contractStatus).toBe("agreed");
+    for (const t of ["I would write CONTRACT: AGREED if #3 were fixed.", "Not CONTRACT: AGREED.", "Do not emit: CONTRACT: AGREED.", "`CONTRACT: AGREED`", "> `CONTRACT: AGREED`."]) {
+      expect(critique(t).contractAgreed).toBe(false);
+    }
+  });
+
+  it("rr-report: contractMarkerWarning / reportMissing / awaitingUser / resumeHint ride the worker payload when set", () => {
+    const hint = { resumeSessionId: "s-1", resumeBackend: "claude", cliArgs: ["--resume-session", "s-1", "--resume-backend", "claude"] };
+    const p = buildRunRolePayload(
+      baseResult({ roleKind: "contract-evaluator", resultText: "x", contractMarkerWarning: "Not CONTRACT: AGREED.", reportMissing: true, awaitingUser: true, resumeHint: hint }),
+      75
+    );
+    expect(p).toMatchObject({ contractMarkerWarning: "Not CONTRACT: AGREED.", reportMissing: true, awaitingUser: true, resumeHint: hint });
+    const bare = buildRunRolePayload(baseResult({}), 75);
+    for (const k of ["contractMarkerWarning", "reportMissing", "awaitingUser", "resumeHint"]) expect(bare).not.toHaveProperty(k);
+  });
+
   it("carries none of it for a non-contract role", () => {
     const p = buildRunRolePayload(baseResult({ roleKind: "generator", resultText: "CONTRACT: AGREED" }), 75);
     expect(p).not.toHaveProperty("contractAgreed");
@@ -102,6 +126,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       evidencePath: true, gatesObserved: true, evaluatorMode: true,
       reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
       verifyLint: true, contractAgreement: true,
+      reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -125,6 +150,8 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       generatorReportPath: "/p/.sparra/gen-reports/role-run-generator-x.report.md",
       reportPathSource: "loop-ledger", selfAgreementStripped: true,
       verifyLint: [{ command: "npm test | tail", reason: "pipe" }],
+      reportMissing: true, awaitingUser: true, contractMarkerWarning: "Not CONTRACT: AGREED.",
+      resumeHint: { resumeSessionId: "session", resumeBackend: "codex", cliArgs: ["--resume-session", "session", "--resume-backend", "codex"] },
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -133,13 +160,14 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "degraded", "deniedInputs", "critiquePath", "wipGapWarning", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded",
       "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
+      "reportMissing", "awaitingUser", "contractMarkerWarning", "resumeHint",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "ok", "roleKind", "backend", "model", "outPath", "verdictPath", "sessionId", "costUsd",
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "gatesObserved", "evaluatorMode",
-      "reportPathSource",
+      "reportPathSource", "awaitingUser", "resumeHint",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };

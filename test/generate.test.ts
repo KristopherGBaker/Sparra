@@ -38,6 +38,34 @@ function fakeRun(capture: (p: RunSessionParams) => void): (p: RunSessionParams) 
   };
 }
 
+// rr-report: a background shell finishing after the report opened another turn whose one-line reply
+// replaced the report in resultText, so the build loop parsed an EMPTY report (no deviations/claims).
+describe("generateItem — keeps the report across several result texts (rr-report)", () => {
+  it("resultTexts = [report JSON, one-line reply] → the report's deviations and assertionsClaimed, no re-ask", async () => {
+    const { ctx, dir } = await ctxFor("cli");
+    const REPORT =
+      '```json\n{"report":"Implemented X.","deviations":[{"summary":"renamed a helper","rationale":"clarity","scope":"in-scope"}],' +
+      '"assertionsClaimed":[{"id":1,"claim":"pass","how":"ran npm test"}]}\n```';
+    const LATE = "Background build finished.";
+    let calls = 0;
+    const out = await generateItem({
+      ctx, item, contractText: "c", workspaceDir: dir, traceDir: dir, traceSeq: 1,
+      runSessionFn: async () => {
+        calls++;
+        return {
+          ok: true, subtype: "success", resultText: LATE, resultTexts: [REPORT, LATE], sessionId: "s",
+          costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+        };
+      },
+    });
+    expect(calls).toBe(1); // the report was found → no JSON re-ask
+    expect(out.report).toBe("Implemented X.");
+    expect(out.deviations).toEqual([{ summary: "renamed a helper", rationale: "clarity", scope: "in-scope" }]);
+    expect(out.assertionsClaimed).toEqual([{ id: 1, claim: "pass", how: "ran npm test" }]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe("appleConventions / isApplePlatform", () => {
   it("flags ios mechanism as Apple", async () => {
     const a = await ctxFor("ios");

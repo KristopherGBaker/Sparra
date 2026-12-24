@@ -2231,8 +2231,10 @@ describe("runRole — fallback chain STOPS on a writer ec whose work landed (Ite
   it("a GENUINE limit with files changed still falls back as today (only the ec marker stops the chain)", async () => {
     const { ctx, dir } = await makeCtx(false);
     ctx.config.roles.generator = { backend: "codex", model: "gpt", fallback: { backend: "claude", model: "opus" } };
+    // The fallback ends with a REPORT: a clean writer end with landed files and no report would now
+    // (rr-report) get one bounded report re-ask, which is not what this chain test is about.
     const rec = fixed(
-      { ok: true, subtype: "success", resultText: "done", tokens: 7 },
+      { ok: true, subtype: "success", resultText: '```json\n{"report":"done","deviations":[]}\n```', tokens: 7 },
       { codex: { ok: false, resultText: "", tokens: 0, limitHit: { kind: "usage", raw: "limited" }, errors: ["limited"] } }
     );
     const r = await runRole({
@@ -6110,6 +6112,416 @@ describe("runRole — Swift/Xcode exercise-sandbox warning and the auto → evid
     expect(r.evaluatorMode?.effective).toBe("evidence");
     expect(r.evaluatorMode?.reason).toContain("Swift");
     expect(appleLines(r.errors)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── rr-report: a finished run's outcome is never lost ──────────────────────────────────────────────
+
+describe("runRole — a writer keeps its real report across several result texts (rr-report)", () => {
+  const REPORT_JSON = '```json\n{"report":"Implemented the widget.","deviations":[],"assertionsClaimed":[]}\n```';
+  const REPORT_1 = `${"Implementation notes and verification output. ".repeat(30)}\n\n${REPORT_JSON}`;
+  const LATE = "Background build finished.";
+  const multi = (texts: string[], over: Partial<RunResult> = {}) =>
+    seqSession([{ ok: true, subtype: "success", resultText: texts[texts.length - 1]!, resultTexts: texts, sessionId: "sess-m", ...over }]);
+
+  it("generatorReportPath, --out and the envelope resultText all start with report #1 and append the later reply", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = multi([REPORT_1, LATE]);
+    const out = path.join(dir, "gen.out.md");
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", out, runSessionFn: rec.fn });
+    const env = buildRunRolePayload(r, 75);
+    const texts = [fs.readFileSync(r.generatorReportPath!, "utf8"), fs.readFileSync(out, "utf8"), env.resultText!];
+    for (const t of texts) {
+      expect(t.startsWith(REPORT_1.slice(0, 60))).toBe(true);
+      expect(t).toContain(REPORT_JSON);
+      expect(t).toMatch(/## Later replies\n\nBackground build finished\./);
+      expect(t.length).toBeGreaterThan(773); // never just the 229–773-byte late reply
+    }
+    expect(rec.calls).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("no text has the report shape → the LONGEST, with the texts after it under ## Later replies", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const long = "Long prose answer describing everything that was done. ".repeat(20);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: multi(["short", long, "ok"]).fn });
+    expect(r.resultText.startsWith(long.trim())).toBe(true);
+    expect(r.resultText).toMatch(/## Later replies\n\nok$/);
+    expect(r.resultText).not.toContain("short");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an EVALUATOR keeps the LAST text: a later verdict (pass, 90) wins over an earlier one (fail, 40)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const v = (verdict: string, s: number) =>
+      '```json\n{"assertions":[{"id":1,"pass":' + (verdict === "pass") + ',"evidence":"e"}],"scores":{"design":' + s + ',"originality":' + s +
+      ',"craft":' + s + ',"functionality":' + s + '},"verdict":"' + verdict + '","blocking":[],"notes":"n"}\n```';
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: multi([v("fail", 40), v("pass", 90)]).fn });
+    expect(r.verdict!.verdict).toBe("pass");
+    expect(r.verdict!.weightedTotal).toBe(90);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a CONTRACT-EVALUATOR's critique is the last text", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({
+      ctx, roleKind: "contract-evaluator", brief: "judge", contract: "## Assertions\n1. x\n",
+      runSessionFn: multi(["1. tighten #3", "Looks good now.\n\nCONTRACT: AGREED"]).fn,
+    });
+    expect(r.resultText).toBe("Looks good now.\n\nCONTRACT: AGREED");
+    expect(fs.readFileSync(r.critiquePath!, "utf8")).not.toContain("tighten #3");
+    expect(buildRunRolePayload(r, 75).contractAgreed).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — a clean writer end with landed work but no report gets ONE report re-ask (rr-report)", () => {
+  const FILE = "/ws/src/new.ts";
+  const REPORT = '```json\n{"report":"RECOVERED-CLEAN-REPORT","deviations":[]}\n```';
+  const clean = (resultText: string): Partial<RunResult> => ({ ok: true, subtype: "success", resultText, sessionId: "sess-clean", costUsd: 0.4 });
+  const STOP = "You asked me to stop, so I'll pause here — the work is done.";
+
+  it("'You asked me to stop…' + filesChanged>0 → exactly one resume of the same session; the report surfaces", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([clean(STOP), clean(REPORT)]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "Build it.", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(rec.calls).toHaveLength(2);
+    expect(rec.calls[1]!.resume).toBe("sess-clean");
+    expect(rec.calls[1]!.prompt).toContain("Re-emit ONLY the JSON block");
+    expect(rec.calls[1]!.maxTurns).toBe(1); // the same tight cap as the cap-death re-ask
+    expect(rec.calls[1]!.tools).toEqual([]);
+    expect(fs.readFileSync(r.generatorReportPath!, "utf8")).toContain("RECOVERED-CLEAN-REPORT");
+    expect(r.reportMissing).toBeUndefined();
+    expect(r.errors.some((e) => /recovered the final report via a one-shot re-ask/.test(e))).toBe(true);
+    expect(buildRunRolePayload(r, 75)).not.toHaveProperty("reportMissing");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a re-ask that itself ends on a late reply keeps the recovered report, after the turn cap, a budget cap and a clean end", async () => {
+    const capped = (o: Partial<RunResult>): Partial<RunResult> => ({ ok: false, subtype: "error", sessionId: "sess-clean", costUsd: 0.4, ...o });
+    for (const first of [
+      capped({ hitMaxTurns: true, resultText: "still editing", errors: ["error_max_turns"] }),
+      capped({ hitBudget: true, resultText: "", errors: ["error_max_budget_usd"] }),
+      clean(STOP),
+    ]) {
+      const { ctx, dir } = await makeCtx(false);
+      const rec = seqSession([first, { ...clean(LATE_REPLY), resultTexts: [REPORT, LATE_REPLY] }]);
+      const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+      expect(rec.calls).toHaveLength(2);
+      expect(r.resultText).toContain("RECOVERED-CLEAN-REPORT");
+      expect(r.resultText).toContain(`## Later replies\n\n${LATE_REPLY}`);
+      expect(fs.readFileSync(r.generatorReportPath!, "utf8")).toContain("RECOVERED-CLEAN-REPORT");
+      expect(r.reportMissing).toBeUndefined();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("no re-ask when the text already carries a report", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([clean(REPORT)]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.reportMissing).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("no re-ask when filesChanged === 0", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([clean(STOP), clean(REPORT)]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], []]) });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.filesChanged).toBe(0);
+    expect(r.reportMissing).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the re-ask ALSO has no report ('waiting for go') → reportMissing + an errors line, 2 calls total (no loop)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([clean(STOP), clean("waiting for go")]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(rec.calls).toHaveLength(2);
+    expect(r.reportMissing).toBe(true);
+    expect(r.errors.some((e) => /completion report missing/.test(e))).toBe(true);
+    const env = buildRunRolePayload(r, 75);
+    expect(env.reportMissing).toBe(true);
+    expect(env.awaitingUser).toBe(true); // the final reply waits for a "go" nobody will give
+    expect(r.resultText).toBe(STOP); // no bogus "report" substituted
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("build.jsonReask: false → reportMissing with exactly 1 call", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.build.jsonReask = false;
+    const rec = seqSession([clean(STOP), clean(REPORT)]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.reportMissing).toBe(true);
+    expect(r.errors.some((e) => /completion report missing.*build\.jsonReask is off/.test(e))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a session whose multi-result texts hold the report is NOT re-asked (the late reply is not the outcome)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([{ ...clean(LATE_REPLY), resultTexts: [REPORT, LATE_REPLY] }]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(rec.calls).toHaveLength(1);
+    expect(r.reportMissing).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+const LATE_REPLY = "Background build finished.";
+
+describe("runRole — awaitingUser flags a final text that asks or waits for the user (rr-report)", () => {
+  const FILE = "/ws/src/new.ts";
+  for (const text of ["You asked me to stop…", "Waiting for your go.", "Shall I proceed with the migration?"]) {
+    it(`"${text}" → awaitingUser: true in the envelope`, async () => {
+      const { ctx, dir } = await makeCtx(false);
+      ctx.config.build.jsonReask = false;
+      const rec = seqSession([{ ok: true, subtype: "success", resultText: text, sessionId: "s" }]);
+      const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+      expect(buildRunRolePayload(r, 75).awaitingUser).toBe(true);
+      expect(toParentSummary(buildRunRolePayload(r, 75)).awaitingUser).toBe(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("a normal report ending 'All 12 tests pass.' → no awaitingUser", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const text = '```json\n{"report":"done","deviations":[]}\n```\n\nAll 12 tests pass.';
+    const rec = seqSession([{ ok: true, subtype: "success", resultText: text, sessionId: "s" }]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: rec.fn, changedFilesFn: scripted([[], [FILE]]) });
+    expect(r.awaitingUser).toBeUndefined();
+    expect(buildRunRolePayload(r, 75)).not.toHaveProperty("awaitingUser");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an EVALUATOR whose final text asks a question is flagged too (any role)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const rec = seqSession([{ ok: true, subtype: "success", resultText: `${EVAL_JSON}\n\nShould I proceed with a re-grade?`, sessionId: "s" }]);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    expect(buildRunRolePayload(r, 75).awaitingUser).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — contractMarkerWarning explains an agreement read as a rejection (rr-report)", () => {
+  const judge = async (critique: string) => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({
+      ctx, roleKind: "contract-evaluator", brief: "judge", contract: "## Assertions\n1. x\n",
+      runSessionFn: seqSession([{ ok: true, subtype: "success", resultText: critique, sessionId: "s" }]).fn,
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+    return buildRunRolePayload(r, 75);
+  };
+
+  it("a conditional mention → contractAgreed false + the line quoted verbatim", async () => {
+    const line = "I would write CONTRACT: AGREED if #3 were fixed.";
+    const env = await judge(`1. #3 is ambiguous.\n\n${line}`);
+    expect(env.contractAgreed).toBe(false);
+    expect(env.contractMarkerWarning).toContain(line);
+    expect(toParentSummary(env).contractMarkerWarning).toContain(line);
+  });
+
+  it("a backtick-quoted marker alone on its line → contractAgreed false + the warning quotes it", async () => {
+    for (const line of ["`CONTRACT: AGREED`", "- **`CONTRACT: AGREED WITH CAVEATS`**"]) {
+      const env = await judge(`1. #3 is ambiguous.\n\n${line}\n- keep #4`);
+      expect(env.contractAgreed).toBe(false);
+      expect(env.contractStatus).toBe("rejected");
+      expect(env.contractMarkerWarning).toBe(line);
+    }
+  });
+
+  it("the field report: agreement closing a completed sentence → agreed, no warning", async () => {
+    const env = await judge("I found no correctness-critical gap in revision 3. **CONTRACT: AGREED.**");
+    expect(env.contractAgreed).toBe(true);
+    expect(env.contractStatus).toBe("agreed");
+    expect(env).not.toHaveProperty("contractMarkerWarning");
+  });
+
+  it("no marker mention → no warning", async () => {
+    const env = await judge("1. tighten #3\n2. pin the floor");
+    expect(env.contractAgreed).toBe(false);
+    expect(env).not.toHaveProperty("contractMarkerWarning");
+  });
+
+  it("the quoted line is ≤300 chars", async () => {
+    const env = await judge(`Not CONTRACT: AGREED — ${"x".repeat(500)}`);
+    expect(env.contractMarkerWarning!.length).toBeLessThanOrEqual(300);
+  });
+});
+
+describe("runRole — a failed write never loses the outcome (rr-report)", () => {
+  const enospc = () => Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  const eacces = () => Object.assign(new Error("permission denied"), { code: "EACCES" });
+  /** Throws `err()` for files matching `when`, writes everything else for real. */
+  const failingWrite = (when: (file: string) => boolean, err: () => Error = enospc) => async (file: string, content: string) => {
+    if (when(file)) throw err();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  };
+  const ok = (resultText: string, over: Partial<RunResult> = {}) =>
+    seqSession([{ ok: true, subtype: "success", resultText, sessionId: "sess-w", costUsd: 2.5, ...over }]);
+
+  it("verdict write throws ENOSPC → resolves with verdict, score, sessionId, cost; no verdictPath; errors say NOT written + not auditable", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: ok(EVAL_JSON).fn, writeTextFn: failingWrite((f) => f.includes("verdict")) });
+    const env = buildRunRolePayload(r, 75);
+    expect(env.verdict).toBe("pass");
+    expect(env.weightedTotal).toBe(r.verdict!.weightedTotal);
+    expect(env.weightedTotal).toBeGreaterThan(0);
+    expect(env.sessionId).toBe("sess-w");
+    expect(env.costUsd).toBe(2.5);
+    expect(env.verdictPath).toBeUndefined();
+    expect(r).not.toHaveProperty("verdictPath");
+    const line = env.errors.find((e) => e.includes("ENOSPC"))!;
+    expect(line).toContain("verdict NOT written");
+    expect(line).toContain("not auditable");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("holdout redaction holds on a failed verdict write: no holdout line reaches the envelope", async () => {
+    const { ctx, dir } = await makeCtx(true);
+    const quoting =
+      '```json\n{"assertions":[{"id":1,"pass":false,"evidence":"' + HOLDOUT_LINE + '"}],"scores":{"design":50,"originality":50,"craft":50,"functionality":50},' +
+      '"verdict":"fail","blocking":["' + HOLDOUT_LINE + '"],"notes":"' + HOLDOUT_LINE + '"}\n```';
+    let wouldHold = "";
+    const r = await runRole({
+      ctx, roleKind: "evaluator", brief: "grade", runSessionFn: ok(quoting).fn,
+      writeTextFn: async (file, content) => {
+        if (file.includes("verdict")) {
+          wouldHold = content;
+          throw enospc();
+        }
+      },
+    });
+    const env = buildRunRolePayload(r, 75);
+    expect(env.verdict).toBe("fail");
+    expect(JSON.stringify(env)).not.toContain(HOLDOUT_LINE);
+    expect(JSON.stringify(r.verdict)).not.toContain(HOLDOUT_LINE);
+    expect(wouldHold).not.toContain(HOLDOUT_LINE); // the same redaction the file would have had
+    expect(env.errors.some((e) => e.includes("verdict NOT written"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evaluator --out write fails → resolves, verdictPath kept, no outPath, errors name --out + EACCES", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const out = path.join(dir, "eval.out.md");
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", out, runSessionFn: ok(EVAL_JSON).fn, writeTextFn: failingWrite((f) => f === out, eacces) });
+    expect(r.verdictPath).toBeTruthy();
+    expect(r.outPath).toBeUndefined();
+    expect(r.errors.some((e) => e.includes("--out NOT written") && e.includes("EACCES"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("generator --out write fails → resolves, no outPath, errors name --out + ENOSPC", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const out = path.join(dir, "gen.out.md");
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", out, runSessionFn: ok("done").fn, writeTextFn: failingWrite((f) => f === out) });
+    expect(r.outPath).toBeUndefined();
+    expect(r.generatorReportPath).toBeTruthy();
+    expect(r.errors.some((e) => e.includes("--out NOT written") && e.includes("ENOSPC"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("critique write fails → contractAgreed/contractStatus still returned, no critiquePath, errors name the critique", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({
+      ctx, roleKind: "contract-evaluator", brief: "judge", contract: "## Assertions\n1. x\n",
+      runSessionFn: ok("Solid.\n\nCONTRACT: AGREED").fn, writeTextFn: failingWrite(() => true),
+    });
+    const env = buildRunRolePayload(r, 75);
+    expect(env.contractAgreed).toBe(true);
+    expect(env.contractStatus).toBe("agreed");
+    expect(env.critiquePath).toBeUndefined();
+    expect(env.errors.some((e) => e.includes("critique NOT written") && e.includes("ENOSPC"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("review write fails → resolves, no reviewPath, errors name the review", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "reviewer", brief: "review", runSessionFn: ok("1. a finding").fn, writeTextFn: failingWrite(() => true, eacces) });
+    expect(r.reviewPath).toBeUndefined();
+    expect(r.resultText).toContain("a finding");
+    expect(r.errors.some((e) => e.includes("review NOT written") && e.includes("EACCES"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("generator report write fails → resolves, no generatorReportPath, errors name the generator report", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: ok("done").fn, writeTextFn: failingWrite(() => true) });
+    expect(r.generatorReportPath).toBeUndefined();
+    expect(buildRunRolePayload(r, 75)).not.toHaveProperty("generatorReportPath");
+    expect(r.errors.some((e) => e.includes("generator report NOT written") && e.includes("ENOSPC"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("contractPath write fails → resolves, no outPath, errors name the contract", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const contractPath = path.join(dir, "c.contract.md");
+    const r = await runRole({
+      ctx, roleKind: "contract-generator", brief: "draft", contractPath,
+      runSessionFn: ok("## Item\nx\n\n## Assertions\n1. it works\n").fn, writeTextFn: failingWrite((f) => f === contractPath),
+    });
+    expect(r.outPath).toBeUndefined();
+    expect(fs.existsSync(contractPath)).toBe(false);
+    expect(r.errors.some((e) => e.includes("contract NOT written") && e.includes("ENOSPC"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("loop ledger append throws → resolves, errors name the ledger + code", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const r = await runRole({
+      ctx, roleKind: "generator", brief: "b", runSessionFn: ok("done").fn, loop: { id: "lp", unit: "u1" },
+      loopLedgerAppendFn: () => {
+        throw eacces();
+      },
+    });
+    expect(r.generatorReportPath).toBeTruthy();
+    expect(r.errors.some((e) => e.includes("loop ledger NOT written") && e.includes("EACCES"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("runRole — resumeHint on a limit-stopped run (rr-report)", () => {
+  const limited = (limitHit: LimitHit, sessionId = "s-1") =>
+    seqSession([{ ok: false, subtype: "success", resultText: "", sessionId, limitHit, errors: ["limited"] }]);
+
+  it("usage limit with resetAt → the exact resume hint (ISO resetAt)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: limited({ kind: "usage", resetAt: 1767225600000, raw: "limited" }).fn });
+    const env = buildRunRolePayload(r, 75);
+    expect(env.resumeHint).toEqual({
+      resumeSessionId: "s-1",
+      resumeBackend: "claude",
+      cliArgs: ["--resume-session", "s-1", "--resume-backend", "claude"],
+      resetAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(env.limitHit?.resetAt).toBe(1767225600000); // existing fields kept as they are
+    expect(env.sessionId).toBe("s-1");
+    expect(toParentSummary(env).resumeHint).toEqual(env.resumeHint);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("no resetAt → the hint has no resetAt", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const r = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: limited({ kind: "usage", raw: "limited" }).fn });
+    expect(r.resumeHint).toBeDefined();
+    expect(r.resumeHint).not.toHaveProperty("resetAt");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("no limitHit, or an empty sessionId → no resumeHint", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.roles.generator = { backend: "claude", model: "opus" };
+    const clean = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: seqSession([{ ok: true, subtype: "success", resultText: "done", sessionId: "s-1" }]).fn });
+    expect(buildRunRolePayload(clean, 75)).not.toHaveProperty("resumeHint");
+    const noId = await runRole({ ctx, roleKind: "generator", brief: "b", runSessionFn: limited({ kind: "usage", raw: "limited" }, "").fn });
+    expect(noId.limitHit).toBeDefined();
+    expect(buildRunRolePayload(noId, 75)).not.toHaveProperty("resumeHint");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
