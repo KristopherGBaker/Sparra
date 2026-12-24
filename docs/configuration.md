@@ -250,6 +250,8 @@ evaluator:
                                            #   a role-run may override it per call: --evaluator-mode / run_role evaluatorMode)
   maxUnrunFraction: 0.5                    # [0, 1]; ABOVE this un-run share a verdict is `ungraded` → fail (see below; `inspect` exempt)
   secondOpinion: { enabled: false }        # opt-in second evaluator on a PASS (see below)
+  scratchHome: false                       # judge's HOME/XDG/CLAUDE_CONFIG_DIR in its throwaway scratch (see below; per run: --scratch-home / run_role scratchHome)
+  guardPaths: []                           # paths watched around each evaluator run, e.g. ["~/.claude/skills"] (see below; per run: --guard-path / run_role guardPaths)
 
 batch: { K: 3 }
 
@@ -313,6 +315,30 @@ These knobs were never changed by any project and are now fixed in code (they ar
 - **`exercise.ios`** — full Apple-platform guide in [docs/ios.md](ios.md) (XcodeGen and Tuist projects are both detected).
 - **iOS visual verification** — (iOS only, always on) the **visual-verification recipe** is injected into the evaluator's iOS guidance so the multimodal grader can put *eyes* on Simulator-runnable UI/animation: a static **screenshot** chain (boot → build with a `DerivedData/`-named `-derivedDataPath` + `CODE_SIGNING_ALLOWED=NO` → `simctl install`/`launch <args>` → `simctl io … screenshot` → Read the PNG + an accessibility-hierarchy dump) **and** an **animation** chain (`simctl io … recordVideo --codec=h264` → `ffmpeg … -vf "fps=N,scale=W:-2,tile=CxR"` → Read ONE contact sheet, judged start→mid→end, coarse-then-dense two-pass). It also carries the `#if DEBUG` launch-arg deterministic-reach convention, the **honest boundary** the evidence must state (geometry/layout/nav/transition-shape are proven; motion feel, jank, 120 Hz, gesture interruptibility, and GPU/ML paths are **not**), and **UN-RUN** semantics (Simulator/`ffmpeg` unavailable → the affected visual gates are environment-blocked, never failed and never passed via a weaker fallback). Needs **`ffmpeg`** for the animation contact sheet. Full flow in [docs/ios.md](ios.md#visual-verification-screenshots--animation-contact-sheets).
 - **`review`** — an optional agent code-review gate after the behavioral evaluator passes (a second lens for code quality the exerciser can't see). Off by default; see [build loop](build-loop.md#code-review-optional). Best with `roles.reviewer.backend` set to a *different* family than the generator.
+- **`evaluator.scratchHome`** (default `false`; per run `run_role` `scratchHome` — `false` overrides a
+  config `true`, MCP/API only — or the bare CLI `--scratch-home`, which can only turn it on). Points
+  `HOME`, `CFFIXED_USER_HOME` (macOS — Foundation ignores `HOME` alone), `CLAUDE_CONFIG_DIR` and
+  `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` at an empty `tmp/home` inside the evaluator session's `sprj-*`
+  scratch (same lifetime and cleanup; nothing is copied in). Every command the RUNNER spawns gets it —
+  evidence gates, failing-gate reruns, the exercise tool's `run_command`; the session itself only on
+  Codex (`CODEX_HOME` stays real). Claude/agy are gates-only and say so (see docs/backends.md). Evaluator
+  only (`run_role`, `role run --kind evaluator`, `eval`, the `sparra build` evaluator from config); any
+  other role refuses it. A standalone `--baseline-command` runs before the session scratch exists, so it
+  gets a scratch home of its own, deleted right after. `HOME` stays on the `build.env` denylist, and the layer is applied after `build.env`. Not
+  command-bearing (it only redirects env values of commands that already run). **Known effects** of a
+  fresh home on the judge's tools: an empty npm cache (slower installs, `npm ci` may reach the network),
+  no git identity or global git config (`git commit` in a probe fails without `-c user.name=…`), version
+  managers that live under `~` (nvm, rbenv, pyenv, asdf, mise) and their shims can't find their
+  installs, simulators and CoreSimulator still use the real home, and a cold SwiftPM cache makes the
+  first Swift gate slower. Not covered at all: `getpwuid` lookups, the Keychain, and writes through an
+  absolute path — use `guardPaths` for those.
+- **`evaluator.guardPaths`** (default `[]`; per run `run_role` `guardPaths` / repeatable `--guard-path`,
+  added to the config list). A bounded metadata snapshot (existence, entry names, size, mtime; depth 4,
+  2,000 entries; symlinks recorded, never followed; no contents read) of each path before the evidence
+  gates and after the session. A change is reported as `guardedPathChanges` in the envelope and a
+  `## Guarded paths changed` section in the verdict file — it never flips the verdict (another program
+  may have made it) and nothing is reverted. `~` is the runner's REAL home, also under `scratchHome`.
+  Evaluator only; not command-bearing (no command runs).
 - **`evaluator.secondOpinion`** + **`roles.evaluatorSecond`** — an optional **second-opinion gate** on accepts (off by default). The evaluator is otherwise the *sole* quality gate, so a lenient mid-tier evaluator can quietly launder slop. When `evaluator.secondOpinion.enabled` is on, **only on a PASS verdict** (bounded cost), a second evaluator (`roles.evaluatorSecond`) on a **different backend/model** re-grades the *same* inputs; if it produces a real `fail` the accept is **demoted** to a failed round whose feedback carries the second opinion's merged, **holdout-redacted** blocking (marked as a second-opinion disagreement), and the generator patches again. **Independence guard:** the gate is a **no-op with a warning** when `evaluatorSecond` is unset **or** resolves to the *same* effective backend+model as the *actually-selected* primary evaluator (i.e. after fallback resolution) — a same-model second opinion is pointless. **Bounded / laundering-proof:** it runs only on a primary PASS and demotes **only on a real fail** — a second grade that hit a provider **limit** / **empty completion**, or whose exercise was **blocked** / was **ungraded** (all assertions un-run, or more than `evaluator.maxUnrunFraction` of them; `inspect` is exempt from the latter), is treated as *no second opinion* (accept proceeds), while a garbled, non-empty, non-limit completion that couldn't be parsed normalizes to `fail` and demotes (fail-closed). Its cost folds into the item budget like the review gate's. Best with `roles.evaluatorSecond.backend` on a *different* family than `roles.evaluator`. See [build loop](build-loop.md#second-opinion-gate-optional).
 - **`build.skills` / `roles.*.skills`** — agent skills (SKILL.md) made available to a role. Builder roles (`generator`, `prototyper`) inherit `build.skills`; other roles (e.g. `evaluator`) opt in via their own `roles.<role>.skills`. Resolved from the repo's `skills/`, `~/.claude/skills`, or `~/.agents/skills` (or an explicit path). See [backends — skills](backends.md#skills). Example: `roles.evaluator.skills: ["xcodebuildmcp-cli"]` (or `["mobilebuildmcp-cli"]`) to give the iOS grader your build/run skill.
 - **`docsDir`** — subfolder (relative to the repo root) for the human-facing docs Sparra manages — `PLAN.md`, `CODEBASE_MAP.md`, `CHANGELOG.md`, `HOLDOUT.md`. `""` (default) keeps them at the root; e.g. `docs` puts them under `docs/` to keep the root uncluttered. Set it at `sparra init --docs <dir>` (it's baked into `config.yaml`); `.sparra/` machinery stays put regardless.
@@ -353,10 +379,16 @@ isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lan
   — under bash 3.2 / `sh` a `.*` segment matches `..` and would climb out of the scratch). The bare
   scratch root (`$TMPDIR/*`) is never approved. Anything else falls back to the permission mode.
 - **`sparra gc [--yes] [--older-than <hours>] [--json]`** lists every scratch with its state and size;
-  dry-run by default.
+  dry-run by default. It also lists, read-only and biggest first, the build folders (`node_modules`,
+  `.build`, `DerivedData`, `build`, `dist`, `target`) inside this repo's registered unit worktrees, with
+  the `sparra role rm-worktree --name <n>` command that would remove each worktree. gc never deletes
+  them, with or without `--yes`. Measuring is time-bounded (`partial` when the budget runs out) and never
+  follows a symlink; `--json` carries `buildDirs`, `buildDirsPartial` and `removeCommands`.
 - **Disk preflight** — before a session launches, free space on the temp and workspace volumes is
-  checked: below `disk.warnFreeGb` it warns, below `disk.minFreeGb` the role is refused with a message
-  naming `sparra gc --yes` and `sparra worktree prune --merged --yes`.
+  checked: below `disk.warnFreeGb` it warns, below `disk.minFreeGb` the role is refused. Only then (an
+  `ok` check measures nothing) the message names the three biggest unit-worktree build folders with
+  their sizes and the `rm-worktree` command, mentions `sparra gc --yes` only when gc's orphan scan has
+  something to reclaim, and points at `sparra worktree prune --merged --yes`.
 
 Unit worktrees (`--unit-worktree` / `run_role` `unitWorktree`) are the other large consumer (10–14 GB
 each with `.build`). Remove one after its unit merges with `remove_unit_worktree` /

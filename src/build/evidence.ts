@@ -602,6 +602,9 @@ function treeWatch(dir: string, t: EvidenceTreeDeps, notes: string[]) {
  *  `rerun` for its rerun) — absent ⇒ no logs are written. */
 export interface EvidenceComputeOpts {
   logFor?: (index: number, rerun: boolean) => string;
+  /** The env every gate (and its rerun) runs with. Absent → `mergedBuildEnv` (today's env); the
+   *  evaluator's `scratchHome` passes the same env with the scratch home layered on. */
+  env?: Record<string, string>;
 }
 
 /** One run's outcome, as the bundle records it. */
@@ -658,7 +661,7 @@ export async function computeHarnessEvidence(
   const allowPrefixes = ctx.config.build.verifyCommands;
   const baseOpts: EvidenceRunOpts = {
     allowPrefixes,
-    env: mergedBuildEnv(ctx.config),
+    env: opts.env ?? mergedBuildEnv(ctx.config),
     capFrom: "tail",
     outputCap: EVIDENCE_OUTPUT_CAP,
     timeoutMs: verifyTimeoutMs(ctx.config.build),
@@ -897,10 +900,12 @@ export async function prepareHarnessEvidence(
   workspaceDir: string,
   contractText: string,
   file: string,
-  deps: Partial<EvidenceDeps> = {}
+  deps: Partial<EvidenceDeps> = {},
+  opts: Pick<EvidenceComputeOpts, "env"> = {}
 ): Promise<HarnessEvidence> {
   const bundle = await computeHarnessEvidence(ctx, workspaceDir, contractText, deps, {
     logFor: (index, rerun) => ctx.paths.evidenceLogFile(file, index, rerun),
+    ...(opts.env ? { env: opts.env } : {}),
   });
   const block = renderHarnessEvidence(bundle);
   try {

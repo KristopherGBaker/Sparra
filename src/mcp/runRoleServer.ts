@@ -12,6 +12,7 @@ import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateLoopRef } from "../loopLedger.ts";
+import { validateEvaluatorHomeOptions } from "../build/scratchHome.ts";
 import { startupScratchSweep } from "../util/scratch.ts";
 import { buildPromptDriftNote, promptDrift } from "../prompts.ts";
 
@@ -74,6 +75,10 @@ export interface RunRoleToolArgs {
   exerciseMechanism?: ExerciseMechanism;
   /** Evaluator only: HOW the judge obtains its evidence (overrides `evaluator.mode` for this call). */
   evaluatorMode?: EvaluatorMode;
+  /** Evaluator only: run with a scratch home (overrides `evaluator.scratchHome`, `false` included). */
+  scratchHome?: boolean;
+  /** Evaluator only: extra paths to watch for changes (added to `evaluator.guardPaths`). */
+  guardPaths?: string[];
 }
 
 /**
@@ -123,6 +128,8 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     // Validated here too (the zod enum guards the wire): an unknown value throws before any call.
     ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
     ...(args.evaluatorMode !== undefined ? { evaluatorMode: parseEvaluatorMode(args.evaluatorMode) } : {}),
+    ...(args.scratchHome !== undefined ? { scratchHome: args.scratchHome } : {}),
+    ...(args.guardPaths !== undefined ? { guardPaths: args.guardPaths } : {}),
   };
 }
 
@@ -183,6 +190,9 @@ export function buildRunRolePayload(
         ...(r.gatesObserved !== undefined ? { gatesObserved: r.gatesObserved } : {}),
         // The final attempt's requested / effective evaluator mode (+ the `auto` reason). Metadata only.
         ...(r.evaluatorMode ? { evaluatorMode: r.evaluatorMode } : {}),
+        // scratchHome outcome (present whenever it was on) and guarded-path changes: paths + kinds only.
+        ...(r.scratchHome ? { scratchHome: r.scratchHome } : {}),
+        ...(r.guardedPathChanges?.length ? { guardedPathChanges: r.guardedPathChanges } : {}),
         outPath: r.outPath,
         tokens: r.tokens,
         costUsd: r.costUsd, // THIS run's spend, also on a resume (the session total is sessionCostUsd)
@@ -227,6 +237,9 @@ export function buildRunRolePayload(
         // holdout-bearing, so neither rides this branch for it.
         resultText: judgeIdle ? "" : r.resultText,
         idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault; re-run
+        // An evaluator without a verdict (idle stop, launch failure) still reports these two.
+        ...(r.scratchHome ? { scratchHome: r.scratchHome } : {}),
+        ...(r.guardedPathChanges?.length ? { guardedPathChanges: r.guardedPathChanges } : {}),
         // contract-evaluator only: surface the agreement as structured fields so a conductor reading
         // the (resultText-dropped) parent summary can act without re-parsing prose. THREE states:
         // a judge that accepts the contract PROVIDED specific requirements are met has agreed —
@@ -445,6 +458,7 @@ export async function handleRunRole(
     validateEvaluatorMode(req);
     validateLoopRef(req.loop);
     validateAddendum(req);
+    validateEvaluatorHomeOptions(req);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
     // the only thing standing between "resume" and "re-run from scratch". Withheld for the
@@ -628,6 +642,18 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           "Evaluator ONLY: HOW the judge obtains its evidence, overriding evaluator.mode for THIS call. `exercise` = it runs the gates itself; `evidence` = the runner runs the contract's verify commands (a failing gate once more; fail-then-pass is FLAKY) and injects a [HARNESS EVIDENCE] bundle the judge grades from (the bundle's status drives exerciseStatus; `evidencePath` on the result); `inspect` = read-only, nothing executed, runtime-only assertions come back un-run; `auto` (default) = `evidence` for an OS-sandboxed judge (Codex) on a Swift/Xcode project without exercise.sandbox: danger-full-access when there is a command to run; else `exercise` on a backend hosting the in-process exercise MCP (Claude), a web/ios/computer-use mechanism or an empty bundle, else `evidence` — re-resolved per fallback attempt. A verdict with more than evaluator.maxUnrunFraction (default 0.5) of its assertions un-run can't pass (failReason `ungraded: …`) — except in `inspect`, which is exempt from that part and records that it judged by reading. The result's `evaluatorMode` records {requested, effective, reason}. Rejected before any backend call for another role or an unknown value."
+        ),
+      scratchHome: z
+        .boolean()
+        .optional()
+        .describe(
+          "Evaluator ONLY: run with HOME, CFFIXED_USER_HOME (macOS), CLAUDE_CONFIG_DIR and XDG_{CONFIG,DATA,CACHE,STATE}_HOME in the session's throwaway scratch, overriding evaluator.scratchHome for THIS call (false turns a config true off). Codex: the session and every runner-run command are isolated (CODEX_HOME stays real so it stays signed in). Claude/agy: only the commands Sparra runs (evidence gates, the exercise tool) are isolated — the judge's own Bash still sees the real home; `errors` says so. The result's `scratchHome` records {session, gates, backend}. Rejected before any backend call for another role."
+        ),
+      guardPaths: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          "Evaluator ONLY: paths (`~` = the real home) to watch around this run, added to evaluator.guardPaths: a bounded metadata snapshot (names, size, mtime; no contents, symlinks not followed) before the evidence gates and after the session. A change is reported as `guardedPathChanges` [{path, change, paths?}] and a `## Guarded paths changed` verdict section — it never flips the verdict and nothing is reverted. Rejected before any backend call for another role."
         ),
     },
     async (args, extra) => runRoleHandler(args as RunRoleToolArgs, extra)

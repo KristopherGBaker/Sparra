@@ -308,3 +308,34 @@ describe("rr-report: a limit-stopped run's resumeHint.cliArgs are accepted by th
     expect(req.resumeBackend).toBe("claude");
   });
 });
+
+describe("rr-home: --scratch-home / --guard-path through the real parser", () => {
+  const root = os.tmpdir();
+  const ctxOf = () => ({ root, paths: new Paths(root), config: defaultConfig(), store: StateStore.create(new Paths(root), "greenfield") });
+  const flagsTail = ["--scratch-home", "--guard-path", "~/.claude/skills", "--guard-path", "/tmp/x"];
+
+  for (const argv of [["role", "run", "--kind", "evaluator", ...flagsTail], ["eval", root, ...flagsTail]]) {
+    it(`${argv[0]}: accepted, scratchHome true and both guard paths on the request`, () => {
+      expect(acceptArgv(argv, { root }).accepted).toBe(true);
+      const { positionals, flags } = parse(argv);
+      const req = validateRoleRunFlags(ctxOf(), argv[0] === "eval" ? { ...flags, kind: "evaluator", workspace: positionals[1]! } : flags);
+      expect(req.scratchHome).toBe(true);
+      expect(req.guardPaths).toEqual(["~/.claude/skills", "/tmp/x"]);
+    });
+  }
+
+  for (const kind of ["generator", "reviewer", "contract-evaluator"]) {
+    for (const flag of [["--scratch-home"], ["--guard-path", "/tmp/x"]]) {
+      it(`${kind} ${flag[0]} is rejected naming the flag`, () => {
+        const r = acceptArgv(["role", "run", "--kind", kind, "--brief-text", "b", ...flag], { root });
+        expect(r.accepted).toBe(false);
+        expect(r.reason).toContain(`${flag[0]} is evaluator-only`);
+      });
+    }
+  }
+
+  it("a bare --guard-path and a valued --scratch-home are rejected", () => {
+    expect(acceptArgv(["role", "run", "--kind", "evaluator", "--guard-path"], { root }).reason).toMatch(/--guard-path takes a path/);
+    expect(acceptArgv(["role", "run", "--kind", "evaluator", "--scratch-home", "false"], { root }).reason).toMatch(/--scratch-home takes no value/);
+  });
+});

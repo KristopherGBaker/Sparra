@@ -41,6 +41,9 @@ import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds }
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict, type WorkItem } from "./types.ts";
 import { idleTimeoutMs, type RoleConfig, type SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
+import { resolveScratchHome, scratchHomeGateEnv, scratchHomeGatesOnlyError, scratchHomeSessionEnv, scratchHomeSessionMode } from "./scratchHome.ts";
+import { guardedPathsWarning, renderGuardedPathsSection, resolveGuardPaths, startGuardWatch } from "./guardPaths.ts";
+import { SCRATCH_DIR_ENV } from "../util/scratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
 import { assembleEvidencePlan, evidenceWarnings, prepareHarnessEvidence, unfinishedTestGates, type EvidenceDeps } from "./evidence.ts";
 import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
@@ -219,7 +222,11 @@ export async function evaluateItem(args: {
   integrityDeps?: IntegrityDeps;
   /** Injectable for tests; defaults to the real `buildExerciser`. Lets a test assert the
    *  harness-status override without driving a live model through run_command. */
-  buildExerciserFn?: (config: SparraConfig, workspaceDir: string, opts?: { inProcessMcp?: boolean }) => Exerciser;
+  buildExerciserFn?: (
+    config: SparraConfig,
+    workspaceDir: string,
+    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined }
+  ) => Exerciser;
   /** Retirement records from prior rounds to thread into THIS round (RETIRED-HOLDOUT no-whipsaw).
    *  Normally supplied by the build loop from the durable verdict channel; when omitted, evaluateItem
    *  reads them itself from disk (`readPriorRetirements`, resume-safe). */
@@ -277,7 +284,22 @@ export async function evaluateItem(args: {
   });
   const mode = modeRes.effective;
   const inspect = mode === "inspect";
-  const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, { inProcessMcp });
+  // `evaluator.scratchHome` / `evaluator.guardPaths` (config only in the build loop): the guard's
+  // before-snapshot precedes the gates; the runner's commands get the scratch home made with the session
+  // scratch (created up front only when on, so the gates can use it — off keeps today's order).
+  const guardWatch = (() => {
+    const paths = resolveGuardPaths(ctx.config, undefined);
+    return paths.length ? startGuardWatch(paths) : undefined;
+  })();
+  const homeOn = resolveScratchHome(ctx.config, undefined);
+  const sandboxEnvOpts = { unitWorktrees: ctx.store?.data?.build?.unitWorktrees, ...(homeOn ? { scratchHome: true } : {}) };
+  const homeSessionEnv = homeOn ? withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspaceDir, sandboxEnvOpts)) : undefined;
+  const homeScratch = homeSessionEnv?.[SCRATCH_DIR_ENV];
+  const gateEnv = homeScratch ? scratchHomeGateEnv(ctx.config, homeScratch) : undefined;
+  const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, {
+    inProcessMcp,
+    ...(gateEnv ? { envFn: () => gateEnv } : {}),
+  });
   const exerciseScratch = exerciseMode !== "read-only";
   const refusal = inspect
     ? undefined
@@ -336,7 +358,10 @@ export async function evaluateItem(args: {
   // snapshot baseline and never attributed to the evaluator. Tracked files a gate rewrote are restored
   // inside the bundle step, so the baseline below is taken AFTER that restore.
   const evidence = !inspect && (mode === "evidence" || args.harnessEvidence)
-    ? await prepareHarnessEvidence(ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps)
+    ? await prepareHarnessEvidence(
+        ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps,
+        gateEnv ? { env: gateEnv } : {}
+      )
     : undefined;
   const evidenceBlock = evidence ? `${evidence.block}\n` : "";
   const evidencePath = evidence?.evidencePath;
@@ -376,7 +401,10 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     // under this evaluator, so the full suite is expected green and a nonzero exit is a real signal —
     // EXCEPT the runner worker/reporter-RPC-timeout signature (whole-file aborts on onTaskUpdate with
     // zero failing assertions = CPU saturation → UN-RUN), which the injected KNOWN RUNNER LIMITS carves out.
-    env: withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspaceDir)),
+    // scratchHome: Codex's session gets the scratch home too (CODEX_HOME kept real); Claude/agy keep it.
+    env: homeSessionEnv
+      ? scratchHomeSessionEnv(homeSessionEnv, homeScratch!, role.backend ?? "claude")
+      : withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspaceDir, sandboxEnvOpts)),
     skills: skillsForRole(ctx, "evaluator"),
     // Attach the in-process exercise server ONLY to a backend that can host it; a Codex evaluator
     // would silently drop it, so it exercises via its native runner (see guidance) instead. An
@@ -775,11 +803,16 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   // the verdict is still returned (already redacted, exactly what the file would hold), with a
   // `verdictWriteError` saying plainly that it is NOT on disk — so it is never read as auditable.
   const verdictFile = ctx.paths.verdictFile(item.id, round, args.runId);
+  // guardPaths: the after-snapshot (session + re-ask done); reported in the verdict, never acted on.
+  const guardChanges = guardWatch?.finish() ?? [];
+  if (guardChanges.length) warn(`${item.id} round ${round}: ${guardedPathsWarning(guardChanges)}`);
+  const homeLine =
+    homeOn && scratchHomeSessionMode(role.backend ?? "claude") === "gates-only" ? `- warning: ${scratchHomeGatesOnlyError(role.backend ?? "claude")}\n` : "";
   let verdictWriteError: string | undefined;
   try {
     await (args.writeTextFn ?? writeText)(
       verdictFile,
-      `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${inspectReadingLine(mode, unrunIds.length, verdict.assertions.length)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${bundleWarnings}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+      `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${inspectReadingLine(mode, unrunIds.length, verdict.assertions.length)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${homeLine}${bundleWarnings}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}${renderGuardedPathsSection(guardChanges)}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
     );
   } catch (e) {
     const code = (e as NodeJS.ErrnoException | undefined)?.code;

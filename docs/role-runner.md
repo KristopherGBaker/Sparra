@@ -735,6 +735,19 @@ arg; another role or an unknown value exits 1 before any backend call).
 evaluator`, with the brief defaulted) — to grade whatever you've been building, no full
 plan→freeze→build.
 
+### Scratch home and guarded paths (evaluator only)
+
+`run_role` `scratchHome: true|false` / `role run`/`eval` `--scratch-home` (bare; on only — `false` over a
+config `true` is MCP/API only) and `run_role` `guardPaths: [..]` / repeatable `--guard-path <p>` override
+`evaluator.scratchHome` / add to `evaluator.guardPaths` (docs/configuration.md). Either on another role is
+refused before any backend call (core `runRole`, so every caller). The envelope gets
+`scratchHome: { session: "isolated" | "gates-only", gates: "isolated", backend, note? }` whenever it was
+on (Codex isolates the session; Claude/agy isolate only the commands Sparra runs and say so in `errors`
+— docs/backends.md), and `guardedPathChanges: [{ path, change, paths?, truncated? }]` (`created`,
+`removed`, `modified`, `entries-changed`) when a guarded path changed between the snapshot before the
+evidence gates and the one after the session. The verdict file then has a `## Guarded paths changed`
+section (paths and change kinds, no contents). Neither flips the verdict; nothing is reverted.
+
 ### Shared MCP / JSON payload
 
 MCP `run_role`, `sparra role run --json`, and `sparra eval --json` all call the same

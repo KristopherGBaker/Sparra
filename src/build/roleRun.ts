@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { idleTimeoutMs, normalizeMemoryConfig, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism, type RoleConfig } from "../config.ts";
@@ -73,6 +74,9 @@ import { reaskBudgetUsd, reaskOverageNote, VERDICT_REASK_PROMPT, reportReaskOver
 import { normalizeOutCapture } from "./outCapture.ts";
 import { mergedBuildEnv } from "./env.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, contractEvaluatorVerifyNoteText, withJudgeSandboxFlag } from "./judgeScratch.ts";
+import { resolveScratchHome, SCRATCH_HOME_SUBDIRS, scratchHomeGateEnv, scratchHomeGatesOnlyError, scratchHomeReport, scratchHomeSessionEnv, validateEvaluatorHomeOptions, type ScratchHomeReport } from "./scratchHome.ts";
+import { guardedPathsWarning, renderGuardedPathsSection, resolveGuardPaths, startGuardWatch, type GuardedPathChange, type GuardFs, type GuardWatch } from "./guardPaths.ts";
+import { createScratch, ensureScratch, releaseScratch, SCRATCH_DIR_ENV } from "../util/scratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
 import { appendLoopLedger, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef } from "../loopLedger.ts";
@@ -152,7 +156,7 @@ export interface VerifiedBaselineDeps {
   /** Run the baseline command in the worktree and capture exit code + combined stdout+stderr.
    *  `allowPrefixes` is the project's `build.verifyCommands` list — passed through to the executor
    *  so custom entries (e.g. `./myverify`) that cleared `validateBaselineCommand` actually spawn. */
-  runCommandFn: (cmd: string, cwd: string, allowPrefixes: string[], timeoutMs?: number) => Promise<BaselineRunResult>;
+  runCommandFn: (cmd: string, cwd: string, allowPrefixes: string[], timeoutMs?: number, env?: Record<string, string>) => Promise<BaselineRunResult>;
   /** Remove the throwaway worktree (called in `finally` — always, even on error). */
   removeWorktreeFn: (srcDir: string, wtDir: string) => { ok: boolean; out: string };
   /** Where to create the baseline worktree (defaults to a uniquely-stamped sibling of the source). */
@@ -173,8 +177,14 @@ function defaultBaselineWorktreeDir(src: string): string {
  *  The combined join is also tail-sliced so the cap is preserved end-to-end.
  *
  *  Exported for testing: tests that need the real spawn path can inject this directly. */
-export async function defaultRunCommandFn(cmd: string, cwd: string, allowPrefixes: string[], timeoutMs?: number): Promise<BaselineRunResult> {
-  const out = await runVerifyCommand(cwd, cmd, { outputCap: BASELINE_OUTPUT_CAP, allowPrefixes, capFrom: "tail", timeoutMs });
+export async function defaultRunCommandFn(
+  cmd: string,
+  cwd: string,
+  allowPrefixes: string[],
+  timeoutMs?: number,
+  env?: Record<string, string>
+): Promise<BaselineRunResult> {
+  const out = await runVerifyCommand(cwd, cmd, { outputCap: BASELINE_OUTPUT_CAP, allowPrefixes, capFrom: "tail", timeoutMs, ...(env ? { env } : {}) });
   if (!out.ran) return { exitCode: null, combined: `[not spawned: ${out.unsafeReason}]` };
   return {
     exitCode: out.exitCode,
@@ -209,7 +219,9 @@ export async function computeVerifiedBaseline(
   sourceDir: string,
   baselineCommand: string,
   evalBaseRef: string,
-  deps: VerifiedBaselineDeps = defaultVerifiedBaselineDeps
+  deps: VerifiedBaselineDeps = defaultVerifiedBaselineDeps,
+  /** The env to run with (the gate's own, under `scratchHome`); absent → the executor default. */
+  env?: Record<string, string>
 ): Promise<string> {
   const baseSha = deps.resolveRefFn(sourceDir, evalBaseRef);
   if (!baseSha) {
@@ -241,7 +253,9 @@ export async function computeVerifiedBaseline(
     let result: BaselineRunResult;
     const timeoutMs = verifyTimeoutMs(ctx.config.build);
     try {
-      result = await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs);
+      result = env
+        ? await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs, env)
+        : await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs);
     } catch (e) {
       return `UNAVAILABLE: command spawn error: ${(e as Error).message?.slice(0, 200) ?? String(e).slice(0, 200)}`;
     }
@@ -616,7 +630,11 @@ export interface RoleRunRequest {
   isLinkedWorktreeFn?: (dir: string) => boolean;
   /** Injectable for tests; defaults to the real `buildExerciser` (evaluator role only). Lets a test
    *  assert the harness-status override without driving a live model through run_command. */
-  buildExerciserFn?: (config: Ctx["config"], workspace: string, opts?: { inProcessMcp?: boolean }) => Exerciser;
+  buildExerciserFn?: (
+    config: Ctx["config"],
+    workspace: string,
+    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined }
+  ) => Exerciser;
   traceDir?: string;
   traceSeq?: number;
   /** The `/sparra-loop` loop and unit this role-run belongs to. When set, both ids must pass
@@ -629,6 +647,20 @@ export interface RoleRunRequest {
    *  report and contract files (default: the real `writeText`). A throw (ENOSPC, EACCES…) becomes an
    *  `errors` entry; the outcome is still returned. */
   writeTextFn?: (file: string, content: string) => Promise<void>;
+  /** Evaluator only: run with a scratch home (`src/build/scratchHome.ts`); overrides
+   *  `evaluator.scratchHome` either way. Present on another role → rejected before any spend. */
+  scratchHome?: boolean;
+  /** Evaluator only: extra paths to watch (added to `evaluator.guardPaths`; `src/build/guardPaths.ts`).
+   *  Present on another role → rejected before any spend. */
+  guardPaths?: string[];
+  /** Test seam: the platform the scratch-home layer is built for (default `process.platform`). */
+  scratchHomePlatform?: NodeJS.Platform;
+  /** Test seam: the metadata-only fs the guard snapshots read through, and the real home `~` means. */
+  guardFs?: GuardFs;
+  guardHome?: string;
+  /** INTERNAL: the guard watch `runRole` started before any route (so a temp worktree, a baseline
+   *  and the gates are all inside it). Not a public API — set `guardPaths` instead. */
+  guardWatch?: GuardWatch;
 }
 
 /** One input a role asked for and the guard refused. Paths/tool names only. */
@@ -848,6 +880,12 @@ export interface RoleRunResult {
    *  the `sparra role run` flags to add; MCP callers pass `resumeSessionId`/`resumeBackend`. `resetAt`
    *  (ISO) is the provider's reset time when known (`limitHit.resetAt`). */
   resumeHint?: ResumeHint;
+  /** Evaluator, whenever `scratchHome` was on: how the attempt that RAN was isolated — `session`
+   *  `isolated` (Codex) or `gates-only` (Claude/agy, with an `errors` line saying so). */
+  scratchHome?: ScratchHomeReport;
+  /** Evaluator, when a guarded path changed during the run (gates included): the paths and change
+   *  kinds — no contents. Never flips the verdict; nothing was reverted. Absent when nothing changed. */
+  guardedPathChanges?: GuardedPathChange[];
 }
 
 /** The exact resume for a run stopped on a provider limit. */
@@ -1405,6 +1443,24 @@ export function validateBaselineFailingGates(req: RoleRunRequest): void {
 export const MAX_FAILING_GATE_BASELINES = 3;
 
 /**
+ * Run `req.baselineCommand` at `req.evalBaseRef`. It runs before the session scratch exists, so under
+ * `scratchHome` it gets a scratch home of its own, released right after: every command the runner
+ * spawns for the run is isolated, which is what the envelope's `gates: "isolated"` claims.
+ */
+async function runBaselineCommand(req: RoleRunRequest, sourceDir: string): Promise<string> {
+  const { config } = req.ctx;
+  const compute = (env?: Record<string, string>) =>
+    computeVerifiedBaseline(req.ctx, sourceDir, req.baselineCommand!, req.evalBaseRef!, req.baselineCommandDeps ?? defaultVerifiedBaselineDeps, env);
+  if (!resolveScratchHome(config, req.scratchHome)) return compute();
+  const scratch = createScratch(os.tmpdir(), { keep: !!config.scratch?.keep, extraSubdirs: SCRATCH_HOME_SUBDIRS });
+  try {
+    return await compute(scratchHomeGateEnv(config, scratch, { platform: req.scratchHomePlatform }));
+  } finally {
+    releaseScratch(scratch);
+  }
+}
+
+/**
  * `baselineFailingGates`: rerun the first {@link MAX_FAILING_GATE_BASELINES} harness-evidence gates
  * that RAN and exited nonzero, once each at `evalBaseRef`'s SHA via {@link computeVerifiedBaseline}
  * (throwaway detached worktree off `sourceDir`, same allowlist, runner-side — the evaluator's own
@@ -1416,7 +1472,9 @@ export async function failingGateBaselineBlock(
   bundle: Pick<EvidenceBundle, "commands">,
   sourceDir: string,
   evalBaseRef: string,
-  deps: VerifiedBaselineDeps = defaultVerifiedBaselineDeps
+  deps: VerifiedBaselineDeps = defaultVerifiedBaselineDeps,
+  /** The env the gates ran with (`scratchHome`), so a rerun at base sees the same home. */
+  env?: Record<string, string>
 ): Promise<string> {
   const failing = bundle.commands.filter((c) => c.ran && c.exitCode !== 0).slice(0, MAX_FAILING_GATE_BASELINES);
   let out = "";
@@ -1424,7 +1482,7 @@ export async function failingGateBaselineBlock(
     const sha = deps.resolveRefFn(sourceDir, evalBaseRef) ?? "unknown";
     let manifest: string;
     try {
-      manifest = await computeVerifiedBaseline(ctx, sourceDir, c.command, evalBaseRef, deps);
+      manifest = await computeVerifiedBaseline(ctx, sourceDir, c.command, evalBaseRef, deps, env);
     } catch (e) {
       manifest = `UNAVAILABLE: ${(e as Error).message}`;
     }
@@ -1793,6 +1851,8 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateEvaluatorMode(req);
   // Pre-launch addendum guard (size cap): same placement.
   validateAddendum(req);
+  // Pre-launch scratchHome/guardPaths guard (evaluator-only, closed): same placement.
+  validateEvaluatorHomeOptions(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
   // In a loop, an evaluator with no explicit `reportPath` grades against the unit's newest
@@ -1801,7 +1861,12 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   const reported = await defaultReportPathFromLoop(req, loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
   // context whose config differs from the loaded one in that one field only.
-  const run = withExerciseMechanism(reported.req);
+  const mechanismRun = withExerciseMechanism(reported.req);
+  // guardPaths: the before-snapshot is taken HERE, ahead of every route, so a temp worktree, a
+  // baseline run and the evidence gates all fall inside the watch; `runRoleInPlace` finishes it.
+  const guarded =
+    mechanismRun.roleKind === "evaluator" ? resolveGuardPaths(mechanismRun.ctx.config, mechanismRun.guardPaths, mechanismRun.guardHome) : [];
+  const run = guarded.length ? { ...mechanismRun, guardWatch: startGuardWatch(guarded, mechanismRun.guardFs) } : mechanismRun;
 
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
@@ -1990,10 +2055,7 @@ export async function runRoleInTempWorktree(req: RoleRunRequest, deps: TempWorkt
   // the SOURCE tree's evalBaseRef — BEFORE the WIP snapshot. This is the correct base tree.
   let baselineManifest: string | undefined;
   if (roleKind === "evaluator" && req.baselineCommand && req.evalBaseRef) {
-    baselineManifest = await computeVerifiedBaseline(
-      ctx, src, req.baselineCommand, req.evalBaseRef,
-      req.baselineCommandDeps ?? defaultVerifiedBaselineDeps
-    );
+    baselineManifest = await runBaselineCommand(req, src);
   }
   const provenanceText = resolveEvalProvenance(req, src, { onWorktree: true }, req.provenanceDeps, baselineManifest);
   const wtDir = (deps.worktreeDirFn ?? defaultTempWorktreeDir)(src);
@@ -2066,10 +2128,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // by the wrapper (baseline is embedded in provenanceText), so this branch never re-computes.
   let baselineManifest = req.baselineManifest; // internal field set only by the worktree wrapper (always undefined on the public API)
   if (!req.provenanceText && roleKind === "evaluator" && req.baselineCommand && req.evalBaseRef) {
-    baselineManifest = await computeVerifiedBaseline(
-      ctx, workspace, req.baselineCommand, req.evalBaseRef,
-      req.baselineCommandDeps ?? defaultVerifiedBaselineDeps
-    );
+    baselineManifest = await runBaselineCommand(req, workspace);
   }
   const provenanceBlock = req.provenanceText ?? resolveEvalProvenance(req, workspace, { onWorktree: false }, req.provenanceDeps, baselineManifest);
 
@@ -2169,7 +2228,16 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const holdoutText = await resolveHoldout(req);
   const evaluator = isEvaluator(roleKind);
 
-  const exerciser = evaluator ? (req.buildExerciserFn ?? buildExerciser)(ctx.config, workspace) : undefined;
+  // scratchHome (evaluator only): the runner-spawned commands' env is made with the session scratch
+  // below; the exercise tool reads it at each `run_command` call. Off → no extra argument at all.
+  const homeOn = evaluator && resolveScratchHome(ctx.config, req.scratchHome);
+  let gateEnv: Record<string, string> | undefined;
+  const makeExerciser = req.buildExerciserFn ?? buildExerciser;
+  const exerciser = !evaluator
+    ? undefined
+    : homeOn
+      ? makeExerciser(ctx.config, workspace, { envFn: () => gateEnv })
+      : makeExerciser(ctx.config, workspace);
   // U-2: pass onLinkedWorktree as the boundary signal so the SELF-VERIFY guidance in the
   // generator's system prompt is enabled deterministically on a worktree boundary — same
   // signal as the guard and the warning predicate (3rd / final call site).
@@ -2218,11 +2286,25 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // contract-evaluator), so their socket-dependent real-bin/tsx suites vitest-SKIP and the full suite
   // is expected green. The GENERATOR keeps the plain scratch env — its self-verify must run everything
   // it can (never the flag). Read-only proposer roles (reviewer, contract-generator) keep merged env.
+  // The unit-worktree registry lets a low-disk refusal name the biggest build folders it holds.
+  const sandboxEnvOpts = { unitWorktrees: ctx.store?.data?.build?.unitWorktrees, ...(homeOn ? { scratchHome: true } : {}) };
   const sessionEnv = isSandboxedJudge(roleKind)
-    ? withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspace))
+    ? withJudgeSandboxFlag(createSandboxSessionEnv(ctx.config, workspace, sandboxEnvOpts))
     : roleKind === "generator"
-      ? createSandboxSessionEnv(ctx.config, workspace)
+      ? createSandboxSessionEnv(ctx.config, workspace, sandboxEnvOpts)
       : mergedBuildEnv(ctx.config);
+  // scratchHome: every command the RUNNER spawns (gates, failing-gate reruns, the exercise tool) runs
+  // with the scratch home; the SESSION's env is chosen per attempt (`attemptEnv`, by backend).
+  const homeScratch = homeOn ? sessionEnv?.[SCRATCH_DIR_ENV] : undefined;
+  if (homeScratch) gateEnv = scratchHomeGateEnv(ctx.config, homeScratch, { platform: req.scratchHomePlatform });
+  const attemptEnv = (be: string) =>
+    homeScratch ? scratchHomeSessionEnv(sessionEnv!, homeScratch, be, { platform: req.scratchHomePlatform }) : sessionEnv;
+  // A gate may run after an earlier attempt's session released the scratch: get it back first.
+  const gateEnvNow = () => {
+    if (homeScratch) ensureScratch(homeScratch);
+    return gateEnv;
+  };
+  let ranHome: ScratchHomeReport | undefined;
 
   // Parity context the real roles inject (cheap reads; improves single-shot fidelity).
   const memoryCfg = normalizeMemoryConfig(ctx.config.memory);
@@ -2265,7 +2347,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   let failingGateBlock: string | undefined;
   const computeEvidence = async (): Promise<HarnessEvidence> => {
     const token = `${stampFromDate(new Date())}-${randomUUID().slice(0, 8)}`;
-    return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps);
+    const env = gateEnvNow();
+    return prepareHarnessEvidence(ctx, workspace, contract, ctx.paths.roleRunEvidenceFile(roleKind, token), req.harnessEvidenceDeps, env ? { env } : {});
   };
   if (req.harnessEvidence && evaluator && !inspectRun) evidence = await computeEvidence();
   const contractBlock = contract.trim() ? `\nAGREED CONTRACT (satisfy/grade against THIS):\n---\n${contract.trim()}\n---\n` : "";
@@ -2519,7 +2602,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (showEvidence && failingGateBase && failingGateBlock === undefined) {
       failingGateBlock = await failingGateBaselineBlock(
         ctx, evidence!.bundle, failingGateBase.sourceDir, failingGateBase.evalBaseRef,
-        req.baselineCommandDeps ?? defaultVerifiedBaselineDeps
+        req.baselineCommandDeps ?? defaultVerifiedBaselineDeps, gateEnvNow()
       );
     }
     const attemptEvidence = showEvidence ? `\n${evidence!.block}${failingGateBlock ?? ""}` : "";
@@ -2574,7 +2657,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         apiKey: attempt.apiKey,
         resume: resumeFor(be),
         traceSeq: (req.traceSeq ?? 1) + i + seqOffset,
+        ...(homeScratch ? { env: attemptEnv(be) } : {}),
       });
+    // Recorded per attempt, so a fallback reports the backend that actually ran.
+    if (homeScratch) ranHome = scratchHomeReport(be);
     res = await runAttempt(0);
     // An idle stop is infrastructure, not the role's answer. A READ-ONLY role is safe to re-run once
     // (it changed nothing); a writer never is (it may have half-landed work a re-run would clobber).
@@ -2610,6 +2696,11 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         (next ? ` — falling back to ${next.backend ?? "claude"}/${next.model}.` : " — no usable fallback left; surfacing the limit.")
     );
   }
+
+  // A re-ask below resumes the session that ran: same env as its attempt (scratch home included).
+  if (homeScratch) commonReq.env = attemptEnv(ranRole.backend ?? "claude");
+  // guardPaths: the after-snapshot, once the session (and every gate before it) is done.
+  let guardChanges = req.guardWatch?.finish() ?? [];
 
   // The writer change-set probe runs REGARDLESS of how the run ended — `filesChanged` is always
   // populated for a writer, so the conductor can tell "empty but work landed" from "empty and
@@ -2718,6 +2809,17 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // The Swift/Xcode exercise-sandbox warning reaches the conductor, not just the log (once, even
   // across a fallback chain — it is computed at most once above).
   if (appleWarning && !result.errors.includes(appleWarning)) result.errors = [...result.errors, appleWarning];
+  // scratchHome is never silently ignored: the outcome of the attempt that ran, and a plain line
+  // when only the runner's own commands were isolated. Guard changes are reported, never acted on.
+  if (ranHome) {
+    result.scratchHome = ranHome;
+    const line = scratchHomeGatesOnlyError(ranHome.backend);
+    if (ranHome.session === "gates-only" && !result.errors.includes(line)) result.errors = [...result.errors, line];
+  }
+  if (guardChanges.length) {
+    result.guardedPathChanges = guardChanges;
+    warn(`role-run-${roleKind}: ${guardedPathsWarning(guardChanges)}`);
+  }
   // Evidence that observed NO gate is loud: a `status: blocked` bundle alone read like any other
   // grade, while every contracted command had been refused or skipped. The fix is in the contract.
   if (result.gatesObserved === 0 && evidence) {
@@ -2962,6 +3064,14 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     }
   }
 
+  // The verdict re-ask resumed the session after the first comparison: compare again, so a change it
+  // made is reported too (the before-snapshot is unchanged, so this is the whole run).
+  if (evaluatorCapNoVerdict && req.guardWatch) {
+    guardChanges = req.guardWatch.finish();
+    if (guardChanges.length) result.guardedPathChanges = guardChanges;
+    else delete result.guardedPathChanges;
+  }
+
   // Spend telemetry, once every session call of this run (re-asks included) has been accrued: the
   // session's running total goes to the ledger so a later resume can subtract it, a resumed run also
   // reports that total, and the cap check reads THIS run's spend only.
@@ -3083,7 +3193,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Unsafe (index-replaced) ids are scrubbed from the raw output too, not just the parsed verdict.
     const safeRaw = redactRawAssertionIds(holdoutLines(holdoutText).length ? redactHoldout(result.resultText, holdoutText) : result.resultText);
     // The returned verdict is the same redacted one the file would hold, written or not.
-    if (await persist("verdict", verdictPath, `${header}\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`)) {
+    if (await persist("verdict", verdictPath, `${header}${renderGuardedPathsSection(guardChanges)}\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`)) {
       result.verdictPath = verdictPath;
     }
     if (req.out) {

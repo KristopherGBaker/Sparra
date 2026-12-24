@@ -32,6 +32,14 @@ function fullEnvelope(): RunRolePayload & { secretExtra?: string } {
 }
 
 describe("toParentSummary (the holdout wall)", () => {
+  it("rr-home: keeps scratchHome and guardedPathChanges (an outcome and paths only)", () => {
+    const scratchHome = { session: "gates-only" as const, gates: "isolated" as const, backend: "claude" };
+    const guardedPathChanges = [{ path: "/u/.claude", change: "entries-changed" as const, paths: ["/u/.claude/skills/x"] }];
+    const s = toParentSummary({ ...fullEnvelope(), scratchHome, guardedPathChanges }) as Record<string, unknown>;
+    expect(s.scratchHome).toEqual(scratchHome);
+    expect(s.guardedPathChanges).toEqual(guardedPathChanges);
+  });
+
   it("keeps verifyLint unchanged (A23)", () => {
     const verifyLint = [{ command: "swift build && swift test", reason: "contains shell metacharacter \"&\"" }];
     const s = toParentSummary({ ...fullEnvelope(), roleKind: "contract-evaluator", verdict: undefined, contractAgreed: false, contractStatus: "rejected", verifyLint });

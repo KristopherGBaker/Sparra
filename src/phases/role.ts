@@ -2,6 +2,7 @@ import { autoProbeCtx, type Ctx } from "../context.ts";
 import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
 import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
+import { validateEvaluatorHomeOptions } from "../build/scratchHome.ts";
 import { validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
 import { buildPromptDriftNote } from "../prompts.ts";
@@ -106,6 +107,9 @@ async function runRoleCommand(
   if (res.reviewPath) detail(`review persisted: ${res.reviewPath}`);
   if (res.generatorReportPath) detail(`generator report persisted: ${res.generatorReportPath}`);
   if (res.reportPathSource) detail(`generator report source: ${res.reportPathSource}`);
+  if (res.scratchHome) detail(`scratchHome: session ${res.scratchHome.session}, gates ${res.scratchHome.gates} (${res.scratchHome.backend})`);
+  if (res.guardedPathChanges?.length)
+    warn(`guardedPathChanges: ${res.guardedPathChanges.map((c) => `${c.path} (${c.change})`).join(", ")} — reported only, nothing reverted`);
   if (res.errors.length) warn(`errors: ${res.errors.join("; ")}`);
   // Not-a-fail signals — the same names/meanings as the MCP payload, so a scripted conductor
   // reading CLI output gets the identical resume-or-accept guidance.
@@ -196,6 +200,7 @@ export function validateRoleRunFlags(
   validateEvaluatorMode(req);
   validateLoopRef(req.loop);
   validateAddendum(req);
+  validateEvaluatorHomeOptions(req, { cli: true });
   return req;
 }
 
@@ -305,7 +310,28 @@ export function roleRequestFromFlags(
     ...(flags["evaluator-mode"] !== undefined
       ? { evaluatorMode: parseEvaluatorMode(flags["evaluator-mode"], "--evaluator-mode") }
       : {}),
+    // `--scratch-home` (bare, evaluator only): turn scratchHome ON for this run. The CLI can only turn
+    // it on; `scratchHome: false` over a config `true` is an MCP/API-only override.
+    ...scratchHomeFromFlag(flags["scratch-home"]),
+    // `--guard-path <p>` (repeatable, evaluator only): extra paths watched, added to evaluator.guardPaths.
+    ...guardPathsFromFlag(flags["guard-path"]),
   };
+}
+
+/** `--scratch-home` → `{ scratchHome: true }`; it takes no value (a swallowed value THROWS, so
+ *  `--scratch-home false` never reads as on). */
+function scratchHomeFromFlag(flag: string | boolean | string[] | undefined): Pick<RoleRunRequest, "scratchHome"> {
+  if (flag === undefined) return {};
+  if (flag !== true) throw new Error(`--scratch-home takes no value (got ${JSON.stringify(flag)}); to turn it off, omit the flag`);
+  return { scratchHome: true };
+}
+
+/** `--guard-path <p>` (repeatable) → `{ guardPaths }`; a bare `--guard-path` THROWS. */
+function guardPathsFromFlag(flag: string | boolean | string[] | undefined): Pick<RoleRunRequest, "guardPaths"> {
+  if (flag === undefined) return {};
+  const paths = Array.isArray(flag) ? flag : [flag];
+  if (paths.some((p) => typeof p !== "string" || !p.trim())) throw new Error("--guard-path takes a path: --guard-path <path> (repeatable)");
+  return { guardPaths: paths as string[] };
 }
 
 /** Build a `crossModelBaseline` from `--baseline-backend`/`--baseline-model`, or undefined when

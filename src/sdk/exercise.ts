@@ -287,10 +287,13 @@ export function buildExerciser(
     detectAppleProjectFn?: (dir: string) => AppleProjectKind | undefined;
     /** PATH lookup for resolving the Apple CLI (`resolveIosCli`); the real PATH scan by default. */
     onPath?: (bin: string) => boolean;
+    /** Read at EACH `run_command` call: an env that replaces the default one (the evaluator's
+     *  `scratchHome` gate env, made after the exerciser exists). `undefined` → the default. */
+    envFn?: () => Record<string, string> | undefined;
   } = {}
 ): Exerciser {
   const mech: ExerciseMechanism = config.exercise.mechanism;
-  const env = mergedBuildEnv(config) ?? stringProcessEnv();
+  const defaultEnv = mergedBuildEnv(config) ?? stringProcessEnv();
 
   // Harness-owned observation log: one classification per tool invocation. The TEXT returned to the
   // model is unchanged (additive); this is what makes the harness — not the model's self-report —
@@ -306,7 +309,7 @@ export function buildExerciser(
     },
     async (args) => {
       const timeout = Math.min(args.timeout_ms ?? 60_000, 600_000);
-      const r = await runShell(args.command, artifactDir, timeout, env, opts.spawnFn);
+      const r = await runShell(args.command, artifactDir, timeout, opts.envFn?.() ?? defaultEnv, opts.spawnFn);
       observations.push(classifyExerciseExit(r));
       return block(
         `$ ${args.command}\n[cwd: ${artifactDir}]\n[exit code: ${r.code}${r.timedOut ? " — TIMED OUT" : ""}]\n\n--- stdout ---\n${r.stdout || "(empty)"}\n\n--- stderr ---\n${r.stderr || "(empty)"}`

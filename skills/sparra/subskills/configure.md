@@ -104,6 +104,15 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   (Claude), for `web`/`ios`/`computer-use`, or with nothing to run; else `evidence` (Codex, agy). Set
   `exercise` to keep a Codex judge on its native runner. Per call: `--evaluator-mode <m>` / MCP
   `evaluatorMode` (evaluator only). Unknown values fail the load; not command-bearing.
+- **`evaluator.scratchHome`** (default `false`) — the judge's `HOME`, `CFFIXED_USER_HOME` (macOS),
+  `CLAUDE_CONFIG_DIR` and `XDG_*_HOME` point into its throwaway scratch: the evidence gates and exercise
+  tool always, the session itself on Codex only (Claude/agy: gates-only, said in `errors`). Turn it on
+  when the unit's CLI writes under `~`. Per call: `--scratch-home` / MCP `scratchHome`. Must be a real
+  boolean; not command-bearing. Fresh-home effects (npm cache, git identity, version managers):
+  docs/configuration.md.
+- **`evaluator.guardPaths`** (default `[]`) — paths (`~` = real home) watched around each evaluator run
+  by a metadata snapshot; a change is reported (`guardedPathChanges`, a verdict section), never reverted.
+  Per call: `--guard-path <p>` / MCP `guardPaths` (added). Not command-bearing.
 - **`build.verifyCommands`** — verification commands the **generator** may self-run (auto-approved)
   to stop "writing blind" — typecheck/test/build (e.g. `npm test`, `tsc`). A Claude
   contract-evaluator receives the same strict allow-hook on an isolated autonomous or `--worktree`

@@ -172,6 +172,14 @@ export interface RunRolePayload {
    *  or the per-call override), the `effective` one it ran in, and why `auto` chose it (`reason`).
    *  Holdout-safe (mode names + a fixed reason line). */
   evaluatorMode?: RoleRunResult["evaluatorMode"];
+  /** Evaluator only, whenever `scratchHome` was on: `{ session: "isolated" | "gates-only", gates:
+   *  "isolated", backend, note? }` for the attempt that ran. `gates-only` (Claude/agy) also puts a line
+   *  in `errors`. Holdout-safe (fixed strings + a backend id). */
+  scratchHome?: RoleRunResult["scratchHome"];
+  /** Evaluator only, when a `guardPaths` entry changed during the run (gates included):
+   *  `[{ path, change: created|removed|modified|entries-changed, paths?, truncated? }]`. Paths only —
+   *  never contents. Reported, not acted on: the verdict is unchanged and nothing was reverted. */
+  guardedPathChanges?: RoleRunResult["guardedPathChanges"];
   /** `contract-evaluator` only: where the runner auto-persisted this critique. The loop threads a
    *  prior round's critique into the next by PATH (`priorCritiquePaths`), so a conductor can pass
    *  this straight back without having asked for `out`. Holdout-safe (a path). */

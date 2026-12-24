@@ -25,6 +25,8 @@ selfAgreementStripped: true? # contract-generator only: it signed its own draft 
 evidencePath: string? # evaluator only, final attempt in `evidence` mode: the runner-run gate bundle (.sparra/evidence/*.json)
 gatesObserved: number? # evaluator only, same gate (also when the bundle write failed): bundle entries that ran to an exit code; 0 → `errors` has "evidence mode observed no gate: …" + what was refused/skipped — fix the contract's verify lines, don't trust the grade. `errors` also names each timed-out gate (command, limit, `build.verifyTimeoutSeconds`) and each gate that changed tracked files (restored before the judge). Bundle entries carry `logPath` (full output beside the JSON), a failure-aware excerpt, and for a failing gate one `rerun` (`flaky: true` = failed then passed — not a pass)
 evaluatorMode: object? # evaluator only: { requested, effective, reason? } — how the final attempt got its evidence (inspect|evidence|exercise; auto's reason)
+scratchHome: object?   # evaluator only, whenever scratchHome was on: { session: "isolated"|"gates-only", gates: "isolated", backend, note? } for the attempt that ran; gates-only (Claude/agy) also adds an errors line
+guardedPathChanges: array? # evaluator only, when a guardPaths entry changed during the run (gates included): [{ path, change: created|removed|modified|entries-changed, paths?, truncated? }] — paths only; verdict unchanged, nothing reverted
 outPath: string?
 traceDir: string?
 filesChanged: number?
