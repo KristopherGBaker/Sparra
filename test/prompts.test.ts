@@ -728,10 +728,12 @@ describe("fs-prompts — field-use role-prompt fixes (#6 judge writes, #7 critic
       expect(verify).toContain(kept);
   });
 
-  it("reviewer: security findings state a precondition, severity weighs it, the JSON shape carries the key — each once", () => {
-    const enumText = "(`none` / `authenticated` / `local access` / `operator config`)";
+  it("reviewer: findings state a precondition, severity weighs it, the JSON shape carries the key — each once", () => {
+    // rr-prompts generalized the precondition from security findings to every finding (Severity line).
+    const enumText = "(`none` / `authenticated` / `local access` / `operator config`";
     expect(count(rv, enumText)).toBe(1);
-    expect(lineWith(rv, "- Security (HIGH-severity)")).toContain(`Each security finding states its precondition ${enumText}`);
+    expect(lineWith(rv, "Severity: blocking =")).toContain(`every finding also states its precondition, separately: who can realistically hit it ${enumText}`);
+    expect(lineWith(rv, "- Security (HIGH-severity)")).not.toMatch(/precondition/);
     const rule = "an issue needing credentials the attacker would already have is advisory unless it escalates privilege";
     expect(count(rv, rule)).toBe(1);
     expect(lineWith(rv, "Severity: blocking =")).toContain(rule);
@@ -840,7 +842,8 @@ describe("fl-prompts — Touchstone/Silverpoint field findings (T2 verify form, 
     expect(count(gen, re)).toBe(1);
     const line = lineWith(gen, "If a command is refused or needs approval");
     expect(line.startsWith("- ")).toBe(true); // a list item, not a new section
-    expect(line).toMatch(/never stop to wait or "hold" for a human or the conductor; the run is headless/);
+    // rr-prompts merged the never-hold clause with "nobody answers mid-run" (same bullet, stated once).
+    expect(line).toMatch(/The run is headless and nobody answers mid-run: never stop to ask, wait or "hold" for a human or the conductor/);
     expect(count(gen, /"hold"/)).toBe(1);
     expect(gen).toContain("If a REQUIRED input is refused or missing");
     expect(gen).toContain("report it and stop rather than reconstructing it");
@@ -1082,5 +1085,82 @@ describe("promptChangeSummary — line-level LCS 'what changed' (A18)", () => {
     expect(empty.added).toBe(2);
     expect(empty.removed).toBe(1); // the single empty line
     expect(empty.firstDiff?.line).toBe(1);
+  });
+});
+
+describe("rr-prompts — no mid-run waits, no left-running background commands, no hook evasion; reviewer reachability + diagnosis evidence", () => {
+  const gen = DEFAULT_PROMPTS.generator!;
+  const rv = DEFAULT_PROMPTS.reviewer!;
+  const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
+  const lineWith = (s: string, needle: string) => s.split("\n").find((l) => l.includes(needle)) ?? "";
+  const onlyIn = (re: RegExp, owner: string) => {
+    for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) expect(count(text, re), role).toBe(role === owner ? 1 : 0);
+  };
+  const doc = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+
+  it("generator: nobody answers mid-run — decide, note it, finish with the report — inside the refused-command bullet, once", () => {
+    const re = /nobody answers mid-run: never stop to ask, wait or "hold" for a human or the conductor — decide, note the decision in `deviations`, finish, and end with the report/;
+    onlyIn(re, "generator");
+    const line = lineWith(gen, "nobody answers mid-run");
+    expect(line).toMatch(/^- If a command is refused or needs approval/);
+    expect(count(gen, /"hold"/)).toBe(1);
+    expect(count(gen, /nobody answers/)).toBe(1);
+  });
+
+  it("generator: no background command left running at end of turn; report what was not run; the report is the final message — once", () => {
+    const re = /Don't end a turn with a background command still running — wait for it or stop it, and report what was not run; the report is your final message/;
+    onlyIn(re, "generator");
+    expect(lineWith(gen, "background command still running")).toMatch(/^Emit the report JSON as soon as your gates verify/);
+    expect(count(gen, /final message/)).toBe(1);
+  });
+
+  it("generator: a hook/guard refusal → another permitted tool or a report; never disguise, split or encode the command — once", () => {
+    const re = /When a hook or guard refuses a command, use another permitted tool \(e\.g\. Edit for a file change\) or report it — never disguise, split or encode the command to get past it/;
+    onlyIn(re, "generator");
+    expect(lineWith(gen, "never disguise, split or encode")).toMatch(/^- If a command is refused or needs approval/);
+  });
+
+  it("reviewer: every finding states who can hit it via the one precondition key; severity is separate and blocking needs both", () => {
+    expect(rv).not.toMatch(/security findings? only/i);
+    expect(rv).not.toMatch(/security finding states its precondition/i);
+    expect(count(rv, /"precondition":/)).toBe(1);
+    expect(rv).toContain('"precondition": "who can realistically hit it"');
+    // No parallel reachability field in the JSON shape.
+    const shape = lineWith(rv, '"severity": "blocking" | "advisory"');
+    expect(shape).not.toMatch(/"(reachability|reach|exposure|who)":/);
+    const severity = lineWith(rv, "Severity: blocking =");
+    expect(severity).toContain("Severity is how bad a finding is; every finding also states its precondition, separately: who can realistically hit it");
+    expect(severity).toContain("blocking needs both a real severity and a realistic precondition — a narrow race or a safe-direction trade-off is advisory");
+    expect(count(rv, /blocking needs both/)).toBe(1);
+  });
+
+  it("reviewer: check the evidence behind a brief's diagnosis before judging the fix — once, as a look-for bullet", () => {
+    const re = /when the brief gives a diagnosis, check that the evidence \(logs, code\) supports it before judging the fix; a fix judged only against an unsupported diagnosis is a finding/;
+    onlyIn(re, "reviewer");
+    expect(lineWith(rv, "when the brief gives a diagnosis")).toMatch(/^- Unsupported diagnosis:/);
+  });
+
+  it("adds no heading or ALL-CAPS section line to the generator or reviewer", () => {
+    const headings = (s: string) => s.split("\n").filter((l) => l.startsWith("#")).length;
+    expect(headings(gen)).toBe(0);
+    expect(headings(rv)).toBe(0);
+    const capsHeading = /^[A-Z][A-Z0-9 &/'()-]{3,}[:.]/;
+    for (const needle of ["nobody answers mid-run", "background command still running", "never disguise, split or encode"])
+      expect(lineWith(gen, needle)).not.toMatch(capsHeading);
+    expect(lineWith(rv, "Unsupported diagnosis")).not.toMatch(capsHeading);
+  });
+
+  it("loop skill: a joint-review step after all units merge, and the readable-inputs rule for walled roles", () => {
+    const core = doc("skills/sparra-loop/references/loop-core.md");
+    const joint = core.slice(core.indexOf("## Joint review"));
+    expect(core.indexOf("## Joint review")).toBeGreaterThan(core.indexOf("## Decide"));
+    for (const clause of ["after all units merge", "merged branch", "fix unit", "only the delta", "earlier findings attached", "no new blocking finding", "recorded acceptance", "single small unit"])
+      expect(joint, clause).toContain(clause);
+    expect(doc("skills/sparra-loop/references/loop-plan.md")).toMatch(/joint review/i);
+    for (const rel of ["skills/sparra-loop/references/loop-plan.md", "skills/sparra-loop/references/interactive-build.md"]) {
+      const body = doc(rel);
+      expect(body, rel).toContain("outside `.sparra/`");
+      expect(body, rel).toMatch(/only `\.sparra\/briefs\/` and\s+`\.sparra\/contracts\/`/);
+    }
   });
 });

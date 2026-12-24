@@ -28,6 +28,9 @@ newest generator report from the loop ledger (each generator run persists one un
 `--report <file>` is the explicit override (`reportPathSource: "explicit"`). Pass a one-off note for
 this run with `--addendum "<text>"` (MCP `addendum`, max 4096 bytes); it is appended to the brief.
 
+Images and other files a role must read live outside `.sparra/`: under `.sparra/` the walled roles
+can read only `.sparra/briefs/` and `.sparra/contracts/`, so anything else there is refused.
+
 ## Full-engine checkpoints
 
 Run `sparra build --step=contract,round,commit,item`; at a pause, inspect

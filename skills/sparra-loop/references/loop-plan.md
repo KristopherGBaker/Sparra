@@ -40,6 +40,16 @@ memory.
   commits.
 - `sparra trace <commit | unit-id | unit-id@loop-id>` then follows the commit to the unit's
   role-runs, cost, contract and plan.
+- After the last unit merges, run the joint review of the merged branch
+  ([loop-core.md](loop-core.md#joint-review)) and track any fix unit it spawns in the units table
+  like the others.
+
+## Inputs roles must read
+
+Put images, mockups and other files a role must read outside `.sparra/` (for example under `docs/`
+or a path the brief names in the work tree). The walled roles can read only `.sparra/briefs/` and
+`.sparra/contracts/` under `.sparra/`, so a design image left in `.sparra/loop/<loop-id>/` is
+refused and the role stops at launch. Keep the loop dir for the plan and ledger.
 
 ## Template
 

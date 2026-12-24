@@ -146,3 +146,28 @@ describe("reviewItem — security precondition (fs-prompts)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("reviewItem — precondition on any finding (rr-prompts)", () => {
+  const out = (findings: object[]) => "```json\n" + JSON.stringify({ findings, summary: "s" }) + "\n```";
+  const race = { severity: "advisory", file: "Cache.ts", line: 40, issue: "stale read between check and set", why: "lost update", fix: "use a lock", precondition: "only under a narrow race" };
+
+  it("keeps a non-security finding's precondition and renders it on the line and in the review file", async () => {
+    const { r, ctx, dir } = await review("high", out([race]));
+    expect(r.findings).toHaveLength(1);
+    expect(r.findings[0]!.precondition).toBe("only under a narrow race");
+    expect(r.advisory[0]).toBe("Cache.ts:40 — stale read between check and set (precondition: only under a narrow race) → use a lock");
+    expect(fs.readFileSync(ctx.paths.reviewFile("item-001", 1), "utf8")).toContain("(precondition: only under a narrow race)");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a legacy finding with no precondition and one with a junk value both parse and are kept", async () => {
+    const legacy = { severity: "blocking", file: "Store.ts", line: 3, issue: "swallowed write error", why: "data loss" };
+    const junk = { ...race, file: "Queue.ts", precondition: ["not", "a", "string"] };
+    const { r, dir } = await review("high", out([legacy, junk]));
+    expect(r.findings).toHaveLength(2);
+    expect(r.findings.every((f) => !("precondition" in f))).toBe(true);
+    expect(r.blocking).toEqual(["Store.ts:3 — swallowed write error"]);
+    expect(r.advisory).toEqual(["Queue.ts:40 — stale read between check and set → use a lock"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

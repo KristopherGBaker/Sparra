@@ -21,7 +21,7 @@ export interface Finding {
   issue: string;
   why: string;
   fix?: string;
-  /** Security findings: what an attacker needs first (`none` / `authenticated` / `local access` / `operator config`). */
+  /** Any finding: who can realistically hit it (`none` / `authenticated` / `local access` / `operator config`, or a short phrase). */
   precondition?: string;
 }
 

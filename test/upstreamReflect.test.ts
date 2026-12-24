@@ -384,7 +384,14 @@ describe("reflector DEFAULT_PROMPTS — the additive harness-tagging clause", ()
     // gitignored `.sparra/` file; contract-generator's JUDGE-RUNNABLE FORM bans such a graded artifact
     // (report inlined, red-run output in the report or a tracked test); the evaluator's PROCESS step 2
     // judges an inlined report's `.sparra/` paths from the report. Three existing prompts edited; no new prompt.
-    expect(h.digest("hex")).toBe("134a20cfd6fd987095f0aeebff94608065caaf17b301145b636df824a41c0566");
+    // Regenerated 2026-12-25 (rr-prompts role prompts + loop guidance): the GENERATOR's refused-command
+    // bullet now says nobody answers mid-run (decide, note it, finish with the report; the never-"hold"
+    // clause merged in) and never to disguise/split/encode a hook-refused command, and its report-timing
+    // paragraph forbids ending a turn with a background command still running; the REVIEWER's
+    // `precondition` covers every finding (who can realistically hit it, separate from severity;
+    // `blocking` needs both) and it checks the evidence behind a brief's diagnosis. Two existing
+    // prompts edited (generator, reviewer); no new prompt.
+    expect(h.digest("hex")).toBe("0fc28182f6bc37bbb4a21cf74fccac4063630f01c25b534f76250a935f786a3c");
     // and the new sink token lives in the reflector ONLY
     for (const [role, text] of Object.entries(DEFAULT_PROMPTS)) {
       if (role !== "reflector") expect(text).not.toContain("upstream.md");

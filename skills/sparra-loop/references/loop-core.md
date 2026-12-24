@@ -95,3 +95,18 @@ After a run, `sparra reflect` discovers new non-evaluator-safe role traces and r
 evidence. Use `--traces` to select explicitly and `--apply` only after reviewing. Project-local
 findings improve this project's contract/brief/prompts; material harness findings route to the
 upstream inbox for later `sparra reflect --upstream` triage.
+
+## Joint review
+
+Unit grades miss bugs that only show once the units sit together, including bugs in a previous
+round's fixes. So after all units merge, review the merged branch as a whole: run `roleKind:
+"reviewer"` on the loop branch with `evalBaseRef` set to the loop's base.
+
+- Send its blocking findings to a fix unit, run through the same contract → generate → evaluate loop.
+- Re-review only the delta that fix unit merged (`evalBaseRef` = the HEAD last reviewed), with the
+  earlier findings attached: copy them into the reviewer's brief under `.sparra/briefs/`, since the
+  reviewer can't read `.sparra/reviews/`. Settled points are then verified, not re-litigated.
+- Stop at a round with no new blocking finding, or on the conductor's recorded acceptance of the
+  remaining findings (a `## Decisions` line in the loop's `PLAN.md`).
+
+Skip it when the loop is a single small unit: its unit review already covered the merged change.

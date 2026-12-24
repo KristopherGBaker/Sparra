@@ -217,6 +217,12 @@ carries **`reportPathSource: "loop-ledger"`**. An explicit `reportPath` always w
 (`reportPathSource: "explicit"`, the ledger is not read) and a missing explicit path still fails before
 launch. The defaulted path goes through the same evaluator-only check, holdout scrub and label.
 
+**The report is the generator's final message.** Nobody answers a role mid-run, so the generator
+prompt tells it never to stop to ask or wait: it decides, notes the decision in `deviations`, and
+finishes with the report. It must not end a turn with a background command still running (wait for
+it or stop it, and report what was not run), and a hook/guard refusal is answered with another
+permitted tool or a report, never a disguised, split or encoded retry of the command.
+
 **Conductor addendum (`addendum`, every role).** A one-off instruction for THIS run ("use simulator B",
 "never bind port 8787") — MCP `addendum`, CLI `--addendum <text>` on `role run` and `eval`. The runner
 appends it after the brief (a defaulted brief too) under `CONDUCTOR ADDENDUM (this run only):`, so it
