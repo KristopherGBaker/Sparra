@@ -1410,6 +1410,24 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         continue;
       }
 
+      // ── Idle stop (rr-procs). The watchdog aborted a generator that produced no backend event for
+      // `build.idleTimeoutMinutes`: an INFRASTRUCTURE outcome (a hung tool, a wedged backend), not a
+      // generator fault and not a provider limit. Never auto-retried (a writer may have half-landed
+      // work), never evaluated, no failed round / pivot / limit wait: give the round back and stop
+      // the run resumably — `sparra build` picks the item up again once the cause is looked at.
+      if (gen.idleTimeout) {
+        st.round = Math.max(0, st.round - 1);
+        fresh = false;
+        await ctx.store.save();
+        warn(
+          `${item.id}: generator stopped after ${gen.idleTimeout.minutes} min with no backend activity` +
+            `${gen.idleTimeout.lastCommand ? ` (last command: ${gen.idleTimeout.lastCommand})` : ""} — an infrastructure stop, ` +
+            `not graded and not counted as a failed round. Re-run \`sparra build\` to resume.`
+        );
+        stopRun = true;
+        break;
+      }
+
       // ── Budget-death short-circuit (U1). The generator session died on OUR per-role USD budget
       // cap (`error_max_budget_usd`): the SDK enforces the cap only at turn boundaries, so a
       // high-effort turn can overshoot before it trips, killing the session mid-work with an
@@ -1488,6 +1506,19 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       if (el === "retry") {
         if (await checkCaps("evaluate")) break;
         continue;
+      }
+
+      // ── Idle stop for the judge (already retried once inside evaluateItem): its placeholder
+      // verdict is never consumed — no FAIL round, no score, no ledger record. Same resumable stop.
+      if (ev.idleTimeout) {
+        st.round = Math.max(0, st.round - 1);
+        await ctx.store.save();
+        warn(
+          `${item.id}: evaluator went idle twice (${ev.idleTimeout.minutes} min each) — an infrastructure stop, not a verdict. ` +
+            `Re-run \`sparra build\` to resume.`
+        );
+        stopRun = true;
+        break;
       }
 
       st.lastScore = ev.verdict.weightedTotal;

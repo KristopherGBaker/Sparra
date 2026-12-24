@@ -125,7 +125,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       authFailure: true, sessionCostUsd: true, sessionTokens: true, budgetExceeded: true,
       evidencePath: true, gatesObserved: true, evaluatorMode: true,
       reviewPath: true, generatorReportPath: true, reportPathSource: true, selfAgreementStripped: true,
-      verifyLint: true, contractAgreement: true,
+      verifyLint: true, contractAgreement: true, idleTimeout: true,
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
     };
     const full = baseResult({
@@ -186,6 +186,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       ...directWorkerFields, ...directEvaluatorFields, "verdict", "verdictPath", "traceDir",
       "resultText", "noProgress", "emptyCompletion", "filesChanged", "unitWorktree", "verifyGateWarning",
       "contractAgreement", // → contractAgreed / contractStatus / caveats (contract-evaluator only)
+      "idleTimeout", // carried as-is; an idle EVALUATOR drops resultText/traceDir (see the rr-procs test)
     ]);
     expect(Object.keys(resultFields).filter((key) => !accounted.has(key as keyof RoleRunResult))).toEqual([]);
   });

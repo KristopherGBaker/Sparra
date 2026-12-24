@@ -3,6 +3,7 @@ import type { Ctx } from "../context.ts";
 import type { WorkItem } from "./types.ts";
 import type { Deviation } from "./generate.ts";
 import { runSession, type RunSessionParams } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult } from "../sdk/session.ts";
 import { loadForbidRolePrompt } from "./holdout.ts";
 import { warn } from "../util/log.ts";
@@ -139,6 +140,7 @@ async function commitItemPaths(
       `Changed files (${changed.length}):\n${changed.map((f) => `- ${f}`).join("\n")}\n\nDIFF:\n${gi.workingDiff(workspaceDir, 12000, holdoutRel)}\n\nProduce the commit plan now.`;
     const res = await run({
       role: "committer",
+      idleTimeoutMs: idleTimeoutMs(ctx.config.build),
       systemPrompt: await loadForbidRolePrompt(ctx, "committer"),
       prompt: task,
       backend: role.backend,

@@ -212,6 +212,27 @@ Limits are tracked per **backend** (a plan window is account-wide across that pr
 
 Two stop conditions keep it sane (the loop must never run forever): each wait is bounded at 6h, and the whole run gives up after 20 wait cycles — stopping **cleanly** (phase stays `build`, the item is left mid-flight, nothing marked failed). State is checkpointed to disk *before* each sleep, so a process kill mid-wait loses nothing: re-run `sparra build` to resume. `sparra status` shows a paused build as *paused on a provider limit — resumes ~HH:MM* rather than looking hung.
 
+**Nothing a run starts outlives it.** Every harness verify run (probe, rerun gate, evidence,
+baseline, measure) is spawned as its own **process group**. A timeout ends the whole group (SIGTERM,
+a 2 s grace, SIGKILL) and the call returns promptly, even if a grandchild still holds the output
+pipe. Before this, a 2 s timeout on a `make test` whose recipe started a 14 s grandchild returned
+after 14 s. Members left behind by a normal exit are ended too. If Sparra itself gets
+SIGTERM/SIGINT/SIGHUP, every live group is ended and the scratch is still deleted. The agy and
+Claude CLIs run in their own groups the same way; Codex children cannot be reached (see
+[backends](backends.md#process-cleanup-what-each-backends-children-can-be-ended)).
+
+**Idle stop (`idleTimeout`).** Each autonomous session (generator, evaluator, reviewer, contract
+roles, decomposer, reconciler, committer, and their re-asks) runs under a watchdog:
+`build.idleTimeoutMinutes` (default 30, `0` off, floored at `verifyTimeoutSeconds + 60s`). It
+warns once at half the limit and aborts at the limit. An idle stop is an **infrastructure outcome**.
+It never consumes a round, never counts toward a pivot or a fail streak, never waits out a limit,
+and is never JSON re-asked:
+- a **generator** idle stop is not retried (a writer may have half-landed work) and the generation
+  is **never evaluated**. The round is given back and the run stops cleanly; re-run `sparra build`
+  to resume;
+- an **evaluator** idle stop is retried once inside `evaluateItem`. If it is idle again, the round
+  is given back the same way, with no forced-FAIL verdict and no verdict file.
+
 **Role-run signals (the interactive analogue).** A `run_role` / `sparra role run` result distinguishes every "stopped but not wrong" outcome so a conductor never mistakes them for a failed round: `limitHit` (provider limit — retry/fall back), `authFailure` (an expired/missing login — the chain stopped without falling back; fix the login per its `hint` and re-run), `hitMaxTurns` (turn cap — resume the session; if a writer's report or an **evaluator's verdict** was forfeited to the cap, the runner first auto-recovers it via a one-shot tightly-capped re-ask, `hitMaxTurns` staying set), `hitBudget` (**our own** `maxBudgetUsd` cap — resume via `sessionId`), `emptyCompletion` (a writer's report failed to emit **but its files DID change** — the work landed; resume or accept, never re-run), `filesChanged` (always populated for a writer; the count of files whose **content** changed vs. a pre-run snapshot — content-based, so an edit to a file already dirty at run start on a continuation round counts and is no longer a false signal; `>0` = work landed), and `noProgress` (clean run, no file's content changed — investigate the brief). See [role-runner](role-runner.md) for the full classification matrix.
 
 ## Interactive / human-in-the-loop (`sparra build --step`)

@@ -3,6 +3,7 @@ import type { Ctx } from "../context.ts";
 import { newRunId } from "../context.ts";
 import { loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { singleFileGuard, ensureAutoProbed } from "../sdk/guard.ts";
 import { banner, info, ok, warn } from "../util/log.ts";
@@ -35,6 +36,7 @@ export async function cmdOrient(
   const run = opts.runSessionFn ?? runSession;
   const res = await run({
     role: "orienter",
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,

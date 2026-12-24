@@ -1,5 +1,23 @@
+import { spawn } from "node:child_process";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import type { JsonSchemaOutputFormat, Options, PermissionMode, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  JsonSchemaOutputFormat,
+  Options,
+  PermissionMode,
+  SDKMessage,
+  SpawnedProcess,
+  SpawnOptions as SdkSpawnOptions,
+} from "@anthropic-ai/claude-agent-sdk";
+import {
+  endChildGroup,
+  endGroup,
+  groupAlive,
+  isRegisteredGroup,
+  signalGroup,
+  spawnGroup,
+  unregisterGroup,
+  type ProcGroupDeps,
+} from "../../util/procGroup.ts";
 import { color, detail } from "../../util/log.ts";
 import { extractJson } from "../../util/extract.ts";
 import { TraceWriter } from "../trace.ts";
@@ -109,10 +127,15 @@ class ClaudeBackend implements AgentBackend {
     // Console echo is suppressed when a front-end consumes events/text instead.
     const echo = req.echoActivity ?? !(req.onAssistantText || req.onEvent);
 
+    // The CLI runs as its own process-group leader so a session end / abort also ends the shells
+    // and builds it started (see `groupSpawnClaudeCode`).
+    const spawner = groupSpawnClaudeCode();
+    options.spawnClaudeCodeProcess = spawner.spawn;
+
     try {
       // Delegate the per-message consumption to the testable seam below; it tolerates the
       // SDK's trailing exit-throw once a terminal `result` has been observed (see consumeQuery).
-      await consumeQuery(query({ prompt: req.prompt, options }), { result, trace, req, echo });
+      await consumeQuery(withStderrTail(query({ prompt: req.prompt, options }), spawner.stderrTail), { result, trace, req, echo });
     } finally {
       skillPlugin?.cleanup();
     }
@@ -124,6 +147,97 @@ class ClaudeBackend implements AgentBackend {
     }
 
     return result;
+  }
+}
+
+/** How much of the CLI's stderr the group spawner keeps (the SDK's own local spawn keeps a tail too). */
+const STDERR_TAIL_CAP = 4_000;
+
+/**
+ * The Claude Code CLI spawned as a process-group leader, for `Options.spawnClaudeCodeProcess`.
+ *
+ * Why: the SDK's own local spawn ends only the CLI, so a `swift test` or `npm test` the model started
+ * outlived an aborted or idle-stopped session. Checked against the installed SDK (`sdk.d.ts`
+ * `SpawnedProcess`/`SpawnOptions`, and `ProcessTransport.spawnLocalProcess` in `sdk.mjs`):
+ *   - the default spawn is `spawn(command, args, {cwd, env, signal, stdio: pipe×3, windowsHide})`;
+ *     this one is the same plus `detached` (POSIX), via `src/util/procGroup.ts`;
+ *   - `options.signal` is the SDK's FORWARDED abort: it fires only after the graceful path (stdin
+ *     EOF, ~2 s grace) has run, so ending the group on it keeps the CLI's clean shutdown. It is not
+ *     handed to `spawn()` (that would kill the CLI alone);
+ *   - the SDK reads stderr only from its own local spawn and appends that tail to its exit errors
+ *     (`getProcessExitError`), which the auth classifier reads — so stderr is drained here, its tail
+ *     kept, and {@link withStderrTail} puts it back on a pre-result error.
+ * Exit (normal or not) ends any members the CLI left behind. `kill(sig)` from the SDK signals the
+ * whole group. Commands that start their own session (setsid) escape the group: see docs/backends.md.
+ */
+export function groupSpawnClaudeCode(deps: { spawnFn?: typeof spawn; group?: ProcGroupDeps & { graceMs?: number } } = {}): {
+  spawn: (o: SdkSpawnOptions) => SpawnedProcess;
+  stderrTail: () => string;
+} {
+  const group = deps.group ?? {};
+  let tail = "";
+  const spawnCli = (o: SdkSpawnOptions): SpawnedProcess => {
+    const child = spawnGroup(
+      deps.spawnFn ?? spawn,
+      o.command,
+      o.args,
+      { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
+      group
+    );
+    const pgid = isRegisteredGroup(child.pid) ? child.pid : undefined;
+    let groupKilled = false;
+    child.stderr?.on("data", (d: Buffer | string) => {
+      tail = (tail + String(d)).slice(-STDERR_TAIL_CAP);
+    });
+    child.stderr?.on("error", () => {});
+    const end = () => {
+      groupKilled = true;
+      endChildGroup(child, group);
+    };
+    if (o.signal?.aborted) end();
+    else o.signal?.addEventListener("abort", end, { once: true });
+    child.once("exit", () => {
+      o.signal?.removeEventListener("abort", end);
+      if (pgid === undefined) return;
+      if (groupAlive(pgid, group)) void endGroup(pgid, group);
+      else unregisterGroup(pgid);
+    });
+    return {
+      stdin: child.stdin!,
+      stdout: child.stdout!,
+      get killed() {
+        return child.killed || groupKilled;
+      },
+      get exitCode() {
+        return child.exitCode;
+      },
+      get signalCode() {
+        return child.signalCode;
+      },
+      kill(signal: NodeJS.Signals): boolean {
+        if (pgid !== undefined && signalGroup(pgid, signal, group)) {
+          groupKilled = true;
+          return true;
+        }
+        return child.kill(signal);
+      },
+      on: (event: "exit" | "error", listener: (...args: any[]) => void) => void child.on(event, listener),
+      once: (event: "exit" | "error", listener: (...args: any[]) => void) => void child.once(event, listener),
+      off: (event: "exit" | "error", listener: (...args: any[]) => void) => void child.off(event, listener),
+    } as SpawnedProcess;
+  };
+  return { spawn: spawnCli, stderrTail: () => tail };
+}
+
+/** Pass the SDK stream through; a throw that carries no stderr tail gets the captured one appended,
+ *  matching the message the SDK's own local spawn would have produced. */
+export async function* withStderrTail(stream: AsyncIterable<SDKMessage>, tail: () => string): AsyncGenerator<SDKMessage> {
+  try {
+    yield* stream;
+  } catch (err) {
+    const t = tail().trim();
+    if (t && err instanceof Error && !err.message.includes(t)) err.message = `${err.message}\n${t}`;
+    throw err;
   }
 }
 

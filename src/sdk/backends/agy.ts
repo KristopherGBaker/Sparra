@@ -5,6 +5,15 @@ import { extractJson } from "../../util/extract.ts";
 import { inlineSkillsBlock } from "../skills.ts";
 import { TraceWriter } from "../trace.ts";
 import {
+  endChildGroup,
+  endGroup,
+  groupAlive,
+  isRegisteredGroup,
+  spawnGroup,
+  unregisterGroup,
+  type ProcGroupDeps,
+} from "../../util/procGroup.ts";
+import {
   registerBackend,
   type AgentBackend,
   type AgentRequest,
@@ -55,9 +64,12 @@ export class AgyBackend implements AgentBackend {
   };
 
   private readonly spawnFn: AgySpawnFn;
+  private readonly group: ProcGroupDeps & { graceMs?: number };
 
-  constructor(spawnFn: AgySpawnFn = spawn) {
+  /** `group` carries the process-group seams (`kill`, platform, grace) for tests. */
+  constructor(spawnFn: AgySpawnFn = spawn, group: ProcGroupDeps & { graceMs?: number } = {}) {
     this.spawnFn = spawnFn;
+    this.group = group;
   }
 
   async runTask(req: AgentRequest): Promise<AgentResult> {
@@ -95,22 +107,32 @@ export class AgyBackend implements AgentBackend {
     let stderrBuf = "";
 
     try {
-      const child = this.spawnFn("agy", args, {
-        cwd: req.cwd,
-        env: req.env ?? process.env,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+      // agy runs as its own process-group leader, so an abort (caller, idle watchdog) or a session
+      // end also reaches the shells and test runs it started, not just the CLI.
+      const group = this.group;
+      const child = spawnGroup(
+        this.spawnFn as typeof spawn,
+        "agy",
+        args,
+        { cwd: req.cwd, env: req.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] },
+        group
+      );
 
       let aborted = false;
       const onAbort = () => {
         aborted = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        endChildGroup(child, group);
       };
       req.abortController?.signal.addEventListener("abort", onAbort, { once: true });
+      child.once("exit", () => {
+        // A normal end with members left (a backgrounded server, a stray test run): end them too,
+        // which also releases the stdout pipe they would otherwise hold open.
+        const pgid = child.pid;
+        if (!aborted && typeof pgid === "number" && isRegisteredGroup(pgid)) {
+          if (groupAlive(pgid, group)) void endGroup(pgid, group);
+          else unregisterGroup(pgid);
+        }
+      });
 
       child.stderr?.on("data", (chunk: Buffer | string) => {
         if (stderrBuf.length < STDERR_CAP) {

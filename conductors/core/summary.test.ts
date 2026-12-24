@@ -144,3 +144,14 @@ describe("toParentSummary — evaluatorMode", () => {
     expect(Object.keys(toParentSummary(fullEnvelope()))).not.toContain("gatesObserved");
   });
 });
+
+describe("toParentSummary — idleTimeout (rr-procs)", () => {
+  it("is parent-safe and survives the summary unchanged; absent when the envelope lacks it", () => {
+    expect(PARENT_SAFE_FIELDS).toContain("idleTimeout");
+    const idleTimeout = { minutes: 30, lastActivity: "Bash: swift test", lastCommand: "swift test" };
+    const env = { roleKind: "generator", ok: false, errors: [], tokens: 0, costUsd: 0, idleTimeout } as unknown as RunRolePayload;
+    expect(toParentSummary(env).idleTimeout).toEqual(idleTimeout);
+    const none = { roleKind: "generator", ok: true, errors: [], tokens: 0, costUsd: 0 } as unknown as RunRolePayload;
+    expect(toParentSummary(none)).not.toHaveProperty("idleTimeout");
+  });
+});

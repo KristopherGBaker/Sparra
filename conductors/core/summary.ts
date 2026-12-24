@@ -52,6 +52,7 @@ export const PARENT_SAFE_FIELDS = [
   "fallbackFrom",
   "limitHit",
   "authFailure",
+  "idleTimeout",
   "hitBudget",
   "budgetExceeded",
   "endReason",

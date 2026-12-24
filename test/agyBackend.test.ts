@@ -24,6 +24,7 @@ import {
   markEmptyCompletion,
   totalTokens,
 } from "../src/sdk/backends/agy.ts";
+import { resetGroupsForTests } from "../src/util/procGroup.ts";
 
 const tempDirs: string[] = [];
 
@@ -61,17 +62,24 @@ interface FakeProcOpts {
   exitCode?: number | null;
   spawnError?: NodeJS.ErrnoException;
   holdOpen?: boolean;
+  pid?: number;
 }
 
 function makeFakeSpawn(opts: FakeProcOpts) {
   const calls: Array<{ cmd: string; args: readonly string[]; options: SpawnOptions; stdinText: string }> = [];
   let killed = false;
+  const closers: Array<() => void> = [];
 
   const spawnFn = (cmd: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const ev = new EventEmitter();
+    closers.push(() => {
+      stdout.end();
+      stderr.end();
+      queueMicrotask(() => ev.emit("close", null, "SIGTERM"));
+    });
 
     const record = { cmd, args, options, stdinText: "" };
     calls.push(record);
@@ -80,6 +88,7 @@ function makeFakeSpawn(opts: FakeProcOpts) {
     });
 
     const proc = Object.assign(ev, {
+      pid: opts.pid,
       stdin,
       stdout,
       stderr,
@@ -106,14 +115,17 @@ function makeFakeSpawn(opts: FakeProcOpts) {
       if (!opts.holdOpen) {
         stdout.end();
         stderr.end();
-        queueMicrotask(() => ev.emit("close", opts.exitCode ?? 0, null));
+        queueMicrotask(() => {
+          ev.emit("exit", opts.exitCode ?? 0, null);
+          ev.emit("close", opts.exitCode ?? 0, null);
+        });
       }
     });
 
     return proc;
   };
 
-  return { spawnFn, calls, wasKilled: () => killed };
+  return { spawnFn, calls, wasKilled: () => killed, closeNow: () => closers.at(-1)?.() };
 }
 
 describe("agy AgentBackend — registration, capabilities, args & settings", () => {
@@ -371,5 +383,54 @@ describe("agy AgentBackend — streaming runTask, structured output, errors & li
     expect(fake.wasKilled()).toBe(true);
     expect(res.ok).toBe(false);
     expect(res.subtype).toBe("aborted");
+  });
+});
+
+describe("agy AgentBackend — process group cleanup (rr-procs)", () => {
+  afterEach(() => resetGroupsForTests());
+
+  it("spawns agy detached and an abort signals the whole group (-pid), not just the child", async () => {
+    const fake = makeFakeSpawn({ holdOpen: true, pid: 880_001 });
+    const kills: Array<[number, NodeJS.Signals | 0]> = [];
+    const kill = (pid: number, sig: NodeJS.Signals | 0) => {
+      kills.push([pid, sig]);
+      if (sig === "SIGTERM") fake.closeNow(); // the group died: the CLI's pipes close
+    };
+    const ac = new AbortController();
+    const p = new AgyBackend(fake.spawnFn, { kill, platform: "darwin", graceMs: 50 }).runTask(baseReq({ abortController: ac }));
+    setTimeout(() => ac.abort(), 15);
+    const res = await p;
+    expect(fake.calls[0]!.options).toMatchObject({ detached: true });
+    expect(kills[0]).toEqual([-880_001, "SIGTERM"]);
+    expect(res.ok).toBe(false);
+    expect(res.subtype).toBe("aborted");
+    expect(res.errors).toContain("agy session aborted");
+  });
+
+  it("after a NORMAL agy exit, a group with members left is ended too", async () => {
+    const fake = makeFakeSpawn({ pid: 880_002, stdoutLines: [JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "done" } })] });
+    const kills: Array<[number, NodeJS.Signals | 0]> = [];
+    const kill = (pid: number, sig: NodeJS.Signals | 0) => {
+      kills.push([pid, sig]); // never throws: a member survives
+    };
+    const res = await new AgyBackend(fake.spawnFn, { kill, platform: "darwin", graceMs: 50 }).runTask(baseReq());
+    expect(res.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 200));
+    const sigs = kills.filter((k) => k[1] !== 0);
+    expect(sigs).toEqual([
+      [-880_002, "SIGTERM"],
+      [-880_002, "SIGKILL"],
+    ]);
+  });
+
+  it("a normal exit whose group is already empty signals nothing beyond the liveness probe", async () => {
+    const fake = makeFakeSpawn({ pid: 880_003, stdoutLines: [JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "done" } })] });
+    const kills: Array<[number, NodeJS.Signals | 0]> = [];
+    const kill = (pid: number, sig: NodeJS.Signals | 0) => {
+      kills.push([pid, sig]);
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    };
+    await new AgyBackend(fake.spawnFn, { kill, platform: "darwin" }).runTask(baseReq());
+    expect(kills).toEqual([[-880_003, 0]]);
   });
 });

@@ -6525,3 +6525,120 @@ describe("runRole — resumeHint on a limit-stopped run (rr-report)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+// ── rr-procs: idle watchdog outcomes through the role runner ─────────────────────────────────────
+
+describe("runRole — idleTimeout is an infrastructure outcome (rr-procs)", () => {
+  const IDLE = { minutes: 31, lastActivity: "Bash: swift test", lastCommand: "swift test" };
+  const idleShape: Partial<RunResult> = { ok: false, subtype: "idle_timeout", idleTimeout: IDLE, errors: ["idle timeout"] };
+  const verdictFiles = (ctx: Ctx) => (fs.existsSync(ctx.paths.verdicts) ? fs.readdirSync(ctx.paths.verdicts) : []);
+
+  it("threads the shared idleTimeoutMs (config-derived, floored) into every session call", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.build.idleTimeoutMinutes = 30;
+    ctx.config.build.verifyTimeoutSeconds = 3600;
+    const rec = recorder();
+    await runRole({ ctx, roleKind: "reviewer", brief: "review", runSessionFn: rec.fn });
+    expect(rec.calls[0]!.idleTimeoutMs).toBe(3_660_000);
+    ctx.config.build.idleTimeoutMinutes = 0;
+    await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn });
+    expect(rec.calls[1]!.idleTimeoutMs).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const roleKind of ["evaluator", "reviewer", "contract-evaluator"] as const) {
+    it(`${roleKind}: idle twice → exactly one retry, idleTimeout, no verdict/verdict file, no limit`, async () => {
+      const { ctx, dir } = await makeCtx();
+      const before = verdictFiles(ctx);
+      const s = seqSession([idleShape, idleShape]);
+      const r = await runRole({ ctx, roleKind, brief: "grade", runSessionFn: s.fn });
+      expect(s.calls).toHaveLength(2);
+      expect(r.ok).toBe(false);
+      expect(r.idleTimeout).toEqual(IDLE);
+      expect(r.verdict).toBeUndefined();
+      expect(r.verdictPath).toBeUndefined();
+      expect(verdictFiles(ctx)).toEqual(before);
+      expect(r.limitHit).toBeUndefined();
+      expect(r.authFailure).toBeUndefined();
+      expect(r.noProgress).toBeUndefined();
+      const payload = buildRunRolePayload(r, 75);
+      expect(payload.idleTimeout).toEqual(IDLE);
+      expect(payload).not.toHaveProperty("verdict");
+      expect(toParentSummary(payload).idleTimeout).toEqual(IDLE);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  for (const roleKind of ["evaluator", "reviewer"] as const) {
+    it(`${roleKind}: idle then a completed reply → the retry's reply is used, no idleTimeout`, async () => {
+      const { ctx, dir } = await makeCtx();
+      const done: Partial<RunResult> = { ok: true, subtype: "success", resultText: roleKind === "evaluator" ? EVAL_JSON : "findings: none" };
+      const s = seqSession([idleShape, done]);
+      const r = await runRole({ ctx, roleKind, brief: "grade", runSessionFn: s.fn });
+      expect(s.calls).toHaveLength(2);
+      expect(r.idleTimeout).toBeUndefined();
+      if (roleKind === "evaluator") {
+        expect(r.verdict?.verdict).toBe("pass"); // the same verdict parse as a normal run
+        expect(r.verdictPath).toBeTruthy();
+      } else expect(r.resultText).toContain("findings");
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+
+  it("generator: idle → exactly 1 session call, idleTimeout, no limitHit / noProgress", async () => {
+    const { ctx, dir } = await makeCtx();
+    const s = seqSession([idleShape, { ok: true, subtype: "success", resultText: "done" }]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: s.fn });
+    expect(s.calls).toHaveLength(1);
+    expect(r.idleTimeout).toEqual(IDLE);
+    expect(r.limitHit).toBeUndefined();
+    expect(r.noProgress).toBeUndefined();
+    expect(r.emptyCompletion).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("MCP payload and --json carry the same idleTimeout (one builder); it survives toParentSummary", async () => {
+    const { ctx, dir } = await makeCtx();
+    const s = seqSession([idleShape]);
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build", runSessionFn: s.fn });
+    const mcp = buildRunRolePayload(r, ctx.config.rubric.passThreshold);
+    let stdout = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await cmdRoleRun(ctx, { kind: "generator", json: true, "brief-text": "build" }, (req) => runRole({ ...req, runSessionFn: seqSession([idleShape]).fn }), async () => {});
+    } finally {
+      spy.mockRestore();
+    }
+    const json = JSON.parse(stdout.trim().split("\n").pop()!);
+    expect(json.idleTimeout).toEqual(mcp.idleTimeout);
+    expect(json.idleTimeout).toEqual(IDLE);
+    expect(json).not.toHaveProperty("limitHit");
+    expect(json).not.toHaveProperty("noProgress");
+    expect(toParentSummary(mcp).idleTimeout).toEqual(IDLE);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evaluator: a holdout line in the last command is redacted from idleTimeout; strings are bounded; no resultText/traceDir on the payload", async () => {
+    const { ctx, dir } = await makeCtx();
+    const long = `${"y".repeat(150)} ${HOLDOUT_LINE} ${"z".repeat(3_000)}`; // the holdout line straddles the 200-char cut
+    const shape: Partial<RunResult> = {
+      ...idleShape,
+      resultText: `partial: ${HOLDOUT_LINE}`,
+      idleTimeout: { minutes: 31, lastActivity: `Bash: ${long}`, lastCommand: long },
+    };
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: seqSession([shape]).fn });
+    const flat = JSON.stringify(r.idleTimeout);
+    expect(flat).not.toContain(HOLDOUT_LINE);
+    expect(flat).not.toContain(HOLDOUT_LINE.slice(0, 40));
+    expect(r.idleTimeout!.lastCommand!.length).toBeLessThanOrEqual(200);
+    expect(r.idleTimeout!.lastActivity!.length).toBeLessThanOrEqual(200);
+    const payload = buildRunRolePayload(r, 75);
+    expect(JSON.stringify(payload)).not.toContain(HOLDOUT_LINE);
+    expect(payload.resultText ?? "").toBe("");
+    expect(payload.traceDir).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

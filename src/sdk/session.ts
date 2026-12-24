@@ -4,7 +4,9 @@ import { getBackend } from "./backend.ts";
 import "./backends/claude.ts"; // side-effect: registers the "claude" backend
 import "./backends/codex.ts"; // side-effect: registers the "codex" backend (SDK loaded lazily)
 import "./backends/agy.ts"; // side-effect: registers the "agy" backend (Antigravity CLI subprocess)
-import type { AgentRequest, AgentResult, SessionEvent } from "./backend.ts";
+import type { AgentRequest, AgentResult, IdleTimeout, SessionEvent } from "./backend.ts";
+import { boundIdleTimeout, IDLE_RAW_LEN } from "./backend.ts";
+import { warn } from "../util/log.ts";
 import { ensureScratch, isOwnedScratch, releaseScratch, SCRATCH_DIR_ENV, SCRATCH_SUBDIRS } from "../util/scratch.ts";
 import { makeGuardHook, mergeHooks } from "./hooks.ts";
 import { allowScratchRm } from "./scoping.ts";
@@ -130,16 +132,132 @@ export async function runSession(p: AgentRequest): Promise<AgentResult> {
   // a parent Sparra (a role running Sparra's own tests), which belongs to that parent's session.
   if (!isOwnedScratch(scratch)) {
     const req = withSessionRecording(p);
-    return getBackend(req.backend).runTask(req);
+    return runWithIdleWatchdog(req, runOnBackend);
   }
   ensureScratch(scratch); // a retry reusing the same env gets its folder back
   try {
     const req = withSessionRecording(withScratchCleanupAllow(p, scratch));
-    return await getBackend(req.backend).runTask(req);
+    return await runWithIdleWatchdog(req, runOnBackend);
   } finally {
     // Success, failure, limit, cancel or throw: the scratch (its TMPDIR, clang cache, and any
     // isolated verify copies a role made under $TMPDIR) goes with the session.
     releaseScratch(scratch);
+  }
+}
+
+const runOnBackend = (req: AgentRequest): Promise<AgentResult> => getBackend(req.backend).runTask(req);
+
+/** After the watchdog aborts, how long the backend gets to wind down before `runSession` returns
+ *  without it. A backend whose CLI was killed can still hang on a pipe a surviving grandchild holds
+ *  (the Codex SDK reads its child's stdout to EOF), so the idle stop must not depend on it. */
+export const IDLE_ABORT_GRACE_MS = 30_000;
+
+/** A tool event that is a shell command (Claude `Bash`, Codex `command_execution`, agy `run_command`). */
+function isCommandTool(name: string): boolean {
+  return /bash|shell|command|exec/i.test(name);
+}
+
+const clip = (s: string): string => s.slice(0, IDLE_RAW_LEN);
+/** The log lines quote at most an envelope's worth of the last activity. */
+const short = (s: string | undefined): string => (s ? boundIdleTimeout({ minutes: 0, lastActivity: s }).lastActivity! : "none");
+
+/**
+ * The run-level idle watchdog. Why: a Codex evaluator logged nothing for 37 minutes at 0% CPU until
+ * stopped by hand. Every backend event (through the `onEvent` wrap — the one stream every backend
+ * already emits) re-arms two timers: at half the limit ONE warning line naming the role, the minutes
+ * and the last activity; at the limit the session is aborted through a LINKED controller handed to
+ * the backend (a caller-supplied `abortController` still aborts it, and only that path behaves as it
+ * did before). The result is then `ok: false` with `idleTimeout` and no `limitHit`/`emptyCompletion`
+ * — the abort can look like an empty or failed session to a backend's own classifier, but it is an
+ * infrastructure stop, not a provider limit. A backend that THROWS on the abort, or does not settle
+ * within {@link IDLE_ABORT_GRACE_MS}, still yields that result. Every timer is cleared on every exit.
+ * Disabled when `req.idleTimeoutMs` is 0/absent.
+ */
+export async function runWithIdleWatchdog(
+  req: AgentRequest,
+  run: (r: AgentRequest) => Promise<AgentResult>
+): Promise<AgentResult> {
+  const limitMs = req.idleTimeoutMs ?? 0;
+  if (!(limitMs > 0)) return run(req);
+  const minutes = Math.round((limitMs / 60_000) * 100) / 100;
+  const ac = new AbortController();
+  const outer = req.abortController;
+  const onOuter = () => ac.abort(outer?.signal.reason);
+  if (outer?.signal.aborted) ac.abort(outer.signal.reason);
+  else outer?.signal.addEventListener("abort", onOuter, { once: true });
+
+  let lastActivity: string | undefined;
+  let lastCommand: string | undefined;
+  let sessionId = "";
+  let fired = false;
+  let warnTimer: ReturnType<typeof setTimeout> | undefined;
+  let fireTimer: ReturnType<typeof setTimeout> | undefined;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let giveUp: (() => void) | undefined;
+  const disarm = () => {
+    clearTimeout(warnTimer);
+    clearTimeout(fireTimer);
+  };
+  const arm = () => {
+    disarm();
+    if (fired) return;
+    warnTimer = setTimeout(() => {
+      const half = Math.round((limitMs / 2 / 60_000) * 100) / 100;
+      warn(`${req.role}: no backend activity for ${half} min (idle limit ${minutes} min); last: ${short(lastActivity)}`);
+    }, limitMs / 2);
+    fireTimer = setTimeout(() => {
+      fired = true;
+      disarm();
+      warn(`${req.role}: idle for ${minutes} min — stopping the session (last: ${short(lastActivity)})`);
+      ac.abort(new Error(`idle timeout after ${minutes} min`));
+      graceTimer = setTimeout(() => giveUp?.(), IDLE_ABORT_GRACE_MS);
+    }, limitMs);
+  };
+  const inner = req.onEvent;
+  const onEvent = (e: SessionEvent) => {
+    if (e.kind === "init") {
+      sessionId = e.sessionId;
+      lastActivity ??= "session started";
+    } else if (e.kind === "tool") {
+      lastActivity = clip(`${e.name}: ${e.summary}`);
+      if (isCommandTool(e.name)) lastCommand = clip(e.summary);
+    }
+    arm();
+    inner?.(e);
+  };
+  // Adding an onEvent would flip the backends' echo default; pin what the caller's request decided.
+  const echoActivity = req.echoActivity ?? !(req.onAssistantText || req.onEvent);
+
+  type Outcome = { kind: "result"; r: AgentResult } | { kind: "threw"; e: unknown } | { kind: "gaveUp" };
+  try {
+    const pending = run({ ...req, abortController: ac, onEvent, echoActivity });
+    arm();
+    const outcome = await new Promise<Outcome>((resolve) => {
+      giveUp = () => resolve({ kind: "gaveUp" });
+      pending.then(
+        (r) => resolve({ kind: "result", r }),
+        (e) => resolve({ kind: "threw", e })
+      );
+    });
+    if (!fired) {
+      if (outcome.kind === "threw") throw outcome.e;
+      if (outcome.kind === "result") return outcome.r;
+    }
+    // Finished cleanly in the same instant the limit hit: the work is real, keep it.
+    if (outcome.kind === "result" && outcome.r.ok) return outcome.r;
+    const idleTimeout: IdleTimeout = { minutes, ...(lastActivity ? { lastActivity } : {}), ...(lastCommand ? { lastCommand } : {}) };
+    // The last activity rides on `idleTimeout` only (where callers bound + redact it), never in errors.
+    const msg = `idle timeout: no backend activity for ${minutes} min — session stopped (infrastructure, not a verdict)`;
+    const base: AgentResult =
+      outcome.kind === "result"
+        ? outcome.r
+        : { ok: false, subtype: "", resultText: "", sessionId, costUsd: 0, tokens: 0, numTurns: 0, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+    const { limitHit: _limit, emptyCompletion: _empty, ...rest } = base;
+    return { ...rest, ok: false, subtype: "idle_timeout", sessionId: base.sessionId || sessionId, errors: [...base.errors, msg], idleTimeout };
+  } finally {
+    disarm();
+    clearTimeout(graceTimer);
+    outer?.signal.removeEventListener("abort", onOuter);
   }
 }
 

@@ -1,10 +1,10 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import { normalizeMemoryConfig, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism, type RoleConfig } from "../config.ts";
+import { idleTimeoutMs, normalizeMemoryConfig, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism, type RoleConfig } from "../config.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import { authRemediationHint, PERMISSION_DENIED_INPUT_LEN, type LimitHit, type PermissionDenied } from "../sdk/backend.ts";
+import { authRemediationHint, boundIdleTimeout, PERMISSION_DENIED_INPUT_LEN, type IdleTimeout, type LimitHit, type PermissionDenied } from "../sdk/backend.ts";
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
@@ -734,6 +734,12 @@ export interface RoleRunResult {
    *  as "investigate the brief/permissions", NOT a behavioral FAIL to feed back to the generator.
    *  Never set when `limitHit` is (a limited run legitimately did nothing). */
   noProgress?: boolean;
+  /** Set when the idle watchdog stopped the session: no backend event for `minutes` (see
+   *  `build.idleTimeoutMinutes`). An INFRASTRUCTURE outcome — never a verdict (no `verdict`, no
+   *  verdict file), never a limit (`limitHit`/`authFailure`), never a writer fault (`noProgress`).
+   *  A read-only role was already retried once; a writer never is. Strings are bounded, and
+   *  holdout-redacted for a judge. */
+  idleTimeout?: IdleTimeout;
   /**
    * Set when the guard REFUSED one or more of the role's read attempts (`Read`/`Glob`/`Grep`), so
    * the artifact it produced was built without an input it went looking for. A denied role does not
@@ -2396,6 +2402,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Per-call override (nullish-coalesce so a supplied `0` = unlimited survives); else the per-item cap.
     maxBudgetUsd: req.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem,
     traceDir,
+    // Run-level idle stop (`build.idleTimeoutMinutes`, floored above the verify timeout).
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
   };
 
   // Auto-fallback on a provider limit (or an empty completion classified as one) — mirror the
@@ -2530,21 +2538,30 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           ? contractEvaluatorVerifyNoteText(ctx.config.build.verifyCommands)
           : "")
       : task;
-    res = await run({
-      ...commonReq,
-      prompt: attemptTask,
-      systemPrompt: attemptSystem,
-      ...(exerciser && attemptInProcessMcp && attemptMode?.effective !== "inspect"
-        ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers }
-        : {}),
-      backend: attempt.backend,
-      model: attempt.model,
-      effort: attempt.effort,
-      baseUrl: attempt.baseUrl,
-      apiKey: attempt.apiKey,
-      resume: resumeFor(be),
-      traceSeq: (req.traceSeq ?? 1) + i,
-    });
+    const runAttempt = (seqOffset: number) =>
+      run({
+        ...commonReq,
+        prompt: attemptTask,
+        systemPrompt: attemptSystem,
+        ...(exerciser && attemptInProcessMcp && attemptMode?.effective !== "inspect"
+          ? { allowedTools: exerciser.allowedTools, mcpServers: exerciser.mcpServers }
+          : {}),
+        backend: attempt.backend,
+        model: attempt.model,
+        effort: attempt.effort,
+        baseUrl: attempt.baseUrl,
+        apiKey: attempt.apiKey,
+        resume: resumeFor(be),
+        traceSeq: (req.traceSeq ?? 1) + i + seqOffset,
+      });
+    res = await runAttempt(0);
+    // An idle stop is infrastructure, not the role's answer. A READ-ONLY role is safe to re-run once
+    // (it changed nothing); a writer never is (it may have half-landed work a re-run would clobber).
+    if (res.idleTimeout && !isWriter) {
+      warn(`role-run-${roleKind}: ${be}/${attempt.model} went idle for ${res.idleTimeout.minutes} min — retrying once (read-only role).`);
+      res = await runAttempt(chain.length);
+    }
+    if (res.idleTimeout) break; // infrastructure stop: no fallback, surfaced as `idleTimeout` below
     if (!res.limitHit) break; // a real (non-limit) result — done, even if it's a failure
     // An expired/missing login doesn't fix itself, and running the next model in the chain (often
     // another family) would hide it behind a different `backend`/`model` in the result. STOP and
@@ -2722,6 +2739,21 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
     warn(msg);
     return result; // NO verdict — the conductor distinguishes infra from a real artifact failure.
+  }
+
+  // Infra ≠ verdict, same short-circuit: the idle watchdog stopped the session (after one retry for
+  // a read-only role). No classification flag, no re-ask, no verdict parse, no verdict file.
+  if (res.idleTimeout) {
+    result.ok = false;
+    if (holdoutText) result.resultText = redactHoldout(result.resultText, holdoutText); // a judge's partial reply
+    result.idleTimeout = boundIdleTimeout(res.idleTimeout, holdoutText ? (s) => redactHoldout(s, holdoutText) : undefined);
+    const msg =
+      `role-run-${roleKind}: stopped after ${res.idleTimeout.minutes} min with no backend activity` +
+      `${isWriter ? "" : " (retried once)"} — an INFRASTRUCTURE stop, NOT a verdict or a limit. ` +
+      `Check what the role was running (idleTimeout.lastCommand), then re-run${isWriter ? " or resume the session" : ""}.`;
+    if (!result.errors.includes(msg)) result.errors = [...result.errors, msg];
+    warn(msg);
+    return result;
   }
 
   // Classification — a strict top-down matrix, FIRST match wins; at most ONE of the flags

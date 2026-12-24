@@ -250,3 +250,123 @@ describe("Claude backend — several result messages in one session (rr-report)"
   });
 });
 
+const { groupSpawnClaudeCode, withStderrTail } = await import("../src/sdk/backends/claude.ts");
+const { resetGroupsForTests } = await import("../src/util/procGroup.ts");
+const { PassThrough } = await import("node:stream");
+const { EventEmitter } = await import("node:events");
+
+describe("Claude backend — the CLI runs in its own process group (rr-procs)", () => {
+
+  function fakeCli(pid: number) {
+    const calls: any[][] = [];
+    const children: any[] = [];
+    const spawnFn = vi.fn((...args: any[]) => {
+      calls.push(args);
+      const child = Object.assign(new EventEmitter(), {
+        pid,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null,
+        kill: vi.fn(() => true),
+      });
+      children.push(child);
+      return child;
+    });
+    return { spawnFn: spawnFn as any, calls, children };
+  }
+
+  it("runTask hands the SDK a spawnClaudeCodeProcess and still passes the caller's abortController", async () => {
+    sdk.results = [{ subtype: "success", result: "done" }];
+    const ac = new AbortController();
+    await claudeBackend.runTask(baseReq({ abortController: ac }));
+    expect(typeof sdk.calls[0].spawnClaudeCodeProcess).toBe("function");
+    expect(sdk.calls[0].abortController).toBe(ac);
+  });
+
+  it("spawns detached, returns a SpawnedProcess, and its kill() signals the whole group", () => {
+    resetGroupsForTests();
+    const kill = vi.fn();
+    const cli = fakeCli(660_001);
+    const { spawn } = groupSpawnClaudeCode({ spawnFn: cli.spawnFn, group: { kill, platform: "darwin" } });
+    const ac = new AbortController();
+    const p = spawn({ command: "claude", args: ["--x"], cwd: "/ws", env: { A: "1" }, signal: ac.signal });
+    expect(cli.calls[0]![0]).toBe("claude");
+    expect(cli.calls[0]![1]).toEqual(["--x"]);
+    expect(cli.calls[0]![2]).toMatchObject({ detached: true, cwd: "/ws", env: { A: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+    expect(cli.calls[0]![2]).not.toHaveProperty("signal"); // the CLI alone is never the abort target
+    expect(p.stdin).toBe(cli.children[0].stdin);
+    expect(p.stdout).toBe(cli.children[0].stdout);
+    expect(p.killed).toBe(false);
+    expect(p.exitCode).toBeNull();
+    for (const m of ["kill", "on", "once", "off"] as const) expect(typeof p[m]).toBe("function");
+    expect(p.kill("SIGTERM")).toBe(true);
+    expect(kill).toHaveBeenCalledWith(-660_001, "SIGTERM");
+    expect(cli.children[0].kill).not.toHaveBeenCalled();
+    expect(p.killed).toBe(true);
+    const onExit = vi.fn();
+    p.once("exit", onExit);
+    cli.children[0].emit("exit", 0, null);
+    expect(onExit).toHaveBeenCalledWith(0, null);
+  });
+
+  it("the SDK's forwarded abort ends the group: SIGTERM to -pgid, then SIGKILL after the grace", async () => {
+    resetGroupsForTests();
+    vi.useFakeTimers();
+    try {
+      const kill = vi.fn();
+      const cli = fakeCli(660_002);
+      const { spawn } = groupSpawnClaudeCode({ spawnFn: cli.spawnFn, group: { kill, platform: "darwin", graceMs: 1_000 } });
+      const ac = new AbortController();
+      spawn({ command: "claude", args: [], env: {}, signal: ac.signal });
+      ac.abort();
+      expect(kill).toHaveBeenCalledWith(-660_002, "SIGTERM");
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(kill).toHaveBeenCalledWith(-660_002, "SIGKILL");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("on CLI exit, members it left behind are ended; an empty group is only probed", async () => {
+    resetGroupsForTests();
+    const kill = vi.fn();
+    const cli = fakeCli(660_003);
+    const { spawn } = groupSpawnClaudeCode({ spawnFn: cli.spawnFn, group: { kill, platform: "darwin", graceMs: 30 } });
+    spawn({ command: "claude", args: [], env: {}, signal: new AbortController().signal });
+    cli.children[0].emit("exit", 0, null);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(kill.mock.calls.filter((c) => c[1] !== 0)).toEqual([
+      [-660_003, "SIGTERM"],
+      [-660_003, "SIGKILL"],
+    ]);
+
+    resetGroupsForTests();
+    const gone = vi.fn((_p: number, _s: unknown) => {
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    const cli2 = fakeCli(660_004);
+    groupSpawnClaudeCode({ spawnFn: cli2.spawnFn, group: { kill: gone, platform: "darwin" } }).spawn({ command: "c", args: [], env: {}, signal: new AbortController().signal });
+    cli2.children[0].emit("exit", 0, null);
+    expect(gone.mock.calls).toEqual([[-660_004, 0]]);
+  });
+
+  it("the CLI's stderr tail is kept and put back on a pre-result throw (the auth classifier reads it)", async () => {
+    resetGroupsForTests();
+    const cli = fakeCli(660_005);
+    const spawner = groupSpawnClaudeCode({ spawnFn: cli.spawnFn, group: { kill: vi.fn(), platform: "darwin" } });
+    spawner.spawn({ command: "c", args: [], env: {}, signal: new AbortController().signal });
+    cli.children[0].stderr.write("Invalid API key · Please run /login\n");
+    await new Promise((r) => setImmediate(r));
+    expect(spawner.stderrTail()).toContain("Please run /login");
+    const failing = (async function* () {
+      throw new Error("Claude Code process exited with code 1");
+    })();
+    await expect(async () => {
+      for await (const _ of withStderrTail(failing as never, spawner.stderrTail)) void _;
+    }).rejects.toThrow(/exited with code 1\nInvalid API key/);
+  });
+});
+

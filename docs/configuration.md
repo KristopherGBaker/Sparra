@@ -168,6 +168,16 @@ build:
                               #   verify run: probe, rerun gate (+ load pass), evidence, baseline, measure.
                               #   A killed run is reported as "timed out after Ns", never a failing exit.
                               #   Single knob: verifyCommands stays a string[] of allowlist prefixes.
+                              #   Each run is its own process group: a timeout ends the whole group
+                              #   (SIGTERM, 2 s grace, SIGKILL), as do leftovers of a normal exit.
+  idleTimeoutMinutes: 30      # run-level idle limit (non-negative integer, default 30; 0 disables):
+                              #   an autonomous role session with NO backend event (init/text/tool/
+                              #   result) for this long is aborted → `ok: false` + `idleTimeout`
+                              #   {minutes, lastActivity?, lastCommand?}. One warning line at half the
+                              #   limit. Floored at verifyTimeoutSeconds + 60s (a running verify is
+                              #   legitimately silent). Infrastructure, never a verdict / limit /
+                              #   writer fault; read-only roles retry once, writers never. Interactive
+                              #   planning is not watched. Not command-bearing (no trust re-prompt).
   flakinessLoadRerun: false   # the rerun gate (always on) re-runs a PASSING round's contract verify
                               #   commands twice; ANY non-ok result demotes the pass (FLAKY /
                               #   failing-as-shipped / UNSAFE). Off by default. When on, the gate ADDS

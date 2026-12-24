@@ -32,6 +32,7 @@ sameModelGrade: boolean?
 fallbackFrom: object?
 limitHit: object?
 authFailure: object? # { backend, model?, hint } — expired/missing login; the chain did NOT fall back
+idleTimeout: object? # { minutes, lastActivity?, lastCommand? } — idle watchdog stop (build.idleTimeoutMinutes): INFRASTRUCTURE, never a verdict/limit/writer fault; read-only roles already retried once, writers never
 hitBudget: boolean?
 budgetExceeded: boolean? # THIS run's own spend reached the cap (telemetry)
 hitMaxTurns: boolean?

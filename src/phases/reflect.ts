@@ -7,6 +7,7 @@ import type { Ctx } from "../context.ts";
 import { newRunId } from "../context.ts";
 import { loadPrompt } from "../prompts.ts";
 import { runSession, type RunResult, type RunSessionParams } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import { scopedWriterGuard, ensureAutoProbed } from "../sdk/guard.ts";
 import { banner, color, detail, info, ok, raw, warn } from "../util/log.ts";
 import { ensureDir, exists, moveFile, readText, writeText } from "../util/io.ts";
@@ -528,6 +529,7 @@ Write ONLY inside ${path.relative(ctx.root, outDir)}/.`;
         });
   await run({
     role: "reflector",
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,

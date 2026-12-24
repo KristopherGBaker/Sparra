@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 import { stringProcessEnv } from "./env.ts";
+import { endGroup, groupAlive, isRegisteredGroup, spawnGroup, unregisterGroup, type ProcGroupDeps } from "../util/procGroup.ts";
 
 /**
  * Harness-side (NO-model) command executor + the pure helpers around it:
@@ -57,6 +58,9 @@ export const EXEC_OUTPUT_CAP = 8_000;
 /** Default per-command timeout. Verify commands are typecheck/test-sized, not builds-of-the-world.
  *  Projects with slower suites raise it via `build.verifyTimeoutSeconds` (config.ts). */
 export const EXEC_TIMEOUT_MS = 300_000;
+/** Once a gate's group has been ended, how long to wait for the pipes to `close` before resolving
+ *  anyway (a descendant that started its own session can hold them open indefinitely). */
+const CLOSE_BOUND_MS = 500;
 
 /** `build.verifyTimeoutSeconds` → ms. Tolerates an absent value (hand-built test configs, callers
  *  that predate the knob) by falling back to {@link EXEC_TIMEOUT_MS}; real configs are validated
@@ -211,7 +215,16 @@ export function unsafeExecReason(cmd: string, allowPrefixes: string[] = []): str
 export async function runVerifyCommand(
   workspace: string,
   command: string,
-  opts: { timeoutMs?: number; outputCap?: number; spawnFn?: typeof spawn; allowPrefixes?: string[]; env?: Record<string, string>; capFrom?: "head" | "tail" } = {}
+  opts: {
+    timeoutMs?: number;
+    outputCap?: number;
+    spawnFn?: typeof spawn;
+    allowPrefixes?: string[];
+    env?: Record<string, string>;
+    capFrom?: "head" | "tail";
+    /** Process-group seams (`kill`, platform, grace) — tests fake them; see `src/util/procGroup.ts`. */
+    group?: ProcGroupDeps & { graceMs?: number };
+  } = {}
 ): Promise<ExecOutcome> {
   const cmd = command.trim();
   const unsafe = unsafeExecReason(cmd, opts.allowPrefixes ?? []);
@@ -220,39 +233,78 @@ export async function runVerifyCommand(
   const capFrom = opts.capFrom ?? "head";
   const spawnFn = opts.spawnFn ?? spawn; // injectable so tests can PROVE an unsafe command never spawns
   const argv = cmd.split(/\s+/); // safe: SHELL_METACHARS already rejected anything quote/expansion-shaped
+  const group = opts.group ?? {};
   return await new Promise<ExecOutcome>((resolve) => {
-    const child = spawnFn(argv[0]!, argv.slice(1), {
-      cwd: workspace,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: opts.env ?? stringProcessEnv(),
-    });
+    // A group leader, so a timeout (or a survivor of a normal exit) is ended with ONE group signal
+    // that reaches every descendant — killing only the child left grandchildren holding the pipe.
+    const child = spawnGroup(
+      spawnFn,
+      argv[0]!,
+      argv.slice(1),
+      { cwd: workspace, stdio: ["ignore", "pipe", "pipe"], env: opts.env ?? stringProcessEnv() },
+      group
+    );
+    const pgid = isRegisteredGroup(child.pid) ? child.pid : undefined;
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let exitCode: number | null = null;
+    let settled = false;
+    let bound: ReturnType<typeof setTimeout> | undefined;
     const timeoutMs = opts.timeoutMs ?? EXEC_TIMEOUT_MS;
+    // After the group has been ended, a descendant that escaped it (its own session) can still hold
+    // the pipe: resolve after a short bound instead of waiting on `close` forever.
+    const settleSoon = () => {
+      if (settled || bound) return;
+      bound = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(exitCode);
+      }, CLOSE_BOUND_MS);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      if (pgid !== undefined) void endGroup(pgid, group).then(settleSoon);
+      else {
+        child.kill("SIGKILL");
+      }
     }, timeoutMs);
+    child.on("exit", (code) => {
+      exitCode = code;
+      // Normal exit with members left (a backgrounded server, a stray watcher): end them too.
+      if (pgid !== undefined && !timedOut) {
+        if (groupAlive(pgid, group)) {
+          clearTimeout(timer); // the command itself finished in time; only its leftovers are ended
+          void endGroup(pgid, group).then(settleSoon);
+        } else unregisterGroup(pgid);
+      }
+    });
     // Head mode: stop accumulating after cap chars (memory bounded to cap).
     // Tail mode: rolling buffer — keep only the last cap chars so memory stays bounded to cap.
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout!.on("data", (d: Buffer) => {
       if (capFrom === "tail") { stdout = (stdout + d.toString()).slice(-cap); }
       else { if (stdout.length < cap) stdout += d.toString(); }
     });
-    child.stderr.on("data", (d: Buffer) => {
+    child.stderr!.on("data", (d: Buffer) => {
       if (capFrom === "tail") { stderr = (stderr + d.toString()).slice(-cap); }
       else { if (stderr.length < cap) stderr += d.toString(); }
     });
     const finish = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (bound) clearTimeout(bound);
       // Head: slice(0, cap) to trim the final chunk that pushed over cap.
       // Tail: already bounded to cap by the rolling buffer — no further clip needed.
       resolve({ ran: true, command: cmd, exitCode, stdout: stdout.slice(0, cap), stderr: stderr.slice(0, cap), timedOut, timeoutMs });
     };
     child.on("error", (e) => {
       // Spawn-level failure (ENOENT — argv[0] not on PATH) — treat like "command not found".
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (bound) clearTimeout(bound);
+      unregisterGroup(pgid);
       resolve({ ran: true, command: cmd, exitCode: 127, stdout: "", stderr: String(e.message ?? e).slice(0, cap), timedOut, timeoutMs });
     });
     child.on("close", (code) => finish(code));

@@ -146,6 +146,7 @@ export function buildRunRolePayload(
   // Which Sparra CODE answered. A long-lived MCP server keeps the modules it imported at launch, so
   // "is this run stale?" was previously unanswerable from the envelope (see `runnerVersion`).
   const versionField = { runnerVersion: runnerVersion() };
+  const judgeIdle = r.roleKind === "evaluator" && !!r.idleTimeout;
   return r.verdict
     ? {
         ...driftField,
@@ -189,6 +190,7 @@ export function buildRunRolePayload(
         sessionTokens: r.sessionTokens, // resumed runs only: the session's cumulative tokens
         limitHit: r.limitHit, // present → provider limit, NOT a real fail: rate/usage/session may retry/fall back; kind "auth" stops (see authFailure)
         authFailure: r.authFailure, // present → expired/missing login: fix per hint and re-run; never fell back
+        idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
         budgetExceeded: r.budgetExceeded, // present → THIS run's spend reached the cap (telemetry)
@@ -221,7 +223,10 @@ export function buildRunRolePayload(
         model: r.model,
         sessionId: r.sessionId,
         ok: r.ok,
-        resultText: r.resultText,
+        // An idle-stopped EVALUATOR lands here (no verdict) — its partial text and trace are
+        // holdout-bearing, so neither rides this branch for it.
+        resultText: judgeIdle ? "" : r.resultText,
+        idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault; re-run
         // contract-evaluator only: surface the agreement as structured fields so a conductor reading
         // the (resultText-dropped) parent summary can act without re-parsing prose. THREE states:
         // a judge that accepts the contract PROVIDED specific requirements are met has agreed —
@@ -241,7 +246,7 @@ export function buildRunRolePayload(
         // Holdout-free for these roles (holdout is dropped from their scope) — the conductor
         // may tail `<traceDir>/NN-*.md` for live progress. NOT included in the evaluator
         // (verdict) branch above, whose trace is holdout-bearing.
-        traceDir: r.traceDir,
+        traceDir: judgeIdle ? undefined : r.traceDir,
         outPath: r.outPath,
         // contract-evaluator: the runner-persisted critique. Hand this back as `priorCritiquePaths`
         // on the next round — the critique lives nowhere else once the worker's context is gone.

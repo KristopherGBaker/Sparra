@@ -2,7 +2,7 @@ import type { Ctx } from "../context.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import type { LimitHit } from "../sdk/backend.ts";
+import { boundIdleTimeout, type IdleTimeout, type LimitHit } from "../sdk/backend.ts";
 import { evaluatorGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, type Exerciser } from "../sdk/exercise.ts";
@@ -39,7 +39,7 @@ import { failReason, failReasonLine } from "./failReason.ts";
 import { calibrationText, existingTestsText, rubricText } from "./modeText.ts";
 import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutContradiction, type RetiredHoldout, type Verdict, type WorkItem } from "./types.ts";
-import type { RoleConfig, SparraConfig } from "../config.ts";
+import { idleTimeoutMs, type RoleConfig, type SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
 import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
@@ -53,6 +53,9 @@ export interface EvalOutput {
   sessionId: string;
   /** Set when the session failed on a provider rate/usage limit — the build loop waits + retries. */
   limitHit?: LimitHit;
+  /** Set when the judge went idle twice (one retry). INFRASTRUCTURE: `verdict` is a placeholder the
+   *  round loop never consumes — no FAIL round, no verdict file. Strings bounded + holdout-redacted. */
+  idleTimeout?: IdleTimeout;
   costUsd: number;
   tokens: number;
   /** Bundle rounds only (`evidence` mode, or the `harnessEvidence` seam): the persisted runner-owned
@@ -378,11 +381,44 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     maxBudgetUsd: args.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem,
     traceDir: args.traceDir,
     traceSeq: args.traceSeq,
+    // Run-level idle stop (inherited by the JSON re-ask, which spreads baseReq).
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
   };
-  const res = await run(baseReq);
+  let res = await run(baseReq);
+  // An idle stop is infrastructure, not a grade: a read-only judge is re-run ONCE, fresh.
+  let idleCost = 0;
+  let idleTokens = 0;
+  if (res.idleTimeout) {
+    warn(`Evaluator for ${item.id} round ${round}: idle for ${res.idleTimeout.minutes} min — retrying once.`);
+    idleCost = costUsdOrZero(res.costUsd);
+    idleTokens = res.tokens;
+    res = await run({ ...baseReq, resume: undefined, traceSeq: args.traceSeq + 1 });
+  }
   let resultText = res.resultText;
-  let costUsd = costUsdOrZero(res.costUsd);
-  let tokens = res.tokens;
+  let costUsd = costUsdOrZero(res.costUsd) + idleCost;
+  let tokens = res.tokens + idleTokens;
+  if (res.idleTimeout) {
+    // Still idle: the INFRA outcome — no JSON re-ask, no forced FAIL, no verdict file.
+    warn(`Evaluator for ${item.id} round ${round}: idle again — stopping as an infrastructure outcome, not a FAIL.`);
+    return {
+      verdict: {
+        assertions: [],
+        scores: { design: 0, originality: 0, craft: 0, functionality: 0 },
+        weightedTotal: 0,
+        verdict: "fail",
+        unrunAssertionIds: [],
+        blocking: [],
+        notes: "infra-idle",
+      },
+      raw: "",
+      sessionId: res.sessionId,
+      idleTimeout: boundIdleTimeout(res.idleTimeout, holdoutText ? (s) => redactHoldout(s, holdoutText) : undefined),
+      costUsd,
+      tokens,
+      ...(evidencePath ? { evidencePath } : {}),
+      evaluatorMode: modeRes,
+    };
+  }
 
   // Shape-aware: the verdict is the JSON with rubric scores — not just the last
   // fenced block (evaluator output is full of incidental JSON/command snippets).

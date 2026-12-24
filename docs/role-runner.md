@@ -461,6 +461,25 @@ No `fallbackFrom` is set unless an earlier rate/usage/session limit already fell
 attempt that failed authentication. Fix the login and re-run the same call; don't retry on another
 model. Rate, usage and session limits fall back exactly as above.
 
+**Idle stop (`idleTimeout`).** Every role session runs under a run-level watchdog
+(`build.idleTimeoutMinutes`, default 30, `0` disables; floored at `verifyTimeoutSeconds + 60s`). If
+no backend event arrives for that long, the session is aborted and the result carries `ok: false`
+and **`idleTimeout: { minutes, lastActivity?, lastCommand? }`**. One warning line is printed at half
+the limit. This is an **infrastructure outcome**, not a grade:
+- it never comes with `limitHit` or `authFailure` (it is not a provider limit), nor with
+  `noProgress` (it is not a writer fault);
+- an evaluator gets **no `verdict` and no verdict file**, and its payload drops `resultText` and
+  `traceDir`;
+- read-only roles (evaluator, contract-evaluator, reviewer, …) are **retried once**. If the retry
+  completes, its reply goes through the normal parse and `idleTimeout` is absent. If it is idle
+  again, `idleTimeout` is returned;
+- writers (generator) are **never auto-retried**, because a re-run could clobber half-landed work.
+  Look at `idleTimeout.lastCommand` (what was running), then resume via `sessionId` or re-run;
+- the strings are cut to 200 chars and, for a judge, holdout-redacted.
+
+The same field rides the MCP `run_role` payload, `sparra role run --json` (one builder) and the
+parent summary.
+
 **Cost on a resumed session.** `costUsd` and `tokens` are always **this call's own spend**. The
 Claude Agent SDK reports a resumed session's cost and usage as the session's running total (its
 `sdk.d.ts`: "a resumed or forked session continues from the total its transcript saved"), so a
