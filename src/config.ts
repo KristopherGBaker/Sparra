@@ -370,6 +370,15 @@ export interface SparraConfig {
      */
     verifyTimeoutSeconds: number;
     /**
+     * Run-level idle limit (minutes, non-negative integer; default 30; 0 disables): an autonomous
+     * role session that delivers NO backend event (init, text, tool call, result) for this long is
+     * aborted and returns `ok: false` with an `idleTimeout` marker. That is an infrastructure outcome
+     * — never a verdict, a generator fault or a usage limit. A running tool call can legitimately be
+     * silent for a whole verify command, so the effective limit is floored at
+     * `verifyTimeoutSeconds + 60s` (see `idleTimeoutMs`). Interactive planning is never watched.
+     */
+    idleTimeoutMinutes: number;
+    /**
      * Concurrent-LOAD flakiness rerun (no model). After a PASSING verdict the flakiness rerun gate
      * re-runs the contract's verify commands `FLAKINESS_RERUNS` (2, src/phases/build.ts) times;
      * when this is on, the gate ADDS ≥1 further pass of each verify command executed while a
@@ -681,6 +690,8 @@ export function defaultConfig(): SparraConfig {
       ],
       // 5 minutes — EXEC_TIMEOUT_MS (src/build/exec.ts); slow suites raise it.
       verifyTimeoutSeconds: 300,
+      // 30 minutes of total backend silence — well past a default 300 s verify; see idleTimeoutMs.
+      idleTimeoutMinutes: 30,
       // Off by default so Sparra's own CI is unaffected; opting in adds a concurrent-CPU-load
       // rerun so a suite that only times out under machine load is caught deterministically.
       flakinessLoadRerun: false,
@@ -767,7 +778,33 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateEvaluatorModeKnob(current);
   validateMaxUnrunFractionKnob(current, configPath);
   validateVerifyTimeoutKnob(current, configPath);
+  validateIdleTimeoutKnob(current, configPath);
   return deepMerge(def, current);
+}
+
+/** `build.idleTimeoutMinutes`, when written, must be a non-negative integer (0 disables). */
+function validateIdleTimeoutKnob(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.build) || !("idleTimeoutMinutes" in parsed.build)) return;
+  const v = parsed.build.idleTimeoutMinutes;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+    throw new Error(`${configPath}: build.idleTimeoutMinutes must be a non-negative integer (minutes; 0 disables), got ${JSON.stringify(v)}`);
+  }
+}
+
+/** Headroom above `verifyTimeoutSeconds` the idle limit always keeps (one quiet verify + margin). */
+export const IDLE_VERIFY_HEADROOM_MS = 60_000;
+
+/**
+ * The ONE derivation of a session's idle limit (`AgentRequest.idleTimeoutMs`) from config, used by
+ * every autonomous `runSession` caller. `0` = disabled (knob 0). Otherwise the knob in ms, floored at
+ * `verifyTimeoutSeconds + 60s`: a role running a verify command sees no backend event until the
+ * command returns, so a limit below the verify bound would stop a healthy session.
+ */
+export function idleTimeoutMs(build: { idleTimeoutMinutes?: number; verifyTimeoutSeconds?: number } | undefined): number {
+  const m = build?.idleTimeoutMinutes ?? defaultConfig().build.idleTimeoutMinutes;
+  if (typeof m !== "number" || !(m > 0)) return 0;
+  const verify = typeof build?.verifyTimeoutSeconds === "number" && build.verifyTimeoutSeconds > 0 ? build.verifyTimeoutSeconds : 300;
+  return Math.max(m * 60_000, verify * 1000 + IDLE_VERIFY_HEADROOM_MS);
 }
 
 /** `build.verifyTimeoutSeconds`, when written, must be a positive integer — checked on the raw

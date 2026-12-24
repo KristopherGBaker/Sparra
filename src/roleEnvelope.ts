@@ -162,6 +162,10 @@ export interface RunRolePayload {
    *  fallback chain is NOT walked for it — fix the login per `hint` (also in `errors`) and re-run.
    *  Holdout-safe (ids + a fixed per-backend remediation line). */
   authFailure?: RoleRunResult["authFailure"];
+  /** The idle watchdog stopped the session (`build.idleTimeoutMinutes`): `{ minutes, lastActivity?,
+   *  lastCommand? }`. INFRASTRUCTURE — never a verdict, a limit or a writer fault; a read-only role was
+   *  already retried once, a writer never is. Strings ≤200 chars, holdout-redacted for a judge. */
+  idleTimeout?: RoleRunResult["idleTimeout"];
   hitBudget?: boolean;
   /** THIS run's own spend reached the active USD cap (a resumed session's earlier runs never count).
    *  Telemetry; `hitBudget` is the "backend stopped on the cap" signal. */

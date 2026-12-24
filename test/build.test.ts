@@ -228,6 +228,67 @@ describe("cmdBuild — per-item budget guard (CHANGE 1)", () => {
   });
 });
 
+describe("cmdBuild — idle stop is an infrastructure outcome (rr-procs)", () => {
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+  const IDLE = { minutes: 30, lastCommand: "swift test" };
+
+  it("generator idle: never evaluated, no failed round / pivot / limit wait, run stops resumably", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 4 });
+    let genCalls = 0;
+    let evalCalls = 0;
+    let waits = 0;
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      generateItem: async () => {
+        genCalls++;
+        return { ...genOut({ costUsd: 0.2, sessionId: "idle-1" }), idleTimeout: IDLE };
+      },
+      evaluateItem: async () => {
+        evalCalls++;
+        return evalOut(true);
+      },
+      waitForLimit: async () => {
+        waits++;
+      },
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(genCalls).toBe(1); // no auto-retry of a writer
+    expect(evalCalls).toBe(0); // a timed-out generation is never graded
+    expect(waits).toBe(0);
+    expect(st.status).not.toBe("failed");
+    expect(st.round).toBe(0); // the round was given back
+    expect(st.pivots ?? 0).toBe(0);
+    expect(st.costUsd).toBeCloseTo(0.2); // its spend still counts
+    expect(readAttemptLedger(buildAttemptLedgerPath(ctx.paths, ctx.store.data.build.runId!, "item-001"))).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("evaluator idle (after its own retry): no FAIL round, no verdict consumed, run stops resumably", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 5, maxRoundsPerItem: 4 });
+    let genCalls = 0;
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      generateItem: async () => {
+        genCalls++;
+        return genOut();
+      },
+      evaluateItem: async () => ({ ...evalOut(false), idleTimeout: IDLE }),
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(genCalls).toBe(1);
+    expect(st.status).not.toBe("failed");
+    expect(st.round).toBe(0);
+    expect(st.lastScore).toBeUndefined();
+    expect(st.criterionFailStreak ?? {}).toEqual({});
+    expect(readAttemptLedger(buildAttemptLedgerPath(ctx.paths, ctx.store.data.build.runId!, "item-001"))).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe("cmdBuild — budget-death short-circuit (U1)", () => {
   const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
   const failCraft = (): EvalOutput => evalOut(false, { verdict: makeVerdict(false, { craft: 10 }) });

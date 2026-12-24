@@ -3,6 +3,7 @@ import type { Ctx } from "../context.ts";
 import { newRunId } from "../context.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { plannerWriteScope } from "../sdk/permissions.ts";
 import { scopedWriterGuard, ensureAutoProbed } from "../sdk/guard.ts";
@@ -76,6 +77,7 @@ Build the smallest thing that answers the question, then write FINDINGS.md in th
   const run = opts.runSessionFn ?? runSession;
   const res = await run({
     role: "prototyper",
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,
@@ -131,6 +133,8 @@ ${findings.slice(0, 8000)}
   info("Integrating findings (planner, no questions)…");
   const res = await runSession({
     role: "planner",
+    // Autonomous ("WITHOUT asking me any questions"), unlike the interactive planner in plan.ts.
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,

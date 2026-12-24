@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
-import type { RoleConfig } from "../config.ts";
+import { idleTimeoutMs, type RoleConfig } from "../config.ts";
 import { DEFAULT_PROMPTS, loadPrompt } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
@@ -207,6 +207,7 @@ ${current}
 ---`;
     const res = await run({
       role: `prompt-auditor-${r}`,
+      idleTimeoutMs: idleTimeoutMs(ctx.config.build),
       prompt: task,
       systemPrompt: system,
       backend: role.backend,
@@ -260,6 +261,7 @@ ${tightened}
 ---`;
       const vres = await run({
         role: `prompt-audit-verifier-${r}`,
+        idleTimeoutMs: idleTimeoutMs(ctx.config.build),
         prompt: vtask,
         systemPrompt: verifierSystem,
         backend: role.backend,

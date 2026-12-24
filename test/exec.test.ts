@@ -762,3 +762,135 @@ describe("lintVerifyCommands (T2: static verify-line lint, no spawn)", () => {
     expect(lintVerifyCommands(verify(["ls docs/.sparra-old/x"]), ["ls"])).toEqual([]);
   });
 });
+
+// ── rr-procs: a gate runs in its own process group ───────────────────────────────────────────────
+
+describe("runVerifyCommand — the gate is a process group (rr-procs)", () => {
+  const posix = process.platform !== "win32";
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+  const waitDead = async (pid: number, ms: number) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end && alive(pid)) await new Promise((r) => setTimeout(r, 50));
+    return !alive(pid);
+  };
+  /** A node child that starts a `sleep 12` grandchild sharing its stdout, records the grandchild's
+   *  pid, then either stays (`stay`) or exits 0 at once (`exit`). */
+  function fixture(mode: "stay" | "exit") {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rrprocs-"));
+    const pidFile = path.join(dir, "gc.pid");
+    const script = path.join(dir, "child.mjs");
+    fs.writeFileSync(
+      script,
+      [
+        `import { spawn } from "node:child_process";`,
+        `import fs from "node:fs";`,
+        `const gc = spawn("sleep", ["12"], { stdio: ["ignore", "inherit", "inherit"] });`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));`,
+        `process.stdout.write("started\\n");`,
+        mode === "stay" ? `setTimeout(() => {}, 20000);` : `gc.unref(); process.exit(0);`,
+      ].join("\n")
+    );
+    return { dir, pidFile, cmd: `node ${script}` };
+  }
+  const readPid = (f: string) => Number(fs.readFileSync(f, "utf8").trim());
+
+  it.skipIf(!posix)("A1: a timeout ends the whole group and returns promptly though a grandchild holds stdout", async () => {
+    const { dir, pidFile, cmd } = fixture("stay");
+    let gc = 0;
+    try {
+      const t0 = Date.now();
+      const o = await runVerifyCommand(dir, cmd, { allowPrefixes: ["node"], timeoutMs: 1_000 });
+      const wall = Date.now() - t0;
+      expect(o.ran && o.timedOut).toBe(true);
+      expect(wall).toBeLessThan(5_000);
+      gc = readPid(pidFile);
+      expect(gc).toBeGreaterThan(1);
+      expect(await waitDead(gc, 1_000)).toBe(true);
+      expect(() => process.kill(gc, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      if (o.ran) expect(classifyExec(o)).toBe("timeout");
+    } finally {
+      if (gc && alive(gc)) process.kill(gc, "SIGKILL");
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it.skipIf(!posix)("A2: a normal exit 0 that left a sleeping grandchild resolves exit 0 and the grandchild is ended", async () => {
+    const { dir, pidFile, cmd } = fixture("exit");
+    let gc = 0;
+    try {
+      const t0 = Date.now();
+      const o = await runVerifyCommand(dir, cmd, { allowPrefixes: ["node"], timeoutMs: 30_000 });
+      expect(o.ran && o.exitCode).toBe(0);
+      expect(o.ran && o.timedOut).toBe(false);
+      expect(o.ran && o.stdout).toContain("started");
+      expect(Date.now() - t0).toBeLessThan(8_000);
+      gc = readPid(pidFile);
+      expect(await waitDead(gc, 3_000)).toBe(true); // ≤ grace (2 s) + 1 s
+    } finally {
+      if (gc && alive(gc)) process.kill(gc, "SIGKILL");
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("A3: spawns detached on POSIX; a timeout SIGTERMs -pgid then SIGKILLs after the grace; outcome shape kept", async () => {
+    vi.useFakeTimers();
+    try {
+      const kill = vi.fn((_pid: number, _sig: NodeJS.Signals | 0) => {});
+      const spawnFn = vi.fn((..._args: unknown[]) => {
+        const child = new EventEmitter() as any;
+        child.pid = 990_001;
+        child.stdout = Object.assign(new EventEmitter(), { destroy: () => {} });
+        child.stderr = Object.assign(new EventEmitter(), { destroy: () => {} });
+        child.kill = vi.fn();
+        return child; // never exits, never closes: the group kill + bound must resolve it
+      }) as unknown as typeof spawn & { mock: { calls: any[][] } };
+      const p = runVerifyCommand("/ws", "npm test", { spawnFn, timeoutMs: 1_000, group: { kill, platform: "darwin", graceMs: 2_000 } });
+      expect(spawnFn.mock.calls[0]![2]).toMatchObject({ detached: true, cwd: "/ws" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(kill).toHaveBeenCalledWith(-990_001, "SIGTERM");
+      expect(kill.mock.calls.some((c) => c[1] === "SIGKILL")).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_100);
+      const sigs = kill.mock.calls.map((c) => c[1]).filter((s) => s !== 0);
+      expect(sigs).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(kill.mock.calls.every((c) => c[0] === -990_001)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const o = await p;
+      expect(Object.keys(o).sort()).toEqual(["command", "exitCode", "ran", "stderr", "stdout", "timedOut", "timeoutMs"]);
+      expect(o).toMatchObject({ ran: true, command: "npm test", timedOut: true, timeoutMs: 1_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("A3: win32 spawns without detached and falls back to killing the child", async () => {
+    vi.useFakeTimers();
+    try {
+      const kill = vi.fn();
+      let child: any;
+      const spawnFn = vi.fn((..._args: unknown[]) => {
+        child = new EventEmitter() as any;
+        child.pid = 990_002;
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = vi.fn(() => queueMicrotask(() => child.emit("close", null)));
+        return child;
+      }) as unknown as typeof spawn & { mock: { calls: any[][] } };
+      const p = runVerifyCommand("/ws", "npm test", { spawnFn, timeoutMs: 1_000, group: { kill, platform: "win32" } });
+      expect(spawnFn.mock.calls[0]![2]).not.toHaveProperty("detached");
+      await vi.advanceTimersByTimeAsync(1_000);
+      const o = await p;
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(kill).not.toHaveBeenCalled();
+      expect(o.ran && o.timedOut).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

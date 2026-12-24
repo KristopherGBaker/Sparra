@@ -396,6 +396,30 @@ and generator/evaluator JSON re-asks each add only the resumed segment's own spe
 budget (see [build loop](build-loop.md#bounded-by-default-budgets)). Both split through the one `splitResumedSpend`
 (`src/build/sessionCost.ts`); a per-turn backend's figures are added whole, as before.
 
+## Process cleanup: what each backend's children can be ended
+
+Nothing a run starts should outlive it. Sparra's verify gates run as their own process groups
+(`src/util/procGroup.ts`: SIGTERM to `-pgid`, a 2 s grace, then SIGKILL, and only for a pgid
+Sparra itself registered). Each backend's CLI is handled as far as its SDK allows (checked against
+the installed `.d.ts` and source):
+
+| Backend | How it is spawned | On abort / idle stop / session end |
+| --- | --- | --- |
+| **claude** | `Options.spawnClaudeCodeProcess` runs the Claude Code CLI as a process-group leader (`detached` on POSIX), otherwise the same `spawn` the SDK uses itself | The SDK's graceful path runs first (stdin EOF, ~2 s). Then its forwarded abort signal ends the **whole group**, and `kill()` from the SDK signals the group too. When the CLI exits, normally or not, any members it left behind (a `swift test`, a dev server) are ended. The SDK only reads stderr from its own local spawn, so the hook keeps the stderr tail and puts it back on a pre-result error (the auth classifier reads it). |
+| **agy** | Spawned by Sparra as a group leader | An abort ends the whole group (SIGTERM, grace, SIGKILL). After a normal exit, members left behind are ended, which also frees the stdout pipe they would hold. |
+| **codex** | The Codex SDK spawns `codex` itself (`spawn(executablePath, args, { signal })`, **not detached**). It kills only the CLI on abort, then reads the CLI's stdout to EOF | **Codex children are not ended by Sparra.** The only hook is `codexPathOverride`, which would mean shipping a wrapper executable that re-implements the SDK's binary lookup. That is not done, because it can't be done safely across platforms and SDK versions. So a shell or test a Codex session started can outlive the session, and a grandchild holding the CLI's stdout can keep the SDK's read loop open. The idle watchdog does not wait for that: after aborting, `runSession` gives the backend `IDLE_ABORT_GRACE_MS` (30 s), then returns the `idleTimeout` result anyway. |
+
+**Limits, for every backend.** A command that starts its own session or process group (`setsid`,
+`setpgid`, some test runners, simulators, daemons) leaves the group and is **not** reached. Sparra
+never kills by process name and never walks the process tree (`pgrep -P` / `ps`). Both are racy
+and can hit processes Sparra did not start. If such a survivor matters, the project's test
+command has to clean it up itself.
+
+**Parent death.** If Sparra itself gets SIGTERM/SIGINT/SIGHUP, one handler (shared with the
+scratch cleanup, so the signal is still re-raised exactly once) ends every live gate and backend
+group it registered. The `bin/*.mjs` launchers forward these signals to their tsx child, so a
+`kill` of the wrapper pid reaches Sparra too.
+
 ## Adding a backend
 Implement `AgentBackend` (`id`, `capabilities`, `runTask(req) → AgentResult`) in `src/sdk/backends/<id>.ts`, `registerBackend(...)` it, and import it for its side effect in `session.ts`. The engine reads `capabilities` and uses the richest path available, degrading otherwise. Nothing else changes.
 

@@ -8,7 +8,7 @@ import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
 import { swiftpmCacheDir } from "../src/util/provision.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, idleTimeoutMs } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 
@@ -564,5 +564,35 @@ describe("generateItem — build read scope (extraReadDirs)", () => {
     expect(dirs).toContain("/opt/models");
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(wt, { recursive: true, force: true });
+  });
+});
+
+describe("generateItem — idle watchdog (rr-procs)", () => {
+  it("passes the shared idleTimeoutMs; an idle stop surfaces idleTimeout with NO JSON re-ask", async () => {
+    const { ctx, dir } = await ctxFor("cli");
+    const calls: RunSessionParams[] = [];
+    const out = await generateItem({
+      ctx, item, contractText: "c", workspaceDir: dir, traceDir: dir, traceSeq: 1,
+      runSessionFn: async (p) => {
+        calls.push(p);
+        return {
+          ok: false, subtype: "idle_timeout", resultText: "", sessionId: "s", costUsd: 0, tokens: 0, numTurns: 1,
+          hitMaxTurns: false, hitBudget: false, errors: ["idle"], tracePath: "",
+          idleTimeout: { minutes: 30, lastCommand: "swift test" },
+        };
+      },
+    });
+    expect(calls).toHaveLength(1); // no-JSON reply would normally be re-asked
+    expect(calls[0]!.idleTimeoutMs).toBe(idleTimeoutMs(ctx.config.build));
+    expect(calls[0]!.idleTimeoutMs).toBeGreaterThan(0);
+    expect(out.idleTimeout).toEqual({ minutes: 30, lastCommand: "swift test" });
+    expect(out.limitHit).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the interactive planner passes no idle limit (a person may be typing)", () => {
+    const plan = fs.readFileSync(path.resolve("src/phases/plan.ts"), "utf8");
+    expect(plan).toContain("runSession({");
+    expect(plan).not.toContain("idleTimeoutMs");
   });
 });

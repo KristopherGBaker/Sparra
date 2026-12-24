@@ -158,14 +158,56 @@ export interface ProcessLike {
   kill(pid: number, signal?: string): unknown;
 }
 
-const EXIT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const EXIT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const installedOn = new WeakSet<object>();
 
 /**
+ * ONE handler per exit signal per process, shared by every Sparra cleanup (scratch deletion, the
+ * process-group teardown in `procGroup.ts`). Why one: each cleanup used to re-raise only when it was
+ * the SOLE listener, so two cooperating cleanups each saw the other and neither re-raised — the
+ * process swallowed SIGTERM and lived on. With one dispatcher every registered cleanup runs (in
+ * order; `first` puts one ahead, so gate processes die before the scratch they write into is
+ * deleted), and the dispatcher re-raises exactly once when it is the only listener. An unrelated
+ * component listening for the signal still decides for itself (no re-raise), as before.
+ */
+const signalCleanups = new WeakMap<object, Array<() => unknown>>();
+
+export function addExitSignalCleanup(
+  proc: ProcessLike,
+  cleanup: () => unknown,
+  opts: { first?: boolean } = {}
+): void {
+  let list = signalCleanups.get(proc);
+  if (!list) {
+    const fns: Array<() => unknown> = [];
+    list = fns;
+    signalCleanups.set(proc, fns);
+    for (const sig of EXIT_SIGNALS) {
+      const handler = () => {
+        for (const fn of fns) {
+          try {
+            fn();
+          } catch {
+            // one failing cleanup must not stop the others, nor the re-raise
+          }
+        }
+        if (proc.listenerCount(sig) === 1) {
+          proc.removeListener(sig, handler);
+          proc.kill(proc.pid, sig);
+        }
+      };
+      proc.on(sig, handler);
+    }
+  }
+  if (opts.first) list.unshift(cleanup);
+  else list.push(cleanup);
+}
+
+/**
  * Hook the exit cleanup into `proc` once: on `exit` (normal exit, `process.exit`, uncaught crash),
- * and on SIGINT/SIGTERM/SIGHUP. A signal handler that is the ONLY listener for that signal removes
- * itself and re-raises the signal, so the process still dies with the signal's default behavior;
- * when another component handles the signal too, that component decides.
+ * and on SIGINT/SIGTERM/SIGHUP through the shared {@link addExitSignalCleanup} dispatcher, which
+ * re-raises the signal when it is the ONLY listener so the process still dies with the signal's
+ * default behavior; when another component handles the signal too, that component decides.
  */
 export function installScratchExitCleanup(
   proc: ProcessLike = process as unknown as ProcessLike,
@@ -176,16 +218,7 @@ export function installScratchExitCleanup(
   proc.on("exit", () => {
     cleanup();
   });
-  for (const sig of EXIT_SIGNALS) {
-    const handler = () => {
-      cleanup();
-      if (proc.listenerCount(sig) === 1) {
-        proc.removeListener(sig, handler);
-        proc.kill(proc.pid, sig);
-      }
-    };
-    proc.on(sig, handler);
-  }
+  addExitSignalCleanup(proc, cleanup);
 }
 
 // ── Orphan detection, the startup sweep, and `sparra gc` ────────────────────────────────────────

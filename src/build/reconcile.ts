@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { runSession, type RunResult, type RunSessionParams } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import { plannerWriteScope } from "../sdk/permissions.ts";
 import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
 import { appendText, writeText } from "../util/io.ts";
@@ -70,6 +71,7 @@ ${deviations.map((d) => `- [${d.scope}] ${d.summary} — ${d.rationale}`).join("
   info(`Reconciling PLAN.md after ${item.id}…`);
   await run({
     role: `reconcile-${item.id}`,
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,

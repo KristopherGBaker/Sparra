@@ -174,6 +174,9 @@ export interface AgentRequest {
   onEvent?: (e: SessionEvent) => void;
   echoActivity?: boolean;
   abortController?: AbortController;
+  /** Run-level idle limit (ms): `runSession` aborts the session when no backend event arrives for
+   *  this long and returns `idleTimeout`. 0/absent disables. Derive it with `idleTimeoutMs(config.build)`. */
+  idleTimeoutMs?: number;
 
   // ── Claude-specific pass-through (escape hatch; new code should prefer the intent fields) ──
   permissionMode?: PermissionMode;
@@ -211,6 +214,10 @@ export interface AgentResult {
   emptyCompletion?: boolean;
   /** The model refused (Claude: `stop_reason: "refusal"` with no fallback retry). */
   refused?: boolean;
+  /** Set when `runSession`'s idle watchdog stopped the session (no backend event for
+   *  `req.idleTimeoutMs`). An INFRASTRUCTURE outcome: never a verdict, a writer fault or a limit, so
+   *  it never comes with `limitHit`/`emptyCompletion`. */
+  idleTimeout?: IdleTimeout;
   /** Why the session ended, as the backend reported it — Claude's result `terminal_reason`
    *  (`completed`, `max_turns`, `aborted_tools`, `hook_stopped`, …) and final `stop_reason`
    *  (`end_turn`, `refusal`, …). Absent when the backend does not report one. */
@@ -229,6 +236,38 @@ export interface AgentResult {
   permissionDeniedFull?: PermissionDenied[];
   errors: string[];
   tracePath: string;
+}
+
+/** What the idle watchdog saw before it stopped a session. Strings are length-bounded
+ *  ({@link IDLE_TEXT_LEN}); the role runner holdout-redacts them on the evaluator path. */
+export interface IdleTimeout {
+  /** The effective limit, in minutes. */
+  minutes: number;
+  /** The last backend activity seen (`<tool>: <summary>`, or "session started"). */
+  lastActivity?: string;
+  /** The last shell command the role ran, when one was seen. */
+  lastCommand?: string;
+}
+
+/** Max chars of `IdleTimeout.lastActivity` / `lastCommand` on an envelope. */
+export const IDLE_TEXT_LEN = 200;
+/** What the watchdog itself keeps (UNtruncated up to this), so a redactor sees whole lines before
+ *  {@link boundIdleTimeout} cuts them to {@link IDLE_TEXT_LEN}. */
+export const IDLE_RAW_LEN = 4_096;
+
+/** Redact (optional), then cut each string to {@link IDLE_TEXT_LEN} — the one shaping of an
+ *  `IdleTimeout` before it reaches an envelope or a report. Redacting first means a holdout line the
+ *  cut would split is still caught whole. */
+export function boundIdleTimeout(t: IdleTimeout, redact: (s: string) => string = (s) => s): IdleTimeout {
+  const cut = (s: string) => {
+    const r = redact(s);
+    return r.length > IDLE_TEXT_LEN ? `${r.slice(0, IDLE_TEXT_LEN - 1)}…` : r;
+  };
+  return {
+    minutes: t.minutes,
+    ...(t.lastActivity ? { lastActivity: cut(t.lastActivity) } : {}),
+    ...(t.lastCommand ? { lastCommand: cut(t.lastCommand) } : {}),
+  };
 }
 
 /** How many chars of each refused call's input reach an envelope (`endReason.permissionDenied`). */

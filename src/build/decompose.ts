@@ -1,5 +1,6 @@
 import type { Ctx } from "../context.ts";
 import { runSession } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
 import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
@@ -68,6 +69,7 @@ Order matters: earlier items should not depend on later ones.`;
   info("Decomposing frozen plan into work items…");
   const res = await run({
     role: "decomposer",
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     // Seeded/editable/reflectable like every other role prompt (.sparra/prompts/decomposer.md).
     systemPrompt: await loadForbidRolePrompt(ctx, "decomposer"),

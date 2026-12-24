@@ -2,7 +2,7 @@ import type { Ctx } from "../context.ts";
 import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import type { LimitHit } from "../sdk/backend.ts";
+import { boundIdleTimeout, type IdleTimeout, type LimitHit } from "../sdk/backend.ts";
 import { scopedWriterGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { budgetExceeded, costUsdOrZero } from "./budget.ts";
@@ -27,7 +27,7 @@ import {
 } from "./sessionCost.ts";
 import { changedFiles } from "../util/git.ts";
 import type { WorkItem } from "./types.ts";
-import type { RoleConfig } from "../config.ts";
+import { idleTimeoutMs, type RoleConfig } from "../config.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import { createSandboxSessionEnv } from "./judgeScratch.ts";
@@ -56,6 +56,9 @@ export interface GenerateOutput {
   hitBudget: boolean;
   /** Set when the session failed on a provider rate/usage limit — the build loop waits + retries. */
   limitHit?: LimitHit;
+  /** Set when the idle watchdog stopped the session (`build.idleTimeoutMinutes`). INFRASTRUCTURE: the
+   *  round loop stops the item without counting a generator-fault round, re-asking or evaluating. */
+  idleTimeout?: IdleTimeout;
   /** THIS invocation's own spend (initial call + any re-ask) — never the earlier segments of a
    *  resumed session, which a cumulative-on-resume backend (Claude) re-reports (`sessionCost.ts`). */
   costUsd: number;
@@ -172,6 +175,8 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     maxBudgetUsd: args.maxBudgetUsd ?? ctx.config.build.maxBudgetUsdPerItem,
     traceDir: args.traceDir,
     traceSeq: args.traceSeq,
+    // Run-level idle stop (inherited by the JSON re-ask, which spreads baseReq).
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
   };
   const res = await run(baseReq);
   // THIS invocation's own spend. A backend that reports a RESUMED session cumulatively (Claude) would
@@ -214,7 +219,9 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
   const noJson = extractAllJson(res.resultText).length === 0;
   const turnCapNoReport = res.hitMaxTurns && !parsed && listChanges(workspaceDir).length > 0;
   const doReask = !parsed && (res.hitMaxTurns ? turnCapNoReport : noJson);
-  if (doReask && !res.limitHit && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)) {
+  // Never on an idle stop: the session was aborted as stuck, so resuming it to re-emit a report
+  // would only re-enter whatever hung (the round loop stops the item as infrastructure instead).
+  if (doReask && !res.limitHit && !res.idleTimeout && ctx.config.build.jsonReask && !budgetExceeded(itemBudget, costUsd)) {
     warn(`Generator for ${item.id} returned no parseable report JSON — re-asking once for the JSON block.`);
     const reaskBudget = reaskBudgetUsd(costUsd, itemBudget);
     const retry = await run({
@@ -246,6 +253,7 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     hitMaxTurns: res.hitMaxTurns,
     hitBudget,
     limitHit: res.limitHit,
+    ...(res.idleTimeout ? { idleTimeout: boundIdleTimeout(res.idleTimeout) } : {}),
     costUsd,
     tokens,
   };

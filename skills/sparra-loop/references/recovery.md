@@ -9,6 +9,13 @@ Classify from the canonical summary before changing the artifact:
   tell the human the `authFailure.hint` (Codex: `codex logout && codex login`; Claude:
   re-authenticate Claude Code or check `ANTHROPIC_API_KEY`; `agy`: run `agy` to re-authenticate),
   and re-run the same call once the login is fixed. Not behavioral FAIL feedback.
+- `idleTimeout` (`{ minutes, lastActivity?, lastCommand? }`): the session produced no backend event
+  for `minutes` and was stopped. It is infrastructure, not a verdict, a limit or a generator fault:
+  never send FAIL feedback and never fall back for it. A read-only role (evaluator,
+  contract-evaluator, reviewer) was already retried once, so check what `lastCommand` was running
+  (a hung test, a simulator) before re-running it. A generator is never auto-retried: inspect the
+  worktree, then resume via `sessionId` or re-run. Raise `build.idleTimeoutMinutes` only if a
+  single tool call legitimately runs longer.
 - Evaluator stopped with no verdict and artifact unchanged: skip regeneration and rerun only the
   evaluator.
 - Evaluator stopped with no verdict after landed or ambiguous generator changes: resume the

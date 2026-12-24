@@ -14,7 +14,7 @@ import { addWipWorktree } from "../src/util/git.ts";
 import { makeSubmoduleFixture, isolatedGitEnv, type SubmoduleFixture } from "./helpers/submoduleFixture.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, idleTimeoutMs } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import type { WorkItem } from "../src/build/types.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
@@ -2104,5 +2104,59 @@ describe("evaluateItem — Swift/Xcode exercise-sandbox warning and the auto →
     expect(lines[0]).toContain("exercise.sandbox: danger-full-access");
     const claude = await run("claude", "exercise");
     expect(claude.md).not.toContain("- warning:");
+  });
+});
+
+describe("evaluateItem — idle watchdog (rr-procs)", () => {
+  const idle = (p: RunSessionParams, n: number): RunResult => ({
+    ok: false, subtype: "idle_timeout", resultText: "", sessionId: `e${n}`, costUsd: 0.5, tokens: 3, numTurns: 1,
+    hitMaxTurns: false, hitBudget: false, errors: ["idle"], tracePath: "",
+    idleTimeout: { minutes: 30, lastCommand: `swift test (${p.role})` },
+  });
+  const listAll = (root: string): string[] =>
+    fs.readdirSync(root, { recursive: true, withFileTypes: false }).map(String).filter((f) => /verdict/i.test(f)).sort();
+
+  it("idle twice: one retry, no JSON re-ask, the infra outcome — no forced FAIL, no verdict file", async () => {
+    const { ctx, dir } = await makeCtx();
+    const calls: RunSessionParams[] = [];
+    const before = listAll(ctx.paths.dir);
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: "contract", workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      runSessionFn: async (p) => {
+        calls.push(p);
+        return idle(p, calls.length);
+      },
+      integrityDeps: cleanIntegrityDeps,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.idleTimeoutMs).toBe(idleTimeoutMs(ctx.config.build));
+    expect(calls.every((c) => !/reask/.test(c.role))).toBe(true);
+    expect(out.idleTimeout?.minutes).toBe(30);
+    expect(out.limitHit).toBeUndefined();
+    expect(out.verdict.notes).toBe("infra-idle"); // a placeholder the round loop never consumes
+    expect(out.costUsd).toBeCloseTo(1.0); // both sessions' spend is counted
+    expect(listAll(ctx.paths.dir)).toEqual(before);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("idle then a verdict: the retry is graded exactly like a normal run of the same reply", async () => {
+    const { ctx, dir } = await makeCtx();
+    const args = { ctx, item: ITEM, contractText: "contract", workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1, integrityDeps: cleanIntegrityDeps };
+    const normal = await evaluateItem({ ...args, runSessionFn: recorder().fn });
+    const calls: RunSessionParams[] = [];
+    const ok = recorder();
+    const out = await evaluateItem({
+      ...args,
+      runSessionFn: async (p) => {
+        calls.push(p);
+        return calls.length === 1 ? idle(p, 1) : ok.fn(p);
+      },
+    });
+    expect(calls).toHaveLength(2);
+    expect(out.idleTimeout).toBeUndefined();
+    expect(out.verdict.verdict).toBe(normal.verdict.verdict);
+    expect(out.verdict.weightedTotal).toBe(normal.verdict.weightedTotal);
+    expect(out.verdict.notes).not.toBe("infra-idle");
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

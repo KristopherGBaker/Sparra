@@ -15,7 +15,7 @@ import { deepMerge, defaultConfig, loadConfig, normalizeMemoryConfig, writeDefau
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 import { COMMAND_BEARING_FIELDS } from "../src/trust.ts";
 import { Paths } from "../src/paths.ts";
-import { configFromParsed, parseEvaluatorMode } from "../src/config.ts";
+import { configFromParsed, idleTimeoutMs, parseEvaluatorMode } from "../src/config.ts";
 import { commandBearingSubset, configTrustHash, evaluateConfigTrust } from "../src/trust.ts";
 
 describe("evaluator.mode knob", () => {
@@ -339,6 +339,36 @@ describe("build.verifyTimeoutSeconds (fl-signals T3)", () => {
     for (const bad of [0, -5, 1.5, "300", null]) {
       expect(() => configFromParsed({ build: { verifyTimeoutSeconds: bad } }, "/p/config.yaml")).toThrow(/build\.verifyTimeoutSeconds/);
     }
+  });
+});
+
+describe("build.idleTimeoutMinutes (rr-procs)", () => {
+  it("defaults above the default verify timeout, so a quiet default verify can't trip it", () => {
+    const b = defaultConfig().build;
+    expect(b.idleTimeoutMinutes * 60).toBeGreaterThan(b.verifyTimeoutSeconds);
+    expect(idleTimeoutMs(b)).toBe(b.idleTimeoutMinutes * 60_000);
+  });
+
+  it("is a non-negative integer: -1 / 1.5 / '30' / null throw naming the key; 0 loads (disabled)", () => {
+    for (const bad of [-1, 1.5, "30", null]) {
+      expect(() => configFromParsed({ build: { idleTimeoutMinutes: bad } }, "/p/config.yaml")).toThrow(/build\.idleTimeoutMinutes/);
+    }
+    const off = configFromParsed({ build: { idleTimeoutMinutes: 0 } }, "/p/config.yaml");
+    expect(off.build.idleTimeoutMinutes).toBe(0);
+    expect(idleTimeoutMs(off.build)).toBe(0);
+    expect(configFromParsed({ build: { idleTimeoutMinutes: 45 } }, "/p/config.yaml").build.idleTimeoutMinutes).toBe(45);
+  });
+
+  it("the effective limit is floored at verifyTimeoutSeconds + 60 s", () => {
+    const cfg = configFromParsed({ build: { verifyTimeoutSeconds: 3600, idleTimeoutMinutes: 30 } }, "/p/config.yaml");
+    expect(idleTimeoutMs(cfg.build)).toBeGreaterThanOrEqual(3_660_000);
+    expect(idleTimeoutMs({ idleTimeoutMinutes: 120, verifyTimeoutSeconds: 3600 })).toBe(7_200_000); // above the floor: the knob
+  });
+
+  it("is not command-bearing: setting it leaves the config trust hash unchanged", () => {
+    const base = { build: { verifyCommands: ["npm test"] } };
+    const withKnob = { build: { verifyCommands: ["npm test"], idleTimeoutMinutes: 5 } };
+    expect(configTrustHash(commandBearingSubset(withKnob))).toBe(configTrustHash(commandBearingSubset(base)));
   });
 });
 

@@ -1,6 +1,7 @@
 import type { Ctx } from "../context.ts";
 import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { contractEvaluatorGuard, readOnlyGuard } from "../sdk/guard.ts";
 import { holdoutFreeCwd } from "./readscope.ts";
@@ -175,6 +176,7 @@ export async function negotiateContract(
     assertNoHoldoutLeak("contract-generator", genTask, holdout);
     const genRes = await run({
       role: "contract-generator",
+      idleTimeoutMs: idleTimeoutMs(ctx.config.build),
       prompt: genTask,
       systemPrompt: genSystem,
       backend: genRole.backend,
@@ -223,6 +225,7 @@ export async function negotiateContract(
     assertNoHoldoutLeak("contract-evaluator", evalTask, holdout);
     const evalRes = await run({
       role: "contract-evaluator",
+      idleTimeoutMs: idleTimeoutMs(ctx.config.build),
       prompt: evalTask,
       systemPrompt: evalSystem,
       backend: evalRole.backend,

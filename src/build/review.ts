@@ -1,5 +1,6 @@
 import type { Ctx } from "../context.ts";
 import { runSession } from "../sdk/session.ts";
+import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
@@ -99,6 +100,7 @@ ${conventions}Review for substance per your instructions and emit the JSON findi
   const reviewReadDirs = buildReadDirs(ctx, workspaceDir, { excludeHoldoutScope: true });
   const res = await run({
     role: `reviewer-${item.id}-r${round}`,
+    idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
     systemPrompt: system,
     backend: role.backend,
