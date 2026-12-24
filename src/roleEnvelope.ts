@@ -161,7 +161,7 @@ export interface RunRolePayload {
   resultDigest?: string;
   verdictPath?: string;
   /** Evaluator only, when the final attempt ran in `evidence` mode: the runner-owned evidence bundle
-   *  (the gates the harness ran once in the graded workspace) persisted as JSON under
+   *  (the gates the harness ran in the graded workspace, a failing one rerun once) persisted as JSON under
    *  `.sparra/evidence/`. Holdout-safe (a path; commands come from the contract/config only). */
   evidencePath?: string;
   /** Evaluator only, whenever the final attempt graded from the evidence bundle (also when its write

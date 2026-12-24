@@ -8,20 +8,32 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import {
   assembleEvidenceCommands,
+  assembleEvidencePlan,
   computeHarnessEvidence,
   defaultEvidenceDeps,
+  evidenceExcerpt,
+  evidenceWarnings,
+  isTestCommand,
+  narrowRerunCommand,
   noGateErrors,
   prepareHarnessEvidence,
+  realEvidenceTreeDeps,
   renderHarnessEvidence,
+  timeoutLines,
+  unfinishedTestGates,
+  EVIDENCE_LOG_CAP,
   EVIDENCE_OUTPUT_CAP,
   EVIDENCE_TOTAL_CAP,
   type EvidenceBundle,
+  type EvidenceCommand,
   type EvidenceDeps,
   type EvidenceRunOpts,
 } from "../src/build/evidence.ts";
-import { runVerifyCommand, type ExecOutcome } from "../src/build/exec.ts";
+import { runVerifyCommand, unsafeExecReason, type ExecOutcome } from "../src/build/exec.ts";
+import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -50,10 +62,14 @@ function fakeRunner(per: Record<string, Outcome | Error> = {}) {
   return { calls, fn };
 }
 
+/** A tree seam for a non-git workspace: the dirtied-tree check is off, nothing spawns. */
+const noTree: EvidenceDeps["treeFn"] = { trackedChanges: () => null, headBytes: () => null, readBytes: () => null, restore: () => {} };
+
 const fixed = (over: Partial<EvidenceDeps> = {}): Partial<EvidenceDeps> => ({
   headFn: () => "abc1234",
   dirtyFn: () => false,
   nowFn: () => 1_700_000_000_000,
+  treeFn: noTree,
   ...over,
 });
 
@@ -513,5 +529,297 @@ describe("fv-evidence — named configured gates, skipped script blocks, gatesOb
     expect(out.evidencePath).toBeUndefined();
     expect(out.bundle.gatesObserved).toBe(0);
     expect(fs.existsSync(file)).toBe(false);
+  });
+});
+
+// ── rr-evidence ──────────────────────────────────────────────────────────────────────────────────
+describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, unfinished gates, dirtied tree", () => {
+  const verify = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+
+  /** A runner whose per-command outcomes are consumed in order (the last one repeats); it feeds the
+   *  FULL output through the sink and returns only a capped tail, like the real executor. */
+  function seqRunner(per: Record<string, (Outcome | Error)[]> = {}) {
+    const calls: string[] = [];
+    const seen: Record<string, number> = {};
+    const fn: EvidenceDeps["runCommandFn"] = async (_w, command, opts) => {
+      calls.push(command);
+      const list = per[command] ?? [{}];
+      seen[command] = (seen[command] ?? -1) + 1;
+      const o = list[Math.min(seen[command]!, list.length - 1)]!;
+      if (o instanceof Error) throw o;
+      const stdout = o.stdout ?? "";
+      if (stdout) opts.sink?.(stdout, "stdout");
+      return { ran: true, command, exitCode: 0, stderr: "", timedOut: false, ...o, stdout: stdout.slice(-opts.outputCap) };
+    };
+    return { calls, fn };
+  }
+
+  const SWIFT_FAILS = [
+    `✘ Test "fooFails" failed after 0.1 seconds`,
+    `Test Case '-[App.FooTests testBar]' failed (0.002 seconds).`,
+    `Executed 18 tests, with 2 failures (0 unexpected) in 0.5 seconds`,
+    `✘ Test run with 18 tests failed after 0.6 seconds with 2 issues.`,
+  ];
+  const progress = (n = 400) => Array.from({ length: n }, (_, i) => `[${i}/${n}] Compiling App Source${i}.swift`).join("\n");
+  const swiftOutput = (tag = "") => `${SWIFT_FAILS.map((l) => `${l}${tag}`).join("\n")}\n${progress()}\nerror: fatal: build of product failed: Error 1`;
+
+  it("A1: the full output goes to a log beside the bundle JSON (Paths getter); the row shows its path", async () => {
+    const ctx = makeCtx();
+    const marker = "UNIQUE_FIRST_LINE_MARKER_7f3";
+    const file = ctx.paths.evidenceFile("item-1", 1, "run-1");
+    const r = seqRunner({ "npm test": [{ stdout: `${marker}\n${"y".repeat(25_000)}\nthe end` }] });
+    const out = await prepareHarnessEvidence(ctx, "/ws", contract("npm test"), file, fixed({ runCommandFn: r.fn }));
+    const c = out.bundle.commands[0]!;
+    expect(c.logPath).toBe(ctx.paths.evidenceLogFile(file, 1));
+    expect(path.dirname(c.logPath!)).toBe(path.dirname(out.evidencePath!));
+    expect(c.outputTail).not.toContain(marker); // the marker is outside the 4,000-char tail…
+    expect(fs.readFileSync(c.logPath!, "utf8")).toContain(marker); // …but the log has it
+    expect(out.block).toContain(`log: ${c.logPath}`);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).commands[0].logPath).toBe(c.logPath);
+  });
+
+  it("A1: an over-cap log is truncated with a marker within the documented cap; a throwing log write is a note", async () => {
+    const ctx = makeCtx();
+    const file = ctx.paths.evidenceFile("item-1", 1);
+    const big = `${"z".repeat(EVIDENCE_LOG_CAP)}\n${"w".repeat(60_000)}`;
+    const out = await prepareHarnessEvidence(ctx, "/ws", contract("npm test"), file, fixed({ runCommandFn: seqRunner({ "npm test": [{ stdout: big }] }).fn }));
+    const log = fs.readFileSync(out.bundle.commands[0]!.logPath!, "utf8");
+    expect(log.length).toBeLessThanOrEqual(EVIDENCE_LOG_CAP);
+    expect(log).toMatch(/chars truncated — evidence log cap 2000000 chars/);
+    const doc = fs.readFileSync(path.join(__dirname, "..", "docs", "configuration.md"), "utf8");
+    expect(doc).toContain("2,000,000");
+
+    const failing = await prepareHarnessEvidence(ctx, "/ws", contract("npm test"), ctx.paths.evidenceFile("item-1", 2), fixed({
+      runCommandFn: seqRunner().fn,
+      writeLogFn: async () => {
+        throw new Error("EACCES log dir");
+      },
+    }));
+    expect(failing.evidencePath).toBeDefined();
+    expect(failing.bundle.commands[0]!.logPath).toBeUndefined();
+    expect(failing.bundle.notes).toContainEqual(expect.stringMatching(/1 log file\(s\) not written \(EACCES log dir\)/));
+  });
+
+  it("A2: the excerpt keeps early Swift failure/summary lines plus the tail, within EVIDENCE_OUTPUT_CAP", () => {
+    const out = swiftOutput();
+    expect(out.length).toBeGreaterThan(10_000);
+    const ex = evidenceExcerpt(out);
+    for (const l of SWIFT_FAILS) expect(ex).toContain(l);
+    expect(ex).toContain("error: fatal: build of product failed: Error 1");
+    expect(ex.length).toBeLessThanOrEqual(EVIDENCE_OUTPUT_CAP);
+
+    const filler = "x".repeat(12_000);
+    expect(evidenceExcerpt(` Tests  2 failed | 10 passed (12)\n${filler}\nend`)).toContain("Tests  2 failed | 10 passed (12)");
+    expect(evidenceExcerpt(`FAILED test_a.py::test_x\n2 failed, 10 passed in 0.12s\n${filler}\nend`)).toContain("2 failed, 10 passed in 0.12s");
+    // No failure/summary lines → exactly the old tail.
+    const passing = "compiled one more file ok\n".repeat(2_000);
+    expect(evidenceExcerpt(passing)).toBe(`…${passing.slice(-(EVIDENCE_OUTPUT_CAP - 1))}`);
+  });
+
+  it("A2: a multi-gate over-cap bundle with reruns fits EVIDENCE_TOTAL_CAP and keeps every entry's failure lines and log", async () => {
+    const ctx = makeCtx();
+    const cmds = Array.from({ length: 10 }, (_, i) => `npm run gate${i}`);
+    const per = Object.fromEntries(cmds.map((c, i) => [c, [{ exitCode: 1, stdout: swiftOutput(` #g${i}`) }]]));
+    const file = ctx.paths.evidenceFile("item-1", 1);
+    const out = await prepareHarnessEvidence(ctx, "/ws", contract(...cmds), file, fixed({ runCommandFn: seqRunner(per).fn }));
+    const b = out.bundle;
+    expect(b.commands.filter((c) => c.rerun)).toHaveLength(3);
+    expect(JSON.stringify(b, null, 2).length).toBeLessThanOrEqual(EVIDENCE_TOTAL_CAP);
+    expect(renderHarnessEvidence(b).length).toBeLessThanOrEqual(EVIDENCE_TOTAL_CAP);
+    for (const [i, c] of b.commands.entries()) {
+      expect(c.logPath).toBeDefined();
+      expect(c.outputTail).toContain(`Executed 18 tests, with 2 failures (0 unexpected) in 0.5 seconds #g${i}`);
+      if (c.rerun) {
+        expect(c.rerun.logPath).toBe(ctx.paths.evidenceLogFile(file, i + 1, true));
+        expect(c.rerun.excerpt).toContain(`Test Case '-[App.FooTests testBar]' failed (0.002 seconds). #g${i}`);
+      }
+    }
+  });
+
+  it("A3: a forbid role's holdout decider denies Read of a produced log path (it is under the evidence dir)", async () => {
+    const ctx = makeCtx();
+    fs.writeFileSync(ctx.paths.holdout, "# Holdout\n- secret\n");
+    const out = await prepareHarnessEvidence(ctx, ctx.root, contract("npm test"), ctx.paths.evidenceFile("item-1", 1), fixed({ runCommandFn: seqRunner().fn }));
+    const logPath = out.bundle.commands[0]!.logPath!;
+    expect(logPath.startsWith(ctx.paths.evidence)).toBe(true);
+    const deny = makeHoldoutReadDecider(ctx, ctx.root);
+    expect(deny("Read", { file_path: logPath })).toBeTruthy();
+    expect(deny("Read", { file_path: path.relative(ctx.root, logPath) })).toBeTruthy();
+  });
+
+  it("A5: nine plain FILTER= lines (field shape) run first, in order, with no bare `make test` — bare and with `- `", () => {
+    // FIELD CAUSE (reproduced on a4d6f05): the contract's verify lines were PLAIN text with no backticks
+    // (`make test FILTER=CommentToolTests`, one per line). The extractor only read backtick spans and
+    // shell fences, so all nine were dropped — while `namesGate` still saw `make test` inside them and
+    // added the configured full `make test`, which then timed out in a cold worktree.
+    const ctx = makeCtx();
+    ctx.config.build.verifyCommands = ["make test"];
+    const names = ["CommentToolTests", "PostToolTests", "FeedTests", "AuthTests", "SyncTests", "CacheTests", "ImageTests", "PushTests", "SettingsTests"];
+    for (const marker of ["", "- "]) {
+      const plan = assembleEvidencePlan(ctx, verify(names.map((n) => `${marker}make test FILTER=${n}`)));
+      expect(plan.commands).toEqual(names.map((n) => `make test FILTER=${n}`));
+      expect(plan.contract).toEqual(plan.commands);
+    }
+  });
+
+  it("A7: a gate named only as the prefix of a narrower command is not added; prose still names it; contract first", () => {
+    const ctx = makeCtx();
+    ctx.config.build.verifyCommands = ["make test"];
+    expect(assembleEvidenceCommands(ctx, verify(["- `make test FILTER=A`", "- `make test FILTER=B`"]))).toEqual(["make test FILTER=A", "make test FILTER=B"]);
+    expect(assembleEvidenceCommands(ctx, verify(["- then run make test"]))).toEqual(["make test"]);
+    // Unextracted narrower mention in prose: still no bare gate (namesGate's prefix rule, not coversGate).
+    expect(assembleEvidenceCommands(ctx, verify(["- run make test FILTER=A to check"]))).toEqual([]);
+    const existing = makeCtx("existing");
+    existing.config.build.verifyCommands = ["make lint", "make test"];
+    existing.config.exercise.runExistingTests = true;
+    existing.config.exercise.existingTestCommand = "npm run lint";
+    expect(assembleEvidenceCommands(existing, verify(["- run make lint", "- `npm test`", "make test FILTER=Z"]))).toEqual([
+      "npm test",
+      "make test FILTER=Z",
+      "make lint",
+      "npm run lint",
+    ]);
+  });
+
+  it("A8: a timed-out row names the command, the limit and build.verifyTimeoutSeconds; timeoutLines has one line", async () => {
+    const ctx = makeCtx();
+    const r = seqRunner({ "npm test": [{ exitCode: null, timedOut: true, timeoutMs: 300_000 }] });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("npm run typecheck", "npm test"), fixed({ runCommandFn: r.fn }));
+    expect(b.status).toBe("mixed");
+    expect(noGateErrors(b)).toEqual([]);
+    const row = renderHarnessEvidence(b).split("\n").find((l) => l.startsWith("- `npm test`"))!;
+    for (const bit of ["`npm test`", "300s", "build.verifyTimeoutSeconds"]) expect(row).toContain(bit);
+    const lines = timeoutLines(b);
+    expect(lines).toHaveLength(1);
+    for (const bit of ["`npm test`", "300s", "build.verifyTimeoutSeconds"]) expect(lines[0]).toContain(bit);
+    expect(evidenceWarnings(b)).toEqual(lines);
+    expect(r.calls).toEqual(["npm run typecheck", "npm test"]); // a timeout is never rerun
+  });
+
+  it("A9: unfinishedTestGates — contract test commands that never finished, and every contrast", async () => {
+    const ctx = makeCtx();
+    ctx.config.build.verifyCommands = ["make test"];
+    const run = async (md: string, per: Record<string, (Outcome | Error)[]>) =>
+      unfinishedTestGates(await computeHarnessEvidence(ctx, "/ws", md, fixed({ runCommandFn: seqRunner(per).fn })));
+    const A = "make test FILTER=A";
+    expect(await run(verify([`- \`${A}\``]), { [A]: [{ exitCode: null, timedOut: true, timeoutMs: 300_000 }] })).toEqual([`\`${A}\` (timed out after 300s)`]);
+    expect(await run(verify([`- \`${A}\``]), { [A]: [{ exitCode: 127 }] })).toHaveLength(1);
+    expect(await run(verify([`- \`${A}\``]), { [A]: [new Error("spawn EAGAIN")] })).toEqual([`\`${A}\` (runner error: spawn EAGAIN)`]);
+    // Contrast 0: refused and skipped entries keep their own handling.
+    expect(await run(verify(['- `make test FILTER="A"`', "```bash", "for t in a; do", "done", "```"]), {})).toEqual([]);
+    // Contrast 1: an observed `make test` covers the narrower one.
+    expect(await run(verify([`- \`${A}\``, "- `make test`"]), { [A]: [{ exitCode: null, timedOut: true }] })).toEqual([]);
+    // Contrast 2: not a test command.
+    expect(await run(verify(["- `npm run typecheck`"]), { "npm run typecheck": [{ exitCode: null, timedOut: true }] })).toEqual([]);
+    // Contrast 3: a configured-only gate (named in prose, not a contract command).
+    expect(await run(verify(["- then run make test"]), { "make test": [{ exitCode: null, timedOut: true }] })).toEqual([]);
+    expect(["vitest run", "jest", "python -m pytest -q", "xcodebuild -scheme App test", "swift test", "npm test"].every(isTestCommand)).toBe(true);
+    expect(["npm run typecheck", "swift build", "tsc --noEmit"].some(isTestCommand)).toBe(false);
+  });
+
+  it("A14: fail-then-pass is FLAKY with the first result kept; fail-fail shows both; at most 3 reruns", async () => {
+    const ctx = makeCtx();
+    const flaky = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({
+      runCommandFn: seqRunner({ "npm test": [{ exitCode: 1, stdout: "first run: 1 failed" }, { exitCode: 0, stdout: "second run ok" }] }).fn,
+    }));
+    const c = flaky.commands[0]!;
+    expect(c).toMatchObject({ exitCode: 1, flaky: true, rerun: { command: "npm test", exitCode: 0 } });
+    expect(c.outputTail).toContain("first run: 1 failed");
+    expect(c.rerun!.excerpt).toContain("second run ok");
+    expect(flaky.gatesObserved).toBe(1);
+    const text = renderHarnessEvidence(flaky);
+    expect(text).toMatch(/- `npm test` → FLAKY .*exit 1/);
+
+    const both = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({
+      runCommandFn: seqRunner({ "npm test": [{ exitCode: 1, stdout: "boom one" }, { exitCode: 2, stdout: "boom two" }] }).fn,
+    }));
+    expect(both.commands[0]!.flaky).toBeUndefined();
+    const t2 = renderHarnessEvidence(both);
+    expect(t2).toContain("- `npm test` → exit 1");
+    expect(t2).toContain("rerun `npm test` → exit 2");
+    expect(t2).toContain("boom one");
+    expect(t2).toContain("boom two");
+    expect(t2).not.toMatch(/FLAKY \(failed/);
+
+    const timedOut = seqRunner({ "npm test": [{ exitCode: null, timedOut: true }] });
+    const tb = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({ runCommandFn: timedOut.fn }));
+    expect(tb.commands[0]!.rerun).toBeUndefined();
+    expect(timedOut.calls).toHaveLength(1);
+
+    const cmds = ["npm run a", "npm run b", "npm run c", "npm run d"];
+    const r = seqRunner(Object.fromEntries(cmds.map((x) => [x, [{ exitCode: 1 }]])));
+    const four = await computeHarnessEvidence(ctx, "/ws", contract(...cmds), fixed({ runCommandFn: r.fn }));
+    expect(four.commands.filter((x) => x.rerun)).toHaveLength(3);
+    expect(r.calls).toHaveLength(7);
+  });
+
+  it("A15: vitest reruns narrow to the failed files; unparseable output and unsafe names rerun the same command", async () => {
+    const out = " FAIL  test/b.test.ts > suite > breaks\n ✓ test/a.test.ts (3)\n Test Files  1 failed | 1 passed (2)";
+    const narrowed = narrowRerunCommand("vitest run test/a.test.ts test/b.test.ts", out);
+    expect(narrowed).toBe("vitest run test/b.test.ts");
+    expect(unsafeExecReason(narrowed, defaultConfig().build.verifyCommands)).toBeNull();
+    expect(narrowRerunCommand("vitest run", "no fail lines here")).toBe("vitest run");
+    expect(narrowRerunCommand("vitest run --reporter verbose", out)).toBe("vitest run --reporter verbose");
+    expect(narrowRerunCommand("npm test", out)).toBe("npm test");
+
+    const ctx = makeCtx();
+    const unsafeOut = " FAIL  test/a$(touch_pwned).test.ts > x";
+    expect(unsafeExecReason(narrowRerunCommand("vitest run", unsafeOut), ctx.config.build.verifyCommands)).toMatch(/forbidden token|metacharacter/);
+    const r = seqRunner({ "vitest run": [{ exitCode: 1, stdout: unsafeOut }] });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("vitest run"), fixed({ runCommandFn: r.fn }));
+    expect(r.calls).toEqual(["vitest run", "vitest run"]);
+    expect(b.commands[0]!.rerun!.command).toBe("vitest run");
+    // The positive case through the runner: the narrowed command is what reruns.
+    const r2 = seqRunner({ "vitest run test/a.test.ts test/b.test.ts": [{ exitCode: 1, stdout: out }] });
+    const b2 = await computeHarnessEvidence(ctx, "/ws", contract("vitest run test/a.test.ts test/b.test.ts"), fixed({ runCommandFn: r2.fn }));
+    expect(r2.calls).toEqual(["vitest run test/a.test.ts test/b.test.ts", "vitest run test/b.test.ts"]);
+    expect(b2.commands[0]!.rerun!.command).toBe("vitest run test/b.test.ts");
+  });
+
+  it("A10: a gate (or a rerun) that rewrites tracked files is named and restored to its pre-gate bytes, not HEAD", async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evtree-"));
+    const git = (...a: string[]) => execFileSync("git", ["-C", ws, ...a], { stdio: "pipe" });
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    fs.writeFileSync(path.join(ws, "Package.resolved"), "HEAD pins\n");
+    fs.writeFileSync(path.join(ws, "Rerun.lock"), "HEAD lock\n");
+    fs.writeFileSync(path.join(ws, "Other.swift"), "HEAD other\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+    // Uncommitted generator work before the gates: both must survive exactly.
+    fs.writeFileSync(path.join(ws, "Package.resolved"), "generator pins\n");
+    fs.writeFileSync(path.join(ws, "Other.swift"), "generator other\n");
+    const ctx = makeCtx();
+    const seen: Record<string, number> = {};
+    const fn: EvidenceDeps["runCommandFn"] = async (_w, command) => {
+      seen[command] = (seen[command] ?? 0) + 1;
+      if (command === "swift test") fs.writeFileSync(path.join(ws, "Package.resolved"), "rewritten by swift test\n");
+      if (command === "swift build" && seen[command] === 2) fs.writeFileSync(path.join(ws, "Rerun.lock"), "rewritten by the rerun\n");
+      return { ran: true, command, exitCode: command === "swift build" ? 1 : 0, stdout: "", stderr: "", timedOut: false };
+    };
+    const b = await computeHarnessEvidence(ctx, ws, contract("swift test", "swift build"), fixed({ runCommandFn: fn, treeFn: realEvidenceTreeDeps }));
+    expect(b.gateDirtied).toEqual([
+      { command: "swift test", files: ["Package.resolved"] },
+      { command: "swift build", rerun: true, files: ["Rerun.lock"] },
+    ]);
+    expect(fs.readFileSync(path.join(ws, "Package.resolved"), "utf8")).toBe("generator pins\n");
+    expect(fs.readFileSync(path.join(ws, "Rerun.lock"), "utf8")).toBe("HEAD lock\n");
+    expect(fs.readFileSync(path.join(ws, "Other.swift"), "utf8")).toBe("generator other\n");
+    const block = renderHarnessEvidence(b);
+    expect(block).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
+    expect(block).toMatch(/gate rerun `swift build` changed tracked file\(s\) Rerun\.lock/);
+    expect(evidenceWarnings(b).filter((l) => l.includes("restored to their pre-gate bytes"))).toHaveLength(2);
+    fs.rmSync(ws, { recursive: true, force: true });
+  }, 30_000);
+
+  it("a hand-built FLAKY entry renders its first exit, and a passing rerun never counts as a finished-gate gap", () => {
+    const base: EvidenceCommand = { command: "make test FILTER=A", ran: true, exitCode: 1, timedOut: false, durationMs: 1, outputTail: "", source: "contract" };
+    const bundle: EvidenceBundle = {
+      headSha: "a", dirty: false, createdAt: "t", status: "ran", gatesObserved: 1,
+      commands: [{ ...base, flaky: true, rerun: { command: base.command, exitCode: 0, timedOut: false, durationMs: 1, excerpt: "" } }],
+    };
+    expect(unfinishedTestGates(bundle)).toEqual([]);
+    expect(renderHarnessEvidence(bundle)).toMatch(/FLAKY \(failed, then passed on the rerun — not a pass\) · first run exit 1/);
   });
 });

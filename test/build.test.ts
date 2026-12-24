@@ -3972,3 +3972,47 @@ describe("cmdBuild — a round with verdictWriteError (rr-report)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("cmdBuild — rr-evidence: an inspect FAIL with 15/16 un-run is a GRADED fail", () => {
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+  const LOW = { design: 10, originality: 10, craft: 10, functionality: 10 };
+  const inspectMode = { requested: "inspect", effective: "inspect" } as const;
+  const inspectFail = () => {
+    const v = unrunVerdict(16, 15, { verdict: "fail", scores: LOW, weightedTotal: 10 });
+    v.assertions[0]!.pass = false;
+    return evalOut(false, { verdict: v, evaluatorMode: inspectMode });
+  };
+
+  it("A13: streaks advance and it pivots (not inconclusive); the same fail in exercise mode stays inconclusive", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 4 });
+    const deps: Partial<BuildDeps> = { ...baseDeps(), decompose: async () => one, generateItem: async () => genOut(), evaluateItem: async () => inspectFail() };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    const rows = readAttemptLedger(buildAttemptLedgerPath(ctx.paths, ctx.store.data.build.runId!, "item-001"));
+    expect(rows.some((r) => r.decision === "pivot")).toBe(true);
+    expect(rows.every((r) => !String(r.reason).includes("inconclusive"))).toBe(true);
+    expect(ctx.store.data.build.items["item-001"]!.pivots).toBeGreaterThan(0);
+
+    const ex = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 2 });
+    const exFail = () => ({ ...inspectFail(), evaluatorMode: { requested: "exercise", effective: "exercise" } as const });
+    await cmdBuild(ex.ctx, { workspaceOverride: ex.dir }, { ...baseDeps(), decompose: async () => one, generateItem: async () => genOut(), evaluateItem: async () => exFail() });
+    const exRows = readAttemptLedger(buildAttemptLedgerPath(ex.ctx.paths, ex.ctx.store.data.build.runId!, "item-001"));
+    expect(exRows.every((r) => String(r.reason).includes("inconclusive"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(ex.dir, { recursive: true, force: true });
+  });
+
+  it("A13: an inspect second-opinion FAIL with 15/16 un-run is a real disagreement — it demotes the accept", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+    ctx.config.evaluator.secondOpinion.enabled = true;
+    ctx.config.roles.evaluatorSecond = { backend: "codex", model: "gpt-5.5" };
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      decompose: async () => one,
+      generateItem: async () => genOut(),
+      evaluateItem: async (args) => ((args.role as { model?: string } | undefined)?.model === "gpt-5.5" ? inspectFail() : evalOut(true)),
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(ctx.store.data.build.items["item-001"]!.status).not.toBe("passed");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

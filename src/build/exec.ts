@@ -17,9 +17,11 @@ import { endGroup, groupAlive, isRegisteredGroup, spawnGroup, unregisterGroup, t
  *     are rejected by default): a command that fails any rule is REPORTED as unsafe and
  *     never spawned.
  *   - `extractVerifyEntries` / `extractVerifyCommands` — pull the commands out of a
- *     contract's "## I will verify by" section: inline backtick spans and shell fences
- *     only (prose list items, bold labels, lone file paths and post-arrow output are not
- *     commands; a script fence is skipped as a "script block"), bounded to that section.
+ *     contract's "## I will verify by" section: inline backtick spans, shell fences and
+ *     plain lines that are a configured gate plus argument tokens (prose list items, bold
+ *     labels, table label cells, lone file paths and post-arrow output are not commands; a
+ *     script fence is skipped as a "script block"), bounded to that section; every line
+ *     that gave no command is reported in `rejected` with why.
  *   - `lintVerifyCommands` — the static (no-spawn) lint of those commands.
  *   - `classifyExec` — usage error (command not found / unknown flag / usage text)
  *     vs. behavioral failure vs. ok.
@@ -224,6 +226,9 @@ export async function runVerifyCommand(
     capFrom?: "head" | "tail";
     /** Process-group seams (`kill`, platform, grace) — tests fake them; see `src/util/procGroup.ts`. */
     group?: ProcGroupDeps & { graceMs?: number };
+    /** Receives EVERY output chunk, uncapped (the evidence bundle's full log). The returned
+     *  stdout/stderr stay capped exactly as without it; a throwing sink is ignored. */
+    sink?: (chunk: string, stream: "stdout" | "stderr") => void;
   } = {}
 ): Promise<ExecOutcome> {
   const cmd = command.trim();
@@ -281,11 +286,20 @@ export async function runVerifyCommand(
     });
     // Head mode: stop accumulating after cap chars (memory bounded to cap).
     // Tail mode: rolling buffer — keep only the last cap chars so memory stays bounded to cap.
+    const toSink = (chunk: string, stream: "stdout" | "stderr") => {
+      try {
+        opts.sink?.(chunk, stream);
+      } catch {
+        // a broken sink must never change the run's outcome
+      }
+    };
     child.stdout!.on("data", (d: Buffer) => {
+      toSink(d.toString(), "stdout");
       if (capFrom === "tail") { stdout = (stdout + d.toString()).slice(-cap); }
       else { if (stdout.length < cap) stdout += d.toString(); }
     });
     child.stderr!.on("data", (d: Buffer) => {
+      toSink(d.toString(), "stderr");
       if (capFrom === "tail") { stderr = (stderr + d.toString()).slice(-cap); }
       else { if (stderr.length < cap) stderr += d.toString(); }
     });
@@ -317,6 +331,9 @@ export async function runVerifyCommand(
 export interface VerifyExtractOptions {
   root?: string;
   isFile?: (absPath: string) => boolean;
+  /** The project's `build.verifyCommands`. A PLAIN line (no backticks) whose whole text is one of
+   *  these followed only by argument-shaped tokens (`make test FILTER=X`) is a command. */
+  gates?: string[];
 }
 
 /** A verify-section block the extractor recognised but will not hand to the executor. */
@@ -325,12 +342,30 @@ export interface VerifySkip {
   reason: string;
 }
 
+/** A verify-section line the extractor read and found no command in, and why. */
+export interface VerifyReject {
+  text: string;
+  reason: string;
+}
+
 /** What {@link extractVerifyEntries} found. `scanText` is the section's text with non-shell fences,
- *  script fences and every post-arrow annotation removed — what a configured gate may be NAMED in. */
+ *  script fences and every post-arrow annotation removed — what a configured gate may be NAMED in.
+ *  `rejected` names each line that yielded no command (the `auto` mode reason quotes it);
+ *  `missingSection` is set when the contract has no `## I will verify by` heading at all. */
 export interface VerifyEntries {
   commands: string[];
   skipped: VerifySkip[];
   scanText: string;
+  rejected: VerifyReject[];
+  missingSection: boolean;
+}
+
+/**
+ * A token that may follow a configured gate as its ARGUMENT — `KEY=VALUE`, a flag, or a path — so
+ * `make test FILTER=X` is a narrower run of `make test`, while `make test passes` is prose about it.
+ */
+export function isArgumentToken(tok: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok) || /^-{1,2}[A-Za-z0-9]/.test(tok) || tok.includes("/") || /^[\w.-]+\.[A-Za-z0-9]{1,5}$/.test(tok);
 }
 
 /** Skip reason for a fence that only makes sense as one shell script (see {@link isScriptFence}). */
@@ -381,38 +416,120 @@ const BOLD_LABEL = /^\*\*[^*]+\*\*:?$/;
  *  labels (plain or backticked). A single-token span counts as a command only there: mid-prose, a
  *  one-word span (`cmp`, `tsc`) is a mention, not an instruction. */
 function isLeadingPosition(prefix: string): boolean {
-  let rest = prefix.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s*/, "");
+  return stripScaffolding(prefix).trim() === "";
+}
+
+/** The text after the list scaffolding: list marker, checkbox, and any bold labels. */
+function stripScaffolding(text: string): string {
+  let rest = text.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s*/, "");
   for (;;) {
     const next = rest.replace(/^\s*(?:\*\*[^*]+\*\*:?|`\*\*[^`]*\*\*:?`:?)\s*/, "");
     if (next === rest) break;
     rest = next;
   }
-  return rest.trim() === "";
+  return rest;
+}
+
+/** What may sit BETWEEN two command spans on one line for the second to be a command too:
+ *  `` `a`, `b` ``, `` `a` and `b` ``, `` `a` then `b` ``. Anything else (`prints`, `exits`) ends the list. */
+const SPAN_SEPARATOR = /^[\s,]*(?:(?:and|or|then)\b[\s,]*)?$/i;
+
+/** A plain (unbackticked) line that IS a configured gate, optionally narrowed by argument tokens. */
+function plainGateCommand(text: string, gates: readonly string[]): string | null {
+  const words = stripScaffolding(text).trim().split(/\s+/).filter(Boolean);
+  for (const raw of gates) {
+    const gate = raw.trim().split(/\s+/).filter(Boolean);
+    if (!gate.length || words.length < gate.length) continue;
+    if (!gate.every((g, i) => words[i] === g)) continue;
+    if (words.slice(gate.length).every(isArgumentToken)) return words.join(" ");
+  }
+  return null;
+}
+
+/** A table cell's command must start like one: a known runner, a path to a tool, or a configured
+ *  gate. A label cell (`` `Suite 1` ``) is not a command. */
+function runnerLike(cmd: string, gates: readonly string[]): boolean {
+  const argv0 = cmd.split(/\s+/)[0] ?? "";
+  return ALLOW_ARGV0.has(path.basename(argv0)) || argv0.includes("/") || gates.some((g) => g.trim() && (cmd === g.trim() || cmd.startsWith(`${g.trim()} `)));
+}
+
+/** A markdown table's header/body separator row (`|---|:---:|`). */
+const TABLE_SEPARATOR = /^\|?[\s:|-]+\|?$/;
+
+interface LineRules {
+  isLonePath: (span: string) => boolean;
+  gates: readonly string[];
+}
+
+/**
+ * The commands on one non-fence line (or one table cell), or why it gave none. Spans before the
+ * first `→`/`->` only. The first qualifying span is a command; a later span is one too when only
+ * separators ({@link SPAN_SEPARATOR}) sit between it and the previous command. A line with no
+ * backtick span counts only through {@link plainGateCommand}.
+ */
+function lineCommands(line: string, rules: LineRules): { commands: string[]; reject?: string } {
+  const cut = arrowIndex(line);
+  const spans = [...line.matchAll(/`([^`]+)`/g)];
+  const before = spans.filter((m) => m.index! < cut);
+  const commands: string[] = [];
+  let reject: string | undefined;
+  let prevEnd = -1;
+  for (const m of before) {
+    if (prevEnd >= 0 && !SPAN_SEPARATOR.test(line.slice(prevEnd, m.index))) break;
+    const span = m[1]!.trim();
+    if (!span || BOLD_LABEL.test(span)) continue;
+    if (rules.isLonePath(span)) {
+      reject ??= `\`${clipSkip(span)}\` is a lone path to a data file, not a command`;
+      continue;
+    }
+    if (prevEnd < 0 && !/\s/.test(span) && !isLeadingPosition(line.slice(0, m.index))) {
+      reject ??= `one-word span \`${clipSkip(span)}\` mid-prose is a mention, not a command`;
+      continue;
+    }
+    commands.push(span);
+    prevEnd = m.index! + m[0].length;
+  }
+  if (commands.length) return { commands };
+  if (!before.length) {
+    const plain = plainGateCommand(line.slice(0, cut), rules.gates);
+    if (plain) return { commands: [plain] };
+    if (spans.length) return { commands: [], reject: "only spans after →/-> (expected output, not a command)" };
+    return { commands: [], reject: "prose with no backtick command span (and not a configured build.verifyCommands entry)" };
+  }
+  return { commands: [], reject: reject ?? "no backtick span is a command (bold labels only)" };
 }
 
 /**
  * Extract the runnable commands from a contract's "## I will verify by" section — and ONLY that
  * section (it ends at the next heading; a `#` line inside a fence is not a heading). Commands come
- * from two places only, because everything else in the section is prose a model wrote for a reader
+ * from three places only, because everything else in the section is prose a model wrote for a reader
  * and the executor refusing 13 "commands" of it hides the real gates:
- *   - inline lines: the FIRST qualifying backtick span before any `→`/`->` annotation (later spans
- *     are expected outputs, e.g. "prints \`5\`"). Not qualifying: a span that is only a bold label,
- *     a lone path to an existing non-executable file, and a single-token span after prose words.
- *     A line with no backtick span — an unbackticked list item included — is never a command;
+ *   - inline lines: the FIRST qualifying backtick span before any `→`/`->` annotation, plus each later
+ *     span joined to the previous command only by separators (`,`, `and`, `or`, `then`); any other
+ *     word ends the list ("prints \`5\`" is expected output). Not qualifying: a span that is only a
+ *     bold label, a lone path to an existing non-executable file, and a single-token span after
+ *     prose words. A table row is read cell by cell, and only a cell that starts like a command
+ *     ({@link runnerLike}) counts — a label cell (`` `Suite 1` ``) does not;
+ *   - plain lines with NO backtick span: only a configured `build.verifyCommands` entry followed by
+ *     argument-shaped tokens ({@link plainGateCommand}, e.g. `make test FILTER=X`). Other prose
+ *     ("then run make test") is never a command;
  *   - shell fences (no info string, or sh/bash/shell/zsh/console): each non-empty, non-`#` line is
  *     one command, a leading `$ ` stripped. A script fence ({@link isScriptFence}) gives no
- *     commands and one {@link SCRIPT_BLOCK} skip; any other fence gives nothing and is not recorded.
+ *     commands and one {@link SCRIPT_BLOCK} skip; any other fence gives nothing and is `rejected`.
  * A contract without the section (or with no commands) yields no commands — no probe, no gate.
+ * Every non-blank line that gave no command is in `rejected` with its reason.
  */
 export function extractVerifyEntries(contractMd: string, opts: VerifyExtractOptions = {}): VerifyEntries {
-  const out: VerifyEntries = { commands: [], skipped: [], scanText: "" };
+  const out: VerifyEntries = { commands: [], skipped: [], scanText: "", rejected: [], missingSection: false };
   const lines = contractMd.split("\n");
   const start = lines.findIndex((l) => /^#{1,6}\s+I will verify by\b/i.test(l.trim()));
-  if (start < 0) return out;
+  if (start < 0) return { ...out, missingSection: true };
   const isFile = opts.isFile ?? realIsDataFile;
   const isLonePath = (span: string) => opts.root !== undefined && !/\s/.test(span) && isFile(path.resolve(opts.root, span));
+  const rules: LineRules = { isLonePath, gates: opts.gates ?? [] };
+  const reject = (text: string, reason: string) => out.rejected.push({ text: clipSkip(text), reason });
   const scan: string[] = [];
-  let fence: { marker: string; shell: boolean; body: string[] } | undefined;
+  let fence: { marker: string; info: string; shell: boolean; body: string[] } | undefined;
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i]!;
     const t = line.trim();
@@ -420,8 +537,10 @@ export function extractVerifyEntries(contractMd: string, opts: VerifyExtractOpti
       const close = t.match(/^(`{3,}|~{3,})$/);
       if (close && close[1]![0] === fence.marker[0] && close[1]!.length >= fence.marker.length) {
         const body = fence.body.filter((l) => l.trim() && !l.trim().startsWith("#"));
-        if (!fence.shell || !body.length) {
-          // output/data fence, or an empty one: contributes nothing
+        if (!body.length) {
+          // an empty fence contributes nothing
+        } else if (!fence.shell) {
+          reject(`${fence.marker}${fence.info} ${body[0]!.trim()}`, `a \`${fence.info}\` fence is output/data, not a shell fence`);
         } else if (isScriptFence(body)) {
           out.skipped.push({ text: clipSkip(body[0]!.trim()), reason: SCRIPT_BLOCK });
         } else {
@@ -439,21 +558,25 @@ export function extractVerifyEntries(contractMd: string, opts: VerifyExtractOpti
     }
     const open = t.match(/^(`{3,}|~{3,})\s*([^\s`]*)/);
     if (open) {
-      fence = { marker: open[1]!, shell: SHELL_FENCE_INFO.has(open[2]!.toLowerCase()), body: [] };
+      fence = { marker: open[1]!, info: open[2]!, shell: SHELL_FENCE_INFO.has(open[2]!.toLowerCase()), body: [] };
       continue;
     }
     if (/^#{1,6}\s/.test(t)) break; // next heading → section over
     const cut = arrowIndex(line);
     scan.push(line.slice(0, cut));
-    for (const m of line.matchAll(/`([^`]+)`/g)) {
-      if (m.index! >= cut) break;
-      const span = m[1]!.trim();
-      if (!span || BOLD_LABEL.test(span)) continue;
-      if (isLonePath(span)) continue;
-      if (!/\s/.test(span) && !isLeadingPosition(line.slice(0, m.index))) continue;
-      out.commands.push(span);
-      break;
+    if (!t) continue;
+    if (t.startsWith("|")) {
+      if (TABLE_SEPARATOR.test(t)) continue;
+      // Cell by cell: a label cell never shadows the command cell beside it.
+      const cells = t.replace(/^\|/, "").replace(/\|$/, "").split("|");
+      const found = cells.flatMap((cell) => lineCommands(cell, rules).commands.filter((c) => runnerLike(c, rules.gates)));
+      if (found.length) out.commands.push(...found);
+      else reject(t, "table row with no cell that starts like a command (label cells are not commands)");
+      continue;
     }
+    const got = lineCommands(line, rules);
+    if (got.commands.length) out.commands.push(...got.commands);
+    else if (got.reject) reject(t, got.reject);
   }
   // An unclosed fence runs to the end of the document in markdown, so none of it is verify prose.
   if (fence?.shell && fence.body.some((l) => l.trim())) {
@@ -506,7 +629,8 @@ function sparraOperandReason(cmd: string): string | null {
  */
 export function lintVerifyCommands(contractMd: string, allowPrefixes: string[] = [], opts: VerifyExtractOptions = {}): VerifyLintFinding[] {
   const out: VerifyLintFinding[] = [];
-  for (const cmd of extractVerifyCommands(contractMd, opts)) {
+  // The allowlist IS the configured gates, so a plain `make test FILTER=X` line is linted too.
+  for (const cmd of extractVerifyCommands(contractMd, { gates: allowPrefixes, ...opts })) {
     const reason = sparraOperandReason(cmd) ?? unsafeExecReason(cmd, allowPrefixes);
     if (reason) out.push({ command: cmd.slice(0, VERIFY_LINT_COMMAND_LEN), reason });
     if (out.length >= VERIFY_LINT_MAX) break;

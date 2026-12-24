@@ -107,7 +107,7 @@ Per-role extras, offered only when relevant:
 | Mode | What the judge does | Recommend when |
 |---|---|---|
 | `auto` (default) | Picks per attempt: `evidence` for a Codex (OS-sandboxed) judge on Swift/Xcode without `danger-full-access` when there's a command to run; else `exercise` on Claude, for `web`/`ios`/`computer-use`, or when the contract has no commands to run; otherwise `evidence` | Almost always. It also adapts after a backend fallback. |
-| `evidence` | The harness runs the contract's verify commands and the existing suite once, unsandboxed, and hands the judge a `[HARNESS EVIDENCE]` bundle; the judge grades from it plus the code and may probe further | Pin it for a Codex/agy judge on a CLI/library project if you want it regardless of `auto`. |
+| `evidence` | The harness runs the contract's verify commands first, then the named gates and the existing suite, unsandboxed (a failing gate gets one rerun; fail-then-pass is FLAKY), and hands the judge a `[HARNESS EVIDENCE]` bundle; the judge grades from it plus the code and may probe further | Pin it for a Codex/agy judge on a CLI/library project if you want it regardless of `auto`. |
 | `exercise` | The judge runs everything itself | A Claude judge, or a Codex judge whose sandbox can run the suite. Not a Codex judge on Swift/Xcode unless `exercise.sandbox: danger-full-access` in a linked worktree — prefer `evaluator.mode: evidence` there. |
 | `inspect` | Read-only, runs nothing; runtime-only assertions come back un-run | Docs/config-only work or a quick pre-screen. Explicit opt-in only. |
 

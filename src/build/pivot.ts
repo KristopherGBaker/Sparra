@@ -3,6 +3,7 @@ import type { ItemState } from "../state.ts";
 import { assertionKey, assertionKeySet } from "./assertionId.ts";
 import { RUBRIC_CRITERIA, type AssertionId, type Verdict } from "./types.ts";
 import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
+import type { EffectiveEvaluatorMode } from "./evaluatorMode.ts";
 
 /** A criterion scoring below this counts toward the GAN-pivot streak (formerly `pivot.threshold`). */
 export const PIVOT_THRESHOLD = 50;
@@ -22,16 +23,17 @@ export interface PivotDecision {
  * If any single criterion has stayed below the threshold for N consecutive rounds,
  * signal a pivot (discard & restart the item from scratch rather than patching).
  */
-export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config: SparraConfig): PivotDecision {
+export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config: SparraConfig, mode?: EffectiveEvaluatorMode): PivotDecision {
   // A BLOCKED exercise is inconclusive (environment, not the artifact) — it must not move the
   // GAN-pivot machinery at all: don't advance any streak, never pivot. Keeps correct work from
   // being discarded just because the exercise couldn't run.
   if (verdict.exerciseStatus === "blocked") {
     return { pivot: false, criterion: undefined, streaks: { ...item.criterionFailStreak } };
   }
-  // So is an UNGRADED one — every assertion, or more than `evaluator.maxUnrunFraction` of them, un-run.
+  // So is an UNGRADED one — every assertion, or more than `evaluator.maxUnrunFraction` of them, un-run
+  // (the share part does not apply to an `inspect` verdict: `mode` is the round's effective mode).
   const max = config.evaluator?.maxUnrunFraction ?? DEFAULT_MAX_UNRUN_FRACTION;
-  if (unrunShare(verdict.assertions, verdict.unrunAssertionIds, max).ungraded) {
+  if (unrunShare(verdict.assertions, verdict.unrunAssertionIds, max, mode).ungraded) {
     return { pivot: false, criterion: undefined, streaks: { ...item.criterionFailStreak } };
   }
   const streaks = { ...item.criterionFailStreak };
@@ -59,7 +61,8 @@ export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config
  * feeding the escalation register (`ASSERTION_ESCALATE_AFTER`) in the patch branch.
  *
  * Mirrors `updateStreaksAndDecide`'s guards: a BLOCKED exercise or an UNGRADED verdict (all-un-run,
- * or mostly un-run — above `maxUnrunFraction`, default 0.5) is inconclusive (environment, not the
+ * or mostly un-run — above `maxUnrunFraction`, default 0.5, except in `inspect` `mode`, which is exempt
+ * from the mostly-un-run part) is inconclusive (environment, not the
  * artifact) and advances NO streak. Otherwise each FAILED, RUN
  * (non-un-run) assertion's streak increments; every OTHER previously-tracked id that carries a live
  * signal this round (passed, or simply not failing/absent) resets to 0 — exactly as
@@ -70,11 +73,12 @@ export function updateStreaksAndDecide(item: ItemState, verdict: Verdict, config
 export function updateAssertionStreaks(
   item: ItemState,
   verdict: Verdict,
-  maxUnrunFraction: number = DEFAULT_MAX_UNRUN_FRACTION
+  maxUnrunFraction: number = DEFAULT_MAX_UNRUN_FRACTION,
+  mode?: EffectiveEvaluatorMode
 ): Record<string, number> {
   const streaks = { ...(item.assertionFailStreak ?? {}) };
   if (verdict.exerciseStatus === "blocked") return streaks;
-  if (unrunShare(verdict.assertions, verdict.unrunAssertionIds, maxUnrunFraction).ungraded) return streaks;
+  if (unrunShare(verdict.assertions, verdict.unrunAssertionIds, maxUnrunFraction, mode).ungraded) return streaks;
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   // Keys of the ids that FAILED with a live signal this round (un-run ids are no-signal, excluded).
   const failing = new Set(verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id))).map((a) => assertionKey(a.id)));

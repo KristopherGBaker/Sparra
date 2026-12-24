@@ -19,6 +19,8 @@ import type { Ctx } from "../src/context.ts";
 import type { WorkItem } from "../src/build/types.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
+import { realIntegrityDeps } from "../src/build/integrity.ts";
+import { evidenceRunner, makeEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
 
 async function makeCtx(): Promise<{ ctx: Ctx; dir: string }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-eval-"));
@@ -2207,6 +2209,125 @@ describe("evaluateItem — idle watchdog (rr-procs)", () => {
     expect(out.verdict.verdict).toBe(normal.verdict.verdict);
     expect(out.verdict.weightedTotal).toBe(normal.verdict.weightedTotal);
     expect(out.verdict.notes).not.toBe("infra-idle");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("rr-evidence — evaluateItem", () => {
+  const A = "make test FILTER=A";
+  const CONTRACT = `## Item\nx\n\n## I will verify by\n- \`${A}\`\n- \`npm run typecheck\`\n\n## Assertions\n1. y\n`;
+  async function run(ctx: Ctx, workspaceDir: string, over: Partial<Parameters<typeof evaluateItem>[0]>, resultText = passJson(), onSession?: () => void) {
+    const rec = recorder(resultText);
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: CONTRACT, workspaceDir, round: 1, traceDir: path.join(ctx.root, "trace"), traceSeq: 1,
+      runSessionFn: async (p) => {
+        onSession?.();
+        return rec.fn(p);
+      },
+      integrityDeps: cleanIntegrityDeps, evaluatorMode: "evidence", ...over,
+    });
+    return { out, rec, md: fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8") };
+  }
+
+  it("A8+A9: a timed-out contract test gate is named with the knob and blocks the pass; contrasts pass", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidenceRunner({ [A]: { exitCode: null, timedOut: true, timeoutMs: 300_000 } });
+    const { out, md } = await run(ctx, dir, { harnessEvidenceDeps: { ...ev.deps, treeFn: NO_TREE } });
+    expect(out.verdict.verdict).toBe("fail");
+    expect(out.verdict.failReason).toContain("unfinished test gate");
+    const warnLine = md.split("\n").find((l) => l.startsWith("- warning:") && l.includes("timed out after"))!;
+    for (const bit of [`\`${A}\``, "300s", "build.verifyTimeoutSeconds"]) expect(warnLine).toContain(bit);
+    // Contrast: the same gate finished → the pass stands.
+    const okRun = await run(ctx, dir, { harnessEvidenceDeps: { ...evidenceRunner().deps, treeFn: NO_TREE } });
+    expect(okRun.out.verdict.verdict).toBe("pass");
+    // Contrast: only the typecheck (not a test command) timed out → the rule doesn't fire.
+    const tc = await run(ctx, dir, { harnessEvidenceDeps: { ...evidenceRunner({ "npm run typecheck": { exitCode: null, timedOut: true } }).deps, treeFn: NO_TREE } });
+    expect(tc.out.verdict.verdict).toBe("pass");
+    expect(tc.md).toContain("build.verifyTimeoutSeconds");
+    // A non-timeout unfinished gate (127) fires too.
+    const missing = await run(ctx, dir, { harnessEvidenceDeps: { ...evidenceRunner({ [A]: { exitCode: 127 } }).deps, treeFn: NO_TREE } });
+    expect(missing.out.verdict.failReason).toContain("unfinished test gate");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A3: on a worktree-snapshot run (cwd ≠ project root) the judge's read scope admits the log path, and its hooks don't deny it", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-evsnap-"));
+    const { out, rec } = await run(ctx, ws, { harnessEvidenceDeps: { ...evidenceRunner().deps, treeFn: NO_TREE } });
+    const bundle = JSON.parse(fs.readFileSync(out.evidencePath!, "utf8"));
+    const logPath: string = bundle.commands[0].logPath;
+    expect(fs.existsSync(logPath)).toBe(true);
+    const req = rec.calls[0]!;
+    expect(req.cwd).toBe(ws);
+    expect([req.cwd, ...(req.additionalDirectories ?? [])].some((d) => logPath.startsWith(path.resolve(d) + path.sep))).toBe(true);
+    const cb = req.hooks!.PreToolUse![0]!.hooks[0]!;
+    const decision: any = await cb({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: logPath } } as any, "id", {} as any);
+    expect(decision?.hookSpecificOutput?.permissionDecision).not.toBe("deny");
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A10+A11: a gate-dirtied Package.resolved is named and restored before the judge; only the judge's own write is a violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.store.data.build.branch = "sparra/x";
+    ctx.config.exercise.sandbox = "workspace-write";
+    const repo = makeEvidenceRepo();
+    const contract = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+    let atSession = "";
+    const rec = recorder(passJson());
+    const evalOnce = (onSession: () => void) =>
+      evaluateItem({
+        ctx, item: ITEM, contractText: contract, workspaceDir: repo.ws, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+        runSessionFn: async (p) => {
+          onSession();
+          return rec.fn(p);
+        },
+        integrityDeps: realIntegrityDeps(), evaluatorMode: "evidence", harnessEvidenceDeps: evidenceRunner({}, repo.ws).deps,
+      });
+    const out = await evalOnce(() => (atSession = repo.read("Package.resolved")));
+    expect(atSession).toBe("generator pins\n"); // restored to the pre-gate bytes BEFORE the judge started
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(out.verdict.verdict).toBe("pass");
+    expect(out.verdict.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
+    const md = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
+    expect(md).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
+    expect(rec.calls[0]!.prompt).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
+    expect(JSON.parse(fs.readFileSync(out.evidencePath!, "utf8")).gateDirtied).toEqual([{ command: "swift test", files: ["Package.resolved"] }]);
+    // A11: the judge's own write to a tracked file is still a violation.
+    const judged = await evalOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
+    expect(judged.verdict.verdict).toBe("fail");
+    expect(judged.verdict.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);
+    repo.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 60_000);
+
+  it("A13: inspect — 15/16 un-run passes with the reading line; exercise fails ungraded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const insp = await run(ctx, dir, { evaluatorMode: "inspect" }, passJson(16, 15));
+    expect(insp.out.verdict.verdict).toBe("pass");
+    expect(insp.out.verdict.failReason).toBeUndefined();
+    expect(insp.md).toContain("- inspect: runtime assertions were judged by reading or from conductor-supplied evidence, not run by the judge (15/16 assertions un-run)");
+    const ex = await run(ctx, dir, { evaluatorMode: "exercise" }, passJson(16, 15));
+    expect(ex.out.verdict.verdict).toBe("fail");
+    expect(ex.out.verdict.failReason).toContain("ungraded: 15/16");
+    expect(ex.md).not.toContain("- inspect:");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A16: auto with only rejected verify lines reaches evaluatorMode.reason and the verdict's mode line", async () => {
+    const { ctx, dir } = await makeCtx();
+    // `tsc` is not a configured gate here, so "use `tsc` here" names nothing to run.
+    ctx.config.build.verifyCommands = ["npm test"];
+    const md = "## Item\nx\n\n## I will verify by\n- run the whole suite\n```text\nexit 0\n```\nuse `tsc` here\n\n## Assertions\n1. y\n";
+    const rec = recorder(passJson());
+    const out = await evaluateItem({
+      ctx, item: ITEM, contractText: md, workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+      role: { backend: "codex", model: "gpt" }, runSessionFn: rec.fn, integrityDeps: cleanIntegrityDeps, evaluatorMode: "auto",
+    });
+    expect(out.evaluatorMode!.effective).toBe("exercise");
+    for (const bit of ["- run the whole suite", "`text` fence", "one-word span `tsc`"]) expect(out.evaluatorMode!.reason).toContain(bit);
+    const verdict = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
+    expect(verdict.split("\n").find((l) => l.startsWith("- evaluator mode:"))).toContain("rejected verify lines: \"- run the whole suite\"");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

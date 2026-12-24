@@ -233,7 +233,7 @@ validator). A blank addendum is absent. The loop ledger records only `addendum: 
 
 **Verify lint (`verifyLint`).** After a `contract-generator` persists its contract, and after a
 `contract-evaluator` run, the runner statically lints the contract's "I will verify by" lines — the
-commands the shared extractor takes (backtick spans and shell fences only; lone paths resolve in the
+commands the shared extractor takes (backtick spans, shell fences and plain configured-gate lines; lone paths resolve in the
 run's `workspace`), each through the executor's own `unsafeExecReason` with `build.verifyCommands`,
 no spawn. A command with a `.sparra/` operand (`test -f .sparra/reports/x.md`, `cat ./.sparra/…`,
 `--file=.sparra/…`) is flagged first, even when the allowlist admits it: `.sparra/` is gitignored, so
@@ -350,7 +350,7 @@ footgun) falls back to the config default, as does omitting it.
 `evaluatorMode` (`inspect|evidence|exercise|auto`; CLI `--evaluator-mode <m>` on `role run --kind
 evaluator` and `eval`; **evaluator only**) sets `evaluator.mode` for that one call — how the judge
 obtains its evidence: `exercise` (it runs the gates), `evidence` (the runner runs the contract's verify
-commands once and the judge grades that `[HARNESS EVIDENCE]` bundle, whose status drives
+commands — a failing gate once more — and the judge grades that `[HARNESS EVIDENCE]` bundle, whose status drives
 `exerciseStatus`), `inspect` (read-only, nothing executed, runtime-only assertions un-run) or `auto`
 (re-resolved per fallback attempt: `exercise` on Claude / a web·ios·computer-use mechanism / a contract
 with nothing to run, else `evidence`). An unknown value, or any other role, is rejected before the
@@ -523,7 +523,7 @@ the run ended**, and every writer result carries:
   from the contract, before the round.
 - **`evidencePath`** (evaluator only) — the runner-owned **harness evidence** bundle: the
   contract's verify commands (+ the `build.verifyCommands` entries the verify section names, + the
-  existing-suite command) the runner ran ONCE in the graded workspace before the session, as JSON
+  existing-suite command) the runner ran in the graded workspace before the session (a failing gate reruns once; fail-then-pass is `flaky`), as JSON
   under `.sparra/evidence/` (see [build-loop](build-loop.md#evaluator-modes)). Present only when the
   FINAL attempt ran in `evidence` mode (`evaluatorMode`, or `auto` on Codex/agy) and the write
   succeeded. Holdout-safe (a path; commands come from the contract/config only).
@@ -808,7 +808,10 @@ as before); you now get **both**.
 computes it from the inputs it decided the verdict on: the model's own `fail`, a score below the
 threshold, a blocked exercise, every assertion un-run, most assertions un-run
 (`ungraded: 22/24 assertions un-run (> 50%)` — above `evaluator.maxUnrunFraction`, default 0.5, a
-verdict can't pass: it was ungraded for environment reasons), an integrity violation
+verdict can't pass: it was ungraded for environment reasons; an `inspect` run is exempt from this
+mostly-un-run part, and its verdict carries a `- inspect:` line saying its runtime assertions were judged
+by reading or from conductor-supplied evidence), an unfinished contract test gate in `evidence` mode
+(`unfinished test gate: \`make test FILTER=A\` (timed out after 300s)`), an integrity violation
 (`integrity violation (N artifact file(s) reverted)`, `(N submodule(s) changed)`, or both — a git
 submodule is judged by commit + dirty state and never counted as a file). When the model said
 `pass` and the harness forced `fail` it reads as an override, e.g.

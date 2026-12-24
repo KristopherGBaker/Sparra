@@ -23,10 +23,20 @@ import type { GuardDenial } from "../sdk/hooks.ts";
 import { readHoldout, holdoutSection, assertNoHoldoutLeak, holdoutLines, redactHoldout, loadForbidRolePrompt, makeHoldoutReadDecider, holdoutId, renderRetiredHoldouts, RETIRED_HOLDOUT_MARKER } from "./holdout.ts";
 import { assertionBullet, redactAssertion, redactAssertionId, redactRawAssertionIds, structuredEvidenceFrom } from "./structuredEvidence.ts";
 import { lintVerifyCommands, runVerifyCommand, timedOutText, verifyTimeoutMs, type VerifyLintFinding } from "./exec.ts";
-import { assembleEvidenceCommands, noGateErrors, prepareHarnessEvidence, type EvidenceBundle, type EvidenceDeps, type HarnessEvidence } from "./evidence.ts";
+import {
+  assembleEvidencePlan,
+  evidenceWarnings,
+  noGateErrors,
+  prepareHarnessEvidence,
+  unfinishedTestGates,
+  type EvidenceBundle,
+  type EvidenceDeps,
+  type HarnessEvidence,
+} from "./evidence.ts";
 import {
   evaluatorModeClause,
   evaluatorModeLine,
+  inspectReadingLine,
   resolveEvaluatorMode,
   type EffectiveEvaluatorMode,
   type EvaluatorModeResolution,
@@ -1248,15 +1258,19 @@ function renderInteractiveVerdict(
   retired: RetiredHoldout[] = [],
   evidencePath?: string,
   evaluatorMode?: EvaluatorModeResolution,
-  sandboxWarning?: string
+  sandboxWarning?: string,
+  /** The bundle's warnings (timeouts naming build.verifyTimeoutSeconds, gate-dirtied files). */
+  evidenceLines: readonly string[] = []
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
+  const inspectLine = inspectReadingLine(evaluatorMode?.effective, verdict.unrunAssertionIds?.length ?? 0, verdict.assertions.length);
+  const evidenceWarn = evidenceLines.map((w) => `- warning: ${w}\n`).join("");
   const failed = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
   const fallbackNote = fallbackFrom ? ` — fell back from ${fallbackFrom.backend}/${fallbackFrom.model ?? "?"}` : "";
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${inspectLine}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidenceWarn}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1273,7 +1287,9 @@ export function parseVerdict(ctx: Ctx, resultText: string, harnessStatus: Exerci
 function parseVerdictDecision(
   ctx: Ctx,
   resultText: string,
-  harnessStatus: ExerciseStatus | "none" = "none"
+  harnessStatus: ExerciseStatus | "none" = "none",
+  /** The final attempt's EFFECTIVE mode — `inspect` is exempt from the mostly-un-run rule. */
+  mode?: EffectiveEvaluatorMode
 ): { verdict: Verdict; modelVerdict?: "pass" | "fail" } {
   const decide = (modelStatus: ExerciseStatus): ExerciseStatus => (harnessStatus !== "none" ? harnessStatus : modelStatus);
   const parsed = extractJsonWhere<Verdict>(
@@ -1334,8 +1350,9 @@ function parseVerdictDecision(
   // what the model claimed or the score, so an unverified item is never silently accepted. The
   // harness-overridden status (not the raw self-report) gates the pass.
   // Every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: ungraded for
-  // environment reasons — the SAME rule (`unrunShare`) the autonomous evaluator applies.
-  const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFractionOf(ctx)).ungraded;
+  // environment reasons — the SAME rule (`unrunShare`) the autonomous evaluator applies, with the
+  // same `inspect` exemption from the mostly-un-run part.
+  const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFractionOf(ctx), mode).ungraded;
   const meets = weighted >= ctx.config.rubric.passThreshold && parsed.verdict === "pass" && finalStatus !== "blocked" && !ungraded;
   // Normalize to the EXACT schema — the evaluator's JSON is untrusted model output, so
   // drop any extra properties (e.g. a smuggled `holdoutQuote`) that would otherwise ride
@@ -2170,7 +2187,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const requestedMode: EvaluatorMode | undefined = evaluator ? (req.evaluatorMode ?? ctx.config.evaluator?.mode ?? "auto") : undefined;
   const inspectRun = requestedMode === "inspect";
   // A pure read of the contract + config (nothing runs): `auto` with nothing to run stays `exercise`.
-  const evidenceCommandCount = evaluator ? assembleEvidenceCommands(ctx, contract, workspace).length : 0;
+  const evidencePlan = evaluator ? assembleEvidencePlan(ctx, contract, workspace) : undefined;
+  const evidenceCommandCount = evidencePlan?.commands.length ?? 0;
   const exerciseMode = exerciseSandboxMode({
     judge: isSandboxedJudge(roleKind) && !inspectRun,
     sandbox: ctx.config.exercise.sandbox,
@@ -2231,7 +2249,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // contract text under a generator-report label. Throws on a bad path / wrong role kind before any
   // backend call. "" when no reportPath was supplied.
   const reportBlock = await resolveReportBlock(req, holdoutText);
-  // Harness evidence: the runner runs the gates ONCE in THIS workspace — after dep provisioning above
+  // Harness evidence: the runner runs the gates (a failing one once more, then restores any tracked
+  // file a gate rewrote) in THIS workspace — after dep provisioning above
   // (so they can run) and the fail-closed input reads (so a rejected request spends nothing), and
   // before the integrity snapshot and the session, so its test caches/writes are part of the baseline
   // the integrity guard compares against and are never attributed to the evaluator. The
@@ -2467,6 +2486,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
           osSandbox: getBackend(be).capabilities.sandbox,
           exerciseSandbox: exerciseMode,
           apple: judgeApple,
+          rejectedVerifyLines: evidencePlan?.rejected,
+          verifySectionMissing: evidencePlan?.missingSection,
         })
       : undefined;
     ranMode = attemptMode;
@@ -2704,6 +2725,16 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (lines.length) {
       result.errors = [...result.errors, ...lines];
       warn(`role-run-${roleKind}: ${lines[0]}`);
+    }
+  }
+  // Same gate as `gatesObserved`: the bundle that graded this result. Its timeouts (naming the
+  // command, the limit and build.verifyTimeoutSeconds) and gate-dirtied files reach the conductor.
+  const gradedEvidence = evidence && (ranMode?.effective === "evidence" || req.harnessEvidence) ? evidence : undefined;
+  if (gradedEvidence) {
+    const lines = evidenceWarnings(gradedEvidence.bundle).filter((l) => !result.errors.includes(l));
+    if (lines.length) {
+      result.errors = [...result.errors, ...lines];
+      for (const l of lines) warn(`role-run-${roleKind}: ${l}`);
     }
   }
   if (res.limitHit?.kind === "auth") {
@@ -2976,7 +3007,12 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // An `evidence`-mode final attempt graded from the harness-run bundle: ITS status overrides both
     // the model's self-report and anything the exerciser observed.
     const bundleStatus = ranMode?.effective === "evidence" ? evidence?.bundle.status : undefined;
-    const { verdict: parsedVerdict, modelVerdict } = parseVerdictDecision(ctx, result.resultText, bundleStatus ?? exerciser?.exerciseStatus());
+    const { verdict: parsedVerdict, modelVerdict } = parseVerdictDecision(
+      ctx,
+      result.resultText,
+      bundleStatus ?? exerciser?.exerciseStatus(),
+      ranMode?.effective
+    );
     // U3: build the durable retirement records from the UN-redacted contradictions — holdoutId is a
     // content hash of the ORIGINAL holdout text (must be computed before redaction), while the
     // clause/reason are holdout-redacted for the conductor-facing file/header.
@@ -2995,6 +3031,14 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       );
       warn(`Integrity violation for role-run-${roleKind}: evaluator ${integrityWriteClause(mutatedArtifacts)}.`);
     }
+    // Unfinished test gate — the SAME rule `evaluateItem` applies: an `evidence` final attempt whose
+    // contract test command never ran to an exit code (no other observed run covering it) can't pass.
+    const unfinished = ranMode?.effective === "evidence" ? unfinishedTestGates(evidence?.bundle) : [];
+    if (unfinished.length && verdict.verdict === "pass") {
+      verdict.verdict = "fail";
+      verdict.blocking.push(`Unfinished test gate: ${unfinished.join("; ")} — the contract's test gate never ran to an exit code, so the bundle can't support a pass.`);
+      warn(`role-run-${roleKind}: pass demoted to fail — unfinished test gate ${unfinished[0]}.`);
+    }
     // A submodule entry (`<path> (submodule …)`) is counted apart from the artifact files.
     const integritySplit = splitIntegrityEntries(mutatedArtifacts);
     // Why a fail is a fail — from the same decision inputs, over the REDACTED ids.
@@ -3010,6 +3054,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       integrityViolations: integritySplit.files.length,
       integritySubmodules: integritySplit.submodules.length,
       holdoutText,
+      evaluatorMode: ranMode?.effective,
+      unfinishedTestGates: unfinished,
     });
     if (reason) verdict.failReason = reason;
     // Append a same-model-grade note to the verdict notes when the cross-model gate collapsed.
@@ -3021,7 +3067,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     result.ok = res.ok && verdict.verdict === "pass";
     // Pass `ranRole` (the actual grader) — NOT the requested `role` — so the header names who
     // actually graded. When a fallback occurred, append a note naming the requested identity.
-    const header = renderInteractiveVerdict(roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode, appleWarning);
+    const header = renderInteractiveVerdict(
+      roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode, appleWarning,
+      gradedEvidence ? evidenceWarnings(gradedEvidence.bundle) : []
+    );
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence
     // for `sparra reflect` (whose bundle excludes the holdout-bearing evaluator traces). The token

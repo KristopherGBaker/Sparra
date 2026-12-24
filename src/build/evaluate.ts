@@ -42,9 +42,16 @@ import { RUBRIC_CRITERIA, type AssertionId, type ExerciseStatus, type HoldoutCon
 import { idleTimeoutMs, type RoleConfig, type SparraConfig } from "../config.ts";
 import { createSandboxSessionEnv, detectJudgeStack, judgeCapabilityNotesText, withJudgeSandboxFlag } from "./judgeScratch.ts";
 import { accrueResumedSegment, reportsCumulativeOnResume } from "./sessionCost.ts";
-import { assembleEvidenceCommands, prepareHarnessEvidence, type EvidenceDeps } from "./evidence.ts";
+import { assembleEvidencePlan, evidenceWarnings, prepareHarnessEvidence, unfinishedTestGates, type EvidenceDeps } from "./evidence.ts";
 import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
-import { evaluatorModeClause, evaluatorModeLine, evaluatorTaskInstruction, resolveEvaluatorMode, type EvaluatorModeResolution } from "./evaluatorMode.ts";
+import {
+  evaluatorModeClause,
+  evaluatorModeLine,
+  evaluatorTaskInstruction,
+  inspectReadingLine,
+  resolveEvaluatorMode,
+  type EvaluatorModeResolution,
+} from "./evaluatorMode.ts";
 import type { EvaluatorMode } from "../config.ts";
 
 export interface EvalOutput {
@@ -256,14 +263,17 @@ export async function evaluateItem(args: {
   });
   const hasOsSandbox = getBackend(role.backend).capabilities.sandbox;
   const apple = detectJudgeStack(workspaceDir).apple;
+  const evidencePlan = assembleEvidencePlan(ctx, contractText, workspaceDir);
   const modeRes = resolveEvaluatorMode({
     requested: requestedMode,
     inProcessMcp,
     mechanism: ctx.config.exercise.mechanism,
-    evidenceCommandCount: assembleEvidenceCommands(ctx, contractText, workspaceDir).length,
+    evidenceCommandCount: evidencePlan.commands.length,
     osSandbox: hasOsSandbox,
     exerciseSandbox: exerciseMode,
     apple,
+    rejectedVerifyLines: evidencePlan.rejected,
+    verifySectionMissing: evidencePlan.missingSection,
   });
   const mode = modeRes.effective;
   const inspect = mode === "inspect";
@@ -321,9 +331,10 @@ export async function evaluateItem(args: {
     workspaceDir,
   });
 
-  // Harness evidence (`evidence` mode, or the seam — never `inspect`): run the gates ONCE before the
-  // integrity snapshot and the session, so their caches/writes are part of the snapshot baseline and
-  // never attributed to the evaluator.
+  // Harness evidence (`evidence` mode, or the seam — never `inspect`): run the gates (a failing one
+  // once more) before the integrity snapshot and the session, so their caches/writes are part of the
+  // snapshot baseline and never attributed to the evaluator. Tracked files a gate rewrote are restored
+  // inside the bundle step, so the baseline below is taken AFTER that restore.
   const evidence = !inspect && (mode === "evidence" || args.harnessEvidence)
     ? await prepareHarnessEvidence(ctx, workspaceDir, contractText, ctx.paths.evidenceFile(item.id, round, args.runId), args.harnessEvidenceDeps)
     : undefined;
@@ -623,7 +634,8 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     const isBlocked = finalStatus === "blocked";
     // Every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: ungraded for
     // environment reasons — never a pass, whatever the model said or scored.
-    const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFraction).ungraded;
+    // An `inspect` judge is exempt from the mostly-un-run part (it executes nothing by design).
+    const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFraction, mode).ungraded;
     // When a holdout was retired, the model's own `verdict` may still read "fail" purely because of
     // the (now-retired) holdout. Re-derive the pass from what's LEFT: every runnable non-retired
     // assertion passing + no remaining blocking = the artifact is not failed by a retired holdout
@@ -668,6 +680,15 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
       "Unobserved pass: no mcp__exercise__ activity backed this pass; run gating commands via run_command so the harness can observe them."
     );
     warn(`${item.id} round ${round}: pass demoted to fail — no mcp__exercise__ activity observed (mechanism ${mech}).`);
+  }
+
+  // Unfinished test gate: in `evidence` mode, a contract test command the bundle never saw finish
+  // (timed out, 127, runner error) with no other observed run covering it can't back a pass.
+  const unfinished = mode === "evidence" ? unfinishedTestGates(evidence?.bundle) : [];
+  if (unfinished.length && verdict.verdict === "pass") {
+    verdict.verdict = "fail";
+    verdict.blocking.push(`Unfinished test gate: ${unfinished.join("; ")} — the contract's test gate never ran to an exit code, so the bundle can't support a pass.`);
+    warn(`${item.id} round ${round}: pass demoted to fail — unfinished test gate ${unfinished[0]}.`);
   }
 
   // Source-integrity guard: revert any artifact write the evaluator made during the exercise and,
@@ -736,8 +757,13 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
     integrityViolations,
     integritySubmodules,
     holdoutText,
+    evaluatorMode: mode,
+    unfinishedTestGates: unfinished,
   });
   if (reason) verdict.failReason = reason;
+  // The bundle's timeouts (naming build.verifyTimeoutSeconds) and gate-dirtied files, in the verdict
+  // header — the build loop's `EvalOutput` has no `errors` channel.
+  const bundleWarnings = evidence ? evidenceWarnings(evidence.bundle).map((w) => `- warning: ${w}\n`).join("") : "";
   const unrun = assertionKeySet(unrunIds);
   const failedAssertions = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
   const unrunAssertions = verdict.assertions.filter((a) => unrun.has(assertionKey(a.id)));
@@ -753,7 +779,7 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   try {
     await (args.writeTextFn ?? writeText)(
       verdictFile,
-      `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
+      `# Verdict — ${item.id} round ${round}\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${ctx.config.rubric.passThreshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${unrunIds.length ? unrunIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorModeLine(modeRes)}${inspectReadingLine(mode, unrunIds.length, verdict.assertions.length)}${appleWarning ? `- warning: ${appleWarning}\n` : ""}${bundleWarnings}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}${capNote ? `- ${capNote}\n` : ""}\n## Failed assertions (${failedAssertions.length}/${runnableCount} runnable)\n${failedAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${unrunAssertions.map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n\n---\n\n<details><summary>raw evaluator output</summary>\n\n${safeRaw}\n\n</details>\n`
     );
   } catch (e) {
     const code = (e as NodeJS.ErrnoException | undefined)?.code;

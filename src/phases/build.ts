@@ -1615,7 +1615,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         const rerunBad = (
           await rerunVerifyCommands(
             workspaceDir,
-            extractVerifyCommands(contract.text, { root: workspaceDir }),
+            extractVerifyCommands(contract.text, { root: workspaceDir, gates: ctx.config.build.verifyCommands }),
             FLAKINESS_RERUNS,
             d.execVerifyCommand,
             ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist
@@ -1715,11 +1715,12 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
             // Demote ONLY on a REAL fail — a produced `fail` verdict that is NOT a provider limit /
             // true-empty completion (both carry `limitHit` at this boundary), whose exercise wasn't
             // BLOCKED, and that wasn't UNGRADED (all-un-run, or mostly un-run — above
-            // `evaluator.maxUnrunFraction`). A limit/empty/blocked/ungraded second grade is "no
+            // `evaluator.maxUnrunFraction`, `inspect` exempt). A limit/empty/blocked/ungraded second grade is "no
             // second opinion" → accept proceeds (never demote on un-run gates).
             // A garbled, non-empty, non-limit completion normalizes to `fail` in evaluateItem and
             // DEMOTES here (fail-closed: a broken second grader must not launder a primary PASS).
-            const secondShare = unrunShare(ev2.verdict.assertions, ev2.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction);
+            // The second grade's own effective mode: an `inspect` fail is a real disagreement.
+            const secondShare = unrunShare(ev2.verdict.assertions, ev2.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction, ev2.evaluatorMode?.effective);
             const secondUngraded = secondShare.ungraded;
             const secondBlocked = ev2.verdict.exerciseStatus === "blocked";
             const realDisagreement =
@@ -1866,7 +1867,9 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       // UNGRADED — every assertion un-run, or MORE than `evaluator.maxUnrunFraction` of them: the
       // environment couldn't run the gates, so (like a blocked exercise) no behavioral signal, no
       // failed round, no pivot. The all-un-run texts are unchanged; a mostly-un-run round says so.
-      const share = unrunShare(ev.verdict.assertions, ev.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction);
+      // An `inspect` round is exempt from the mostly-un-run part (it executes nothing by design).
+      const evalMode = ev.evaluatorMode?.effective;
+      const share = unrunShare(ev.verdict.assertions, ev.verdict.unrunAssertionIds, ctx.config.evaluator.maxUnrunFraction, evalMode);
       if (share.ungraded) {
         lastRoundInconclusive = true;
         const unrunLabel = share.allUnrun
@@ -1905,9 +1908,9 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       }
 
       noteFailedRound();
-      const decision = updateStreaksAndDecide(st, ev.verdict, ctx.config);
+      const decision = updateStreaksAndDecide(st, ev.verdict, ctx.config, evalMode);
       st.criterionFailStreak = decision.streaks;
-      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict, ctx.config.evaluator.maxUnrunFraction);
+      st.assertionFailStreak = updateAssertionStreaks(st, ev.verdict, ctx.config.evaluator.maxUnrunFraction, evalMode);
       await ctx.store.save();
 
       if (await checkCaps("evaluate")) break;

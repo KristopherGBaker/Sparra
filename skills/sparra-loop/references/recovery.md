@@ -61,12 +61,21 @@ Classify from the canonical summary before changing the artifact:
   checkout: restart the MCP server (or start a fresh Claude Code session) before trusting a fix.
 - **Timeout vs failure** — "TIMED OUT after Ns" (rerun status `timeout`, evidence "not observed") is
   the executor's bound, not a failing exit: raise `build.verifyTimeoutSeconds` or speed the suite up;
-  only a real nonzero exit is a failure to send back to the generator.
+  only a real nonzero exit is a failure to send back to the generator. An evidence gate that timed out
+  is its own `errors` line naming the command, the limit and `build.verifyTimeoutSeconds`; when it was
+  a contract test command, `failReason` says `unfinished test gate` and the unit can't pass on that
+  bundle — raise the knob or narrow the command (`make test FILTER=X`), then re-grade.
+- **Evidence entry `FLAKY` / `flaky: true`** — the gate failed, then passed on its one rerun. Not a
+  pass: read both results (and the `log:` files beside the bundle) before sending it back or re-grading.
+- **`errors` says "evidence gate `<cmd>` changed tracked file(s) …"** — a gate (e.g. `swift test`
+  rewriting `Package.resolved`) dirtied the tree; the harness restored the pre-gate bytes before the
+  judge started, so it is not an integrity violation. Nothing to do unless the gate should not write.
 - **`gatesObserved: 0` / `errors` says "evidence mode observed no gate: N command(s) refused/skipped"**
   — the evaluator graded without one runner-observed exit code: every verify line was refused,
   skipped as a script block, timed out or not found (the next `errors` line names them). Don't send
   this back to the generator. Fix the contract's "I will verify by" lines: one allowlisted command per
-  backtick span or per line of a `bash` fence — no prose list items, labels or heredoc/loop scripts —
+  backtick span or per line of a `bash` fence (a plain line works only when it is a configured gate plus
+  argument tokens) — no prose list items, labels or heredoc/loop scripts —
   then re-grade. A gate listed in `build.verifyCommands` also runs when the section names it.
 - A judge reporting an empty submodule folder or a build missing a vendored package: worktrees
   initialize submodules during provisioning (`git.provisionDeps.submodules`, default on), offline
@@ -78,7 +87,8 @@ Classify from the canonical summary before changing the artifact:
   conflicted). Commit or discard that work inside the submodule, then retry. A clean, pinned,
   merged tree is removed without `force`.
 - **`failReason` starts `ungraded:` (or `overridden to fail: ungraded: N/M assertions un-run (> P%)`)**
-  — more than `evaluator.maxUnrunFraction` (default 0.5) of the assertions were un-run, so the
+  — more than `evaluator.maxUnrunFraction` (default 0.5) of the assertions were un-run (`inspect` is
+  exempt from this part — an inspect pass says it judged by reading, so treat it as reading, not runtime proof), so the
   verdict was ungraded for environment reasons, not failed on behavior. Don't send it back to the
   generator. Re-grade the same tree with `evaluatorMode: "evidence"` (the harness runs the gates
   outside the judge sandbox — the usual fix for a Codex judge on Swift/Xcode, where `errors` also

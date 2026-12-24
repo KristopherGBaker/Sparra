@@ -144,10 +144,10 @@ knob list is also in `docs/configuration.md`. The few that matter most:
   --exercise-mechanism <m>` and MCP `run_role`'s `exerciseMechanism` override it for one role-run
   (e.g. `ios` for an iOS unit in a repo configured `cli`); its settings still come from the config.
 - **`evaluator.mode`** — `auto` (default) | `exercise` (the judge runs the gates) | `evidence` (the
-  harness runs them once; the judge grades the bundle) | `inspect` (read-only).
-  `auto` → `evidence` for a sandboxed judge on Swift lacking full access; else `exercise` on
+  harness runs them, reruns a failure; judge grades the bundle) | `inspect` (read-only).
+  `auto` → `evidence` for a sandboxed judge on Swift w/o full access; else `exercise` on
   Claude, web/ios/computer-use or nothing to run, else `evidence`. Per call: `--evaluator-mode`.
-- **`evaluator.maxUnrunFraction`** (0.5) — more un-run → fail `ungraded: …` (inconclusive).
+- **`evaluator.maxUnrunFraction`** (0.5) — more un-run → `ungraded` fail (`inspect` exempt).
 - **`build.verifyCommands`** — commands the **generator** may self-run (auto-approved) to stop
   "writing blind" (typecheck/test/build). Gated to a worktree boundary; an in-place `run_role` can
   opt in with `allowVerify: true` / `--verify`.

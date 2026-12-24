@@ -259,7 +259,7 @@ export class Paths {
   roleRunCritiqueFile(roleKind: string, token: string) {
     return path.join(this.critiques, `role-run-${roleKind}-${token}.critique.md`);
   }
-  /** Runner-owned HARNESS EVIDENCE bundles (`src/build/evidence.ts`): the gates the harness ran once
+  /** Runner-owned HARNESS EVIDENCE bundles (`src/build/evidence.ts`): the gates the harness ran (a failing one twice)
    *  in the graded workspace, as JSON. Holdout-free (contract + config commands only). */
   get evidence() {
     return path.join(this.dir, "evidence");
@@ -272,6 +272,16 @@ export class Paths {
   /** An interactive evaluator role-run's bundle, named by the same unique token as its verdict file. */
   roleRunEvidenceFile(roleKind: string, token: string) {
     return containedJoin(this.evidence, `role-run-${roleKind}-${token}.evidence.json`);
+  }
+  /** The full output log of bundle command `index` (1-based; `rerun` for its one rerun), in the SAME
+   *  dir as its bundle JSON `evidenceFile` and named after it:
+   *  `<item>.r1.evidence.json` → `<item>.r1.cmd2.log` / `<item>.r1.cmd2.rerun.log`. Throws (containedJoin)
+   *  when `evidenceFile` is not under {@link evidence}. */
+  evidenceLogFile(evidenceFile: string, index: number, rerun = false) {
+    const rel = path.relative(this.evidence, path.dirname(path.resolve(evidenceFile)));
+    const dirs = rel ? rel.split(path.sep) : [];
+    const stem = path.basename(evidenceFile).replace(/\.evidence\.json$|\.json$/, "");
+    return containedJoin(this.evidence, ...dirs, `${stem}.cmd${index}${rerun ? ".rerun" : ""}.log`);
   }
   reviewFile(itemId: string, round: number) {
     return containedJoin(this.reviews, `${itemId}.r${round}.review.md`);
