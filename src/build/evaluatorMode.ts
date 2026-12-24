@@ -4,8 +4,11 @@ import type { EvaluatorMode, ExerciseMechanism } from "../config.ts";
  * `evaluator.mode` — HOW the judge obtains its evidence (never what "done" means). `exercise.mechanism`
  * stays HOW the artifact is driven; this picks who executes the gates:
  *   - `exercise` — the evaluator runs them itself (the classic path, byte-identical);
- *   - `evidence` — the harness runs them once (`src/build/evidence.ts`) and the judge grades the bundle;
- *   - `inspect`  — read-only: nothing is executed, runtime-only assertions go un-run.
+ *   - `evidence` — the harness runs them (`src/build/evidence.ts`; a failing gate gets one rerun) and
+ *     the judge grades the bundle;
+ *   - `inspect`  — read-only: nothing is executed, runtime-only assertions go un-run. The un-run SHARE
+ *     rule (`evaluator.maxUnrunFraction`) does not make it ungraded, so its verdict says it judged by
+ *     reading ({@link inspectReadingLine}).
  * `auto` resolves PER EVALUATOR ATTEMPT (a backend fallback re-resolves). PURE — no I/O.
  */
 
@@ -27,6 +30,20 @@ export const AUTO_REASON_IN_PROCESS_MCP = "the evaluator backend hosts the in-pr
 export const AUTO_REASON_NO_EVIDENCE_COMMANDS = "no evidence commands to run (no contract verify commands or existing-suite command)";
 export const AUTO_REASON_NO_IN_PROCESS_MCP = "the evaluator backend has no in-process exercise MCP, so the harness runs the gates";
 export const autoReasonMechanism = (mechanism: ExerciseMechanism): string => `exercise mechanism ${mechanism} is judge-driven`;
+/** How many rejected verify lines the no-commands reason names before `(+K more)`. */
+const AUTO_REJECT_SHOWN = 5;
+const AUTO_REJECT_TEXT_CAP = 60;
+
+/** The no-commands reason, saying WHY there was nothing to run: the verify lines the extractor
+ *  rejected (up to 5, clipped, each with its reason, then `(+K more)`), or the missing section. */
+export function autoReasonNoCommands(rejected: readonly { text: string; reason: string }[] = [], sectionMissing = false): string {
+  if (sectionMissing) return `${AUTO_REASON_NO_EVIDENCE_COMMANDS}; the contract has no "## I will verify by" section`;
+  if (!rejected.length) return AUTO_REASON_NO_EVIDENCE_COMMANDS;
+  const clip = (t: string) => (t.length > AUTO_REJECT_TEXT_CAP ? `${t.slice(0, AUTO_REJECT_TEXT_CAP - 1)}…` : t);
+  const shown = rejected.slice(0, AUTO_REJECT_SHOWN).map((r) => `"${clip(r.text)}" (${r.reason})`);
+  const more = rejected.length > AUTO_REJECT_SHOWN ? ` (+${rejected.length - AUTO_REJECT_SHOWN} more)` : "";
+  return `${AUTO_REASON_NO_EVIDENCE_COMMANDS}; rejected verify lines: ${shown.join("; ")}${more}`;
+}
 export const autoReasonSandboxedSwift = (sandbox: string): string =>
   `an OS-sandboxed judge can't build Swift/Xcode under the '${sandbox}' exercise sandbox, so the harness runs the gates`;
 
@@ -38,7 +55,9 @@ export const autoReasonSandboxedSwift = (sandbox: string): string =>
  * can't run inside that sandbox, so an exercising judge would come back mostly UN-RUN);
  * a judge-driven mechanism → `exercise`; a backend hosting the in-process exercise MCP → `exercise`;
  * nothing for the harness to run (`evidenceCommandCount === 0`, so the bundle would be empty and
- * could only read blocked) → `exercise`; otherwise → `evidence`. `auto` never yields `inspect`.
+ * could only read blocked) → `exercise`, its reason naming the verify lines the extractor rejected
+ * (`rejectedVerifyLines`) or the missing section (`verifySectionMissing`); otherwise → `evidence`.
+ * `auto` never yields `inspect`.
  * The apple detection is passed in (`detectJudgeStack(...).apple`), so this stays I/O-free.
  */
 export function resolveEvaluatorMode(input: {
@@ -52,6 +71,11 @@ export function resolveEvaluatorMode(input: {
   exerciseSandbox?: string;
   /** The workspace is a Swift/Xcode project. Omitted → false. */
   apple?: boolean;
+  /** The verify lines that gave no command (`assembleEvidencePlan(...).rejected`) — named in the
+   *  no-commands reason. */
+  rejectedVerifyLines?: readonly { text: string; reason: string }[];
+  /** The contract has no `## I will verify by` section. */
+  verifySectionMissing?: boolean;
 }): EvaluatorModeResolution {
   const { requested, inProcessMcp, mechanism, evidenceCommandCount } = input;
   if (requested !== "auto") return { requested, effective: requested };
@@ -60,7 +84,9 @@ export function resolveEvaluatorMode(input: {
   }
   if (JUDGE_DRIVEN_MECHANISMS.includes(mechanism)) return { requested, effective: "exercise", reason: autoReasonMechanism(mechanism) };
   if (inProcessMcp) return { requested, effective: "exercise", reason: AUTO_REASON_IN_PROCESS_MCP };
-  if (evidenceCommandCount === 0) return { requested, effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS };
+  if (evidenceCommandCount === 0) {
+    return { requested, effective: "exercise", reason: autoReasonNoCommands(input.rejectedVerifyLines, input.verifySectionMissing) };
+  }
   return { requested, effective: "evidence", reason: AUTO_REASON_NO_IN_PROCESS_MCP };
 }
 
@@ -71,7 +97,8 @@ export function resolveEvaluatorMode(input: {
 export function evaluatorModeClause(mode: EffectiveEvaluatorMode): string {
   if (mode === "evidence") {
     return (
-      "\n   EVIDENCE MODE replaces this step: the harness already ran those gates ONCE — the [HARNESS EVIDENCE] block in your task. " +
+      "\n   EVIDENCE MODE replaces this step: the harness already ran those gates — the [HARNESS EVIDENCE] block in your task; a failing " +
+      "gate ran once more (its `rerun`), and FLAKY (failed, then passed) is not a pass. " +
       "Judge from it plus the code/diff; do NOT re-run a gate it covers. You MAY run extra targeted adversarial probes; " +
       "one your environment blocks goes in `notes` — never a FAIL, never by itself a blocked verdict (the bundle sets exerciseStatus)."
     );
@@ -94,6 +121,14 @@ export function evaluatorTaskInstruction(mode: EffectiveEvaluatorMode): string {
         ? "Inspect the artifact read-only (execute nothing)"
         : "Exercise the artifact for real";
   return `${head}, check every assertion with evidence, score the rubric, and emit the JSON verdict exactly as specified in your instructions.`;
+}
+
+/** The verdict-markdown line an `inspect` verdict carries (both verdict writers): its runtime
+ *  assertions were judged by reading or from conductor-supplied evidence, never run here. "" for
+ *  any other mode. */
+export function inspectReadingLine(mode: EffectiveEvaluatorMode | undefined, unrun: number, total: number): string {
+  if (mode !== "inspect") return "";
+  return `- inspect: runtime assertions were judged by reading or from conductor-supplied evidence, not run by the judge (${unrun}/${total} assertions un-run)\n`;
 }
 
 /** The verdict-markdown line recording the mode (both verdict writers). */

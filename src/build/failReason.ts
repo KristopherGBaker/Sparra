@@ -2,6 +2,7 @@ import { assertionKey, normalizeAssertionId } from "./assertionId.ts";
 import { redactAssertionId } from "./structuredEvidence.ts";
 import type { AssertionId, ExerciseStatus } from "./types.ts";
 import { DEFAULT_MAX_UNRUN_FRACTION, unrunShareFromCounts } from "./unrunShare.ts";
+import type { EffectiveEvaluatorMode } from "./evaluatorMode.ts";
 
 /** The decision inputs behind a verdict — the same ones both verdict parsers gate the pass on. */
 export interface FailReasonInput {
@@ -14,7 +15,8 @@ export interface FailReasonInput {
   exerciseStatus?: ExerciseStatus;
   assertionCount: number;
   unrunAssertionIds?: readonly AssertionId[];
-  /** `evaluator.maxUnrunFraction` — above this un-run share the verdict is `ungraded` (default 0.5). */
+  /** `evaluator.maxUnrunFraction` — above this un-run share the verdict is `ungraded` (default 0.5;
+   *  not in `inspect`, see `evaluatorMode`). */
   maxUnrunFraction?: number;
   /** The build loop's observed-run gate demoted a pass that no `mcp__exercise__` call backed. */
   unobservedPass?: boolean;
@@ -24,6 +26,10 @@ export interface FailReasonInput {
   integritySubmodules?: number;
   /** Ids are holdout-redacted against this (a no-op on ids the caller already redacted). */
   holdoutText?: string;
+  /** The EFFECTIVE evaluator mode — in `inspect` a mostly-un-run verdict is not `ungraded`. */
+  evaluatorMode?: EffectiveEvaluatorMode;
+  /** The contract test gates the evidence bundle never saw finish (`unfinishedTestGates`). */
+  unfinishedTestGates?: readonly string[];
 }
 
 /** At most this many un-run ids are named; the rest are counted. */
@@ -61,7 +67,7 @@ export function failReason(input: FailReasonInput): string | undefined {
   const unrun = input.unrunAssertionIds ?? [];
   const blocked = input.exerciseStatus === "blocked";
   const max = input.maxUnrunFraction ?? DEFAULT_MAX_UNRUN_FRACTION;
-  const share = unrunShareFromCounts(new Set(unrun.map(assertionKey)).size, input.assertionCount, max);
+  const share = unrunShareFromCounts(new Set(unrun.map(assertionKey)).size, input.assertionCount, max, input.evaluatorMode);
   const allUnrun = share.allUnrun;
   const meets = weightedTotal >= threshold;
 
@@ -72,10 +78,15 @@ export function failReason(input: FailReasonInput): string | undefined {
   if (blocked) causes.push("exercise blocked");
   if (allUnrun) causes.push("every assertion un-run");
   // A blocked exercise already names its un-run ids; `ungraded` is the cause only when it isn't.
-  else if (share.mostlyUnrun && !blocked) causes.push(`ungraded: ${share.unrun}/${share.total} assertions un-run (> ${Math.round(max * 100)}%)`);
+  else if (share.ungraded && !blocked) causes.push(`ungraded: ${share.unrun}/${share.total} assertions un-run (> ${Math.round(max * 100)}%)`);
   const ids = blocked || allUnrun ? idList(unrun, input.holdoutText ?? "") : "";
   if (ids) causes.push(`un-run ${ids}`);
   if (input.unobservedPass) causes.push("unobserved pass (no mcp__exercise__ activity)");
+  const unfinished = input.unfinishedTestGates ?? [];
+  if (unfinished.length) {
+    const more = unfinished.length > 3 ? ` (+${unfinished.length - 3} more)` : "";
+    causes.push(`unfinished test gate: ${unfinished.slice(0, 3).join("; ")}${more}`);
+  }
   const integrity: string[] = [];
   if (input.integrityViolations) integrity.push(`${input.integrityViolations} artifact file(s) reverted`);
   if (input.integritySubmodules) integrity.push(`${input.integritySubmodules} submodule(s) changed`);

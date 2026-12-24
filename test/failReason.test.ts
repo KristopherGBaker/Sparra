@@ -4,6 +4,32 @@ import os from "node:os";
 import path from "node:path";
 import { failReason, failReasonLine, type FailReasonInput } from "../src/build/failReason.ts";
 import { unrunShare, unrunShareFromCounts } from "../src/build/unrunShare.ts";
+
+describe("rr-evidence — the inspect un-run rule and the unfinished test gate", () => {
+  it("A12: inspect is exempt from mostlyUnrun only; exercise/evidence unchanged; allUnrun ungraded everywhere", () => {
+    for (const mode of ["exercise", "evidence", undefined] as const) expect(unrunShareFromCounts(15, 16, 0.5, mode).ungraded).toBe(true);
+    expect(unrunShareFromCounts(15, 16, 0.5, "inspect")).toMatchObject({ ungraded: false, mostlyUnrun: true, allUnrun: false });
+    for (const mode of ["exercise", "evidence", "inspect", undefined] as const) expect(unrunShareFromCounts(16, 16, 0.5, mode).ungraded).toBe(true);
+    const assertions = Array.from({ length: 16 }, (_, i) => ({ id: i + 1 }));
+    const unrun = assertions.slice(1).map((a) => a.id);
+    expect(unrunShare(assertions, unrun, 0.5, "inspect").ungraded).toBe(false);
+    expect(unrunShare(assertions, unrun, 0.5, "evidence").ungraded).toBe(true);
+  });
+
+  it("failReason: never `ungraded` in inspect; names an unfinished test gate", () => {
+    const base: FailReasonInput = {
+      verdict: "fail", modelVerdict: "fail", weightedTotal: 50, threshold: 75, assertionCount: 16,
+      unrunAssertionIds: Array.from({ length: 15 }, (_, i) => i + 2),
+    };
+    expect(failReason({ ...base, evaluatorMode: "inspect" })).not.toContain("ungraded");
+    expect(failReason({ ...base, evaluatorMode: "exercise" })).toContain("ungraded: 15/16");
+    const unfinished = failReason({
+      verdict: "fail", modelVerdict: "pass", weightedTotal: 90, threshold: 75, assertionCount: 1,
+      unfinishedTestGates: ["`make test FILTER=A` (timed out after 300s)"],
+    });
+    expect(unfinished).toBe("overridden to fail: unfinished test gate: `make test FILTER=A` (timed out after 300s) (model said pass, 90 ≥ 75)");
+  });
+});
 import { SILVERPOINT, unrunVerdictJson } from "./helpers/unrunFixture.ts";
 import { evaluateItem } from "../src/build/evaluate.ts";
 import { runRole } from "../src/build/roleRun.ts";

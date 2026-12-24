@@ -121,8 +121,9 @@ harness sees every exit code and sets `exerciseStatus` itself. Only a backend wi
 an OS sandbox that often can't run the gates at all (no unix-socket `listen`, no CoreSimulator XPC),
 so it used to come back `blocked`/`mixed` on gates that were fine. Under the default
 `evaluator.mode: auto` such an evaluator therefore resolves to **`evidence`**: before the session the
-**harness** (unsandboxed, no model) runs the contract's verify commands once in the graded workspace
-and hands the judge a `[HARNESS EVIDENCE]` bundle. The judge grades from it plus the code, the bundle's
+**harness** (unsandboxed, no model) runs the contract's verify commands in the graded workspace and
+hands the judge a `[HARNESS EVIDENCE]` bundle. A failing gate gets one rerun, and one that fails then
+passes is reported as `FLAKY`, never as a pass. The judge grades from it plus the code, the bundle's
 status sets `exerciseStatus`, and an observed bundle satisfies the observed-run gate. `auto` keeps
 `exercise` for a `web`/`ios`/`computer-use` mechanism (only the judge can drive a browser, simulator
 or desktop) and when the contract has no commands to run — **except** on a Swift/Xcode project
@@ -189,7 +190,8 @@ EXERCISE (effective mode `exercise`) a Swift/Xcode project (a `Package.swift`, `
 full access, the runner warns once before the session, naming both fixes (`appleSandboxWarning`,
 `src/build/exerciseScratch.ts`) — in the log, the role-run `errors`, and as a `- warning:` line in the
 verdict header. A verdict that still comes back mostly un-run is forced to `fail` as
-`ungraded: N/M assertions un-run (> 50%)` (`evaluator.maxUnrunFraction`). Root cause and the SwiftPM
+`ungraded: N/M assertions un-run (> 50%)` (`evaluator.maxUnrunFraction`; `inspect` is exempt from that
+mostly-un-run part and its verdict says it judged by reading). Root cause and the SwiftPM
 flags: [ios → Codex judge on Swift: what works](ios.md#codex-judge-on-swift-what-works).
 
 **Same safety gate as the write-role knob:** full access is honored **only when the judge's own

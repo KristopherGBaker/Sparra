@@ -89,13 +89,13 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   feedback UNCAPS that assertion's evidence and prepends a **diagnose-first** instruction naming the
   id — a register between a plain patch and a full GAN pivot. Pairs with **error-biased evidence
   truncation** (over-cap evidence keeps the error-bearing tail, not a blind head-slice). Blocked/
-  ungraded (all-un-run or mostly un-run, above `evaluator.maxUnrunFraction`) rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
+  ungraded (all-un-run or mostly un-run, above `evaluator.maxUnrunFraction`; `inspect` is exempt from the mostly-un-run part) rounds don't advance the streak; a pivot resets it. See `docs/build-loop.md`.
 - **`exercise.mechanism`** — `cli` | `web` | `ios` | `computer-use` | `custom`. A role-run can
   override it for that call (`--exercise-mechanism <m>`, MCP `exerciseMechanism`); the mechanism's
   settings still come from this config, which is left untouched.
 - **`evaluator.mode`** — `auto` (default) | `exercise` | `evidence` | `inspect`: HOW the evaluator
   obtains its evidence, never what "done" means. `evidence` has the harness run the contract's verify
-  commands (+ the existing-suite command) once and inject the `[HARNESS EVIDENCE]` bundle — the judge
+  commands first (+ the named gates and the existing-suite command; a failing gate gets one rerun) and inject the `[HARNESS EVIDENCE]` bundle — the judge
   doesn't re-run them, and the bundle's status drives `exerciseStatus` and satisfies the observed-run
   gate. `inspect` is read-only (no execution, no bundle, runtime-only assertions un-run; explicit
   opt-in). `auto` resolves per attempt: `evidence` for an OS-sandboxed judge (Codex) on a Swift/Xcode
@@ -205,7 +205,7 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   evaluator on a **different backend/model** re-grades the same inputs; a real `fail` demotes the
   accept to a failed round with merged, holdout-redacted blocking. NO-OP with a warning when
   `evaluatorSecond` is unset or resolves to the same effective backend+model as the
-  actually-selected primary evaluator (after fallback). A limit/empty/blocked/ungraded (all-un-run or mostly un-run) second
+  actually-selected primary evaluator (after fallback). A limit/empty/blocked/ungraded (all-un-run, or mostly un-run except in `inspect`) second
   grade never demotes (accept proceeds). Stops a lenient primary evaluator laundering slop.
 - **`git.autoCommit`** — when true, each accepted item is one **conventional commit** onto
   the Sparra worktree/branch (never your main branch; never in-place). Default false. Harness

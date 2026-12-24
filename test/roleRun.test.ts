@@ -7,6 +7,8 @@ import { unitWorktreeWipGap, unitWorktreeWipWarning } from "../src/build/unitWor
 import { runRole, deniedInputSummary, makeHoldoutReadDecider, parseVerdict, resolveEvalProvenance, sessionEndReason, validateReportPath, BRIEF_SPARRA_MARKER, type EvalProvenanceDeps, type RoleKind, type RoleRunRequest, type VerifiedBaselineDeps } from "../src/build/roleRun.ts";
 import { runRoleInTempWorktree } from "../src/build/roleRun.ts";
 import type { EvidenceDeps } from "../src/build/evidence.ts";
+import { realIntegrityDeps } from "../src/build/integrity.ts";
+import { evidenceRunner, makeEvidenceRepo, NO_TREE, passJson } from "./helpers/evidenceRepo.ts";
 import { AUTO_REASON_NO_EVIDENCE_COMMANDS, AUTO_REASON_NO_IN_PROCESS_MCP } from "../src/build/evaluatorMode.ts";
 import { branchExists, isLinkedWorktree, listWorktrees } from "../src/util/git.ts";
 import { denyWriteOutsideRoots } from "../src/sdk/scoping.ts";
@@ -4646,11 +4648,17 @@ describe("runRole — harness evidence (internal opt-in)", () => {
     });
     const task = session.calls[0]!.prompt;
     expect(task).toContain("[HARNESS EVIDENCE @ abc1234]");
-    expect(log).toEqual(["evidence", "session"]);
-    expect(ev.calls.map((c) => c.command)).toEqual(["npm test"]); // `rm -rf x` refused, never handed over
+    // The failing `npm test` (exit 1) gets its one rerun before the session.
+    expect(log).toEqual(["evidence", "evidence", "session"]);
+    expect(ev.calls.map((c) => c.command)).toEqual(["npm test", "npm test"]); // `rm -rf x` refused, never handed over
 
-    const files = evidenceFiles(ctx);
+    // The bundle JSON plus the first-run and rerun logs beside it.
+    const all = evidenceFiles(ctx);
+    const files = all.filter((f) => f.endsWith(".json"));
     expect(files).toHaveLength(1);
+    expect(all.filter((f) => f.endsWith(".log")).sort()).toEqual(
+      [files[0]!.replace(/\.evidence\.json$/, ".cmd1.log"), files[0]!.replace(/\.evidence\.json$/, ".cmd1.rerun.log")].sort()
+    );
     const file = path.join(ctx.paths.evidence, files[0]!);
     const bundle = JSON.parse(fs.readFileSync(file, "utf8"));
     expect(bundle.status).toBe("mixed");
@@ -4924,7 +4932,8 @@ describe("runRole — harness evidence (internal opt-in)", () => {
       integrityDeps: mem.deps, harnessEvidence: true, harnessEvidenceDeps: ev.deps,
     });
     expect(session.calls[0]!.exerciseScratch).toBe(true); // the integrity snapshot was armed
-    expect(log).toEqual(["provision", "evidence", "snapshot", "session"]);
+    // The failing gate's one rerun is part of the bundle step, still before the snapshot.
+    expect(log).toEqual(["provision", "evidence", "evidence", "snapshot", "session"]);
     expect(r.verdict!.blocking.some((b) => /Integrity violation/.test(b))).toBe(false);
     expect(mem.files.has(path.join(ws, "src/generated-cache.ts"))).toBe(true); // not reverted
     fs.rmSync(ws, { recursive: true, force: true });
@@ -5249,7 +5258,12 @@ describe("runRole — evaluator.mode", () => {
     const empty = evidence("ran");
     const b = await runRole({ ctx, roleKind: "evaluator", brief: "grade", backend: "codex", contract: NO_VERIFY_CONTRACT, runSessionFn: session([]).fn, integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: empty.deps });
     expect(empty.calls).toHaveLength(0);
-    expect(b.evaluatorMode).toEqual({ requested: "auto", effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS });
+    // rr-evidence A16: the reason now also says WHY — this contract has no verify section at all.
+    expect(b.evaluatorMode).toEqual({
+      requested: "auto",
+      effective: "exercise",
+      reason: `${AUTO_REASON_NO_EVIDENCE_COMMANDS}; the contract has no "## I will verify by" section`,
+    });
     expect(b).not.toHaveProperty("evidencePath");
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -6110,6 +6124,113 @@ describe("runRole — Swift/Xcode exercise-sandbox warning and the auto → evid
     expect(r.evaluatorMode?.effective).toBe("evidence");
     expect(r.evaluatorMode?.reason).toContain("Swift");
     expect(appleLines(r.errors)).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("rr-evidence — runRole", () => {
+  const A = "make test FILTER=A";
+  const CONTRACT = `## Item\nx\n\n## I will verify by\n- \`${A}\`\n- \`npm run typecheck\`\n\n## Assertions\n1. y\n`;
+  /** The linked-worktree seams that arm the integrity snapshot without a real worktree. */
+  const worktreeOpts = {
+    isLinkedWorktreeFn: () => true,
+    provisionFn: (() => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] })) as any,
+    prewarmSwiftFn: (() => undefined) as any,
+  };
+  const evaluate = (ctx: Ctx, over: Partial<RoleRunRequest>, resultText = passJson()) =>
+    runRole({ ctx, roleKind: "evaluator", brief: "grade", contract: CONTRACT, runSessionFn: recorder(resultText).fn, integrityDeps: cleanIntegrityDeps, ...over });
+
+  it("A8+A9: the timed-out contract test gate is one envelope error naming the knob, and the pass is blocked", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidenceRunner({ [A]: { exitCode: null, timedOut: true, timeoutMs: 300_000 } });
+    const r = await evaluate(ctx, { evaluatorMode: "evidence", harnessEvidenceDeps: { ...ev.deps, treeFn: NO_TREE } });
+    expect(r.verdict!.verdict).toBe("fail");
+    expect(r.verdict!.failReason).toContain("unfinished test gate");
+    const errs = r.errors.filter((e) => e.includes("timed out after"));
+    expect(errs).toHaveLength(1);
+    for (const bit of [`\`${A}\``, "300s", "build.verifyTimeoutSeconds"]) expect(errs[0]).toContain(bit);
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).toContain(`- warning: ${errs[0]}`);
+    // Contrasts: the gate finished → pass; a 127 is unfinished too.
+    const ok = await evaluate(ctx, { evaluatorMode: "evidence", harnessEvidenceDeps: { ...evidenceRunner().deps, treeFn: NO_TREE } });
+    expect(ok.verdict!.verdict).toBe("pass");
+    const nf = await evaluate(ctx, { evaluatorMode: "evidence", harnessEvidenceDeps: { ...evidenceRunner({ [A]: { exitCode: 127 } }).deps, treeFn: NO_TREE } });
+    expect(nf.verdict!.failReason).toContain("unfinished test gate");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A3: a worktree-snapshot judge's read scope and hooks admit the log path", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-rrsnap-"));
+    const rec = recorder(passJson());
+    const r = await evaluate(ctx, {
+      workspace: ws, evaluatorMode: "evidence", runSessionFn: rec.fn, harnessEvidenceDeps: { ...evidenceRunner().deps, treeFn: NO_TREE }, ...worktreeOpts,
+    });
+    const logPath: string = JSON.parse(fs.readFileSync(r.evidencePath!, "utf8")).commands[0].logPath;
+    expect(fs.existsSync(logPath)).toBe(true);
+    const req = rec.calls[0]!;
+    expect(req.cwd).not.toBe(ctx.root);
+    expect([req.cwd, ...(req.additionalDirectories ?? [])].some((d) => logPath.startsWith(path.resolve(d) + path.sep))).toBe(true);
+    const cb = req.hooks!.PreToolUse![0]!.hooks[0]!;
+    const out: any = await cb({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: logPath } } as any, "id", {} as any);
+    expect(out?.hookSpecificOutput?.permissionDecision).toBe("allow");
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A10+A11: the lazy bundle restores a gate-dirtied Package.resolved before the baseline; the judge's own write is a violation", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.exercise.sandbox = "workspace-write";
+    const repo = makeEvidenceRepo();
+    const contract = "## Item\nx\n\n## I will verify by\n- `swift test`\n\n## Assertions\n1. y\n";
+    let atSession = "";
+    const runOnce = (onSession: () => void) => {
+      const rec = recorder(passJson());
+      return evaluate(ctx, {
+        contract, workspace: repo.ws, evaluatorMode: "evidence",
+        runSessionFn: async (p: RunSessionParams) => {
+          onSession();
+          return rec.fn(p);
+        },
+        integrityDeps: realIntegrityDeps(), harnessEvidenceDeps: evidenceRunner({}, repo.ws).deps, ...worktreeOpts,
+      });
+    };
+    const r = await runOnce(() => (atSession = repo.read("Package.resolved")));
+    expect(atSession).toBe("generator pins\n");
+    expect(repo.read("Other.swift")).toBe("generator other\n");
+    expect(r.verdict!.verdict).toBe("pass");
+    const line = r.errors.find((e) => e.includes("Package.resolved"))!;
+    expect(line).toMatch(/gate `swift test` changed tracked file\(s\) Package\.resolved/);
+    expect(fs.readFileSync(r.verdictPath!, "utf8")).toContain(`- warning: ${line}`);
+    const judged = await runOnce(() => fs.writeFileSync(path.join(repo.ws, "Other.swift"), "the judge wrote this\n"));
+    expect(judged.verdict!.verdict).toBe("fail");
+    expect(judged.verdict!.blocking.some((b) => /Integrity violation/.test(b) && b.includes("Other.swift"))).toBe(true);
+    repo.cleanup();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 60_000);
+
+  it("A13: inspect — 15/16 un-run passes with the reading line; exercise fails ungraded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const insp = await evaluate(ctx, { evaluatorMode: "inspect" }, passJson(16, 15));
+    expect(insp.verdict!.verdict).toBe("pass");
+    expect(insp.verdict!.failReason).toBeUndefined();
+    expect(fs.readFileSync(insp.verdictPath!, "utf8")).toContain(
+      "- inspect: runtime assertions were judged by reading or from conductor-supplied evidence, not run by the judge (15/16 assertions un-run)"
+    );
+    const ex = await evaluate(ctx, { evaluatorMode: "exercise" }, passJson(16, 15));
+    expect(ex.verdict!.verdict).toBe("fail");
+    expect(ex.verdict!.failReason).toContain("ungraded: 15/16");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A16: auto with only rejected verify lines reaches evaluatorMode.reason and the verdict's mode line", async () => {
+    const { ctx, dir } = await makeCtx();
+    ctx.config.build.verifyCommands = ["npm test"]; // `tsc` is no configured gate here
+    const md = "## Item\nx\n\n## I will verify by\n- run the whole suite\n```text\nexit 0\n```\nuse `tsc` here\n\n## Assertions\n1. y\n";
+    const r = await evaluate(ctx, { backend: "codex", contract: md });
+    expect(r.evaluatorMode!.effective).toBe("exercise");
+    for (const bit of ["- run the whole suite", "`text` fence", "one-word span `tsc`"]) expect(r.evaluatorMode!.reason).toContain(bit);
+    const line = fs.readFileSync(r.verdictPath!, "utf8").split("\n").find((l) => l.startsWith("- evaluator mode:"));
+    expect(line).toContain('rejected verify lines: "- run the whole suite"');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

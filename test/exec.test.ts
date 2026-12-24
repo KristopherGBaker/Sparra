@@ -762,3 +762,72 @@ describe("lintVerifyCommands (T2: static verify-line lint, no spawn)", () => {
     expect(lintVerifyCommands(verify(["ls docs/.sparra-old/x"]), ["ls"])).toEqual([]);
   });
 });
+
+describe("rr-evidence — the output sink and the extraction shapes", () => {
+  const section = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+  const gates = ["make test"];
+
+  it("A4: the sink receives every chunk — more than outputCap — while the returned stdout stays capped", async () => {
+    const chunks = Array.from({ length: 10 }, (_, i) => `${String(i).repeat(1_000)}\n`);
+    const spawnFn = vi.fn(() => {
+      const child = new EventEmitter() as any;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      queueMicrotask(() => {
+        for (const c of chunks) child.stdout.emit("data", Buffer.from(c));
+        child.stderr.emit("data", Buffer.from("warn line"));
+        child.emit("close", 1);
+      });
+      return child;
+    }) as unknown as typeof spawn;
+    const got: string[] = [];
+    const o = await runVerifyCommand("/ws", "npm test", { spawnFn, outputCap: 2_000, capFrom: "tail", sink: (c, s) => got.push(`${s}:${c}`) });
+    expect(got.filter((g) => g.startsWith("stdout:")).map((g) => g.slice(7)).join("")).toBe(chunks.join(""));
+    expect(got).toContain("stderr:warn line");
+    expect(got.join("").length).toBeGreaterThan(2_000);
+    expect(o.ran && o.stdout.length).toBe(2_000);
+    // A throwing sink never changes the outcome.
+    const o2 = await runVerifyCommand("/ws", "npm test", { spawnFn, outputCap: 2_000, sink: () => { throw new Error("broken sink"); } });
+    expect(o2).toMatchObject({ ran: true, exitCode: 1 });
+  });
+
+  it("A6: table rows (label cell skipped), sub-bullets, bold labels and separator-joined spans all extract", () => {
+    const table = extractVerifyEntries(section(["| Suite | Command |", "|---|---|", "| `Suite 1` | `make test FILTER=A` |", "| Suite 2 | make test FILTER=B |"]), { gates });
+    expect(table.commands).toEqual(["make test FILTER=A", "make test FILTER=B"]);
+    expect(extractVerifyCommands(section(["- unit suites:", "  - `make test FILTER=A`", "    - `make test FILTER=B`"]))).toEqual(["make test FILTER=A", "make test FILTER=B"]);
+    expect(extractVerifyCommands(section(["- **Suite A:** `make test FILTER=A`", "**Suite B**: make test FILTER=B"]), { gates })).toEqual([
+      "make test FILTER=A",
+      "make test FILTER=B",
+    ]);
+    expect(extractVerifyCommands(section(["- `make test FILTER=A`, `make test FILTER=B`", "- `swift build` then `swift test`"]))).toEqual([
+      "make test FILTER=A",
+      "make test FILTER=B",
+      "swift build",
+      "swift test",
+    ]);
+    // Quoted value: present (then refused by the executor with the metachar reason) — never silently absent.
+    const quoted = extractVerifyCommands(section(['- `make test FILTER="A"`']));
+    expect(quoted).toEqual(['make test FILTER="A"']);
+    expect(unsafeExecReason(quoted[0]!, gates)).toMatch(/metacharacter/);
+    // Contrast: an expected-output span after a prose verb is not a command.
+    expect(extractVerifyCommands(section(["- `tool add 2 3` prints `hello world`"]))).toEqual(["tool add 2 3"]);
+    // Plain prose stays prose; a plain gate line with a non-argument word is prose too.
+    expect(extractVerifyCommands(section(["- then run make test", "- make test passes"]), { gates })).toEqual([]);
+    expect(extractVerifyCommands(section(["make test FILTER=X --verbose test/Foo.swift"]), { gates })).toEqual(["make test FILTER=X --verbose test/Foo.swift"]);
+    // Without the configured gate a plain line is never a command.
+    expect(extractVerifyCommands(section(["make test FILTER=X"]))).toEqual([]);
+  });
+
+  it("A16 (extraction side): rejected lines carry their reasons; a missing section is flagged", () => {
+    const e = extractVerifyEntries(section(["- run the whole suite", "```text", "exit 0", "```", "use `tsc` here"]));
+    expect(e.commands).toEqual([]);
+    expect(e.missingSection).toBe(false);
+    expect(e.rejected).toEqual([
+      { text: "- run the whole suite", reason: expect.stringMatching(/prose with no backtick command span/) },
+      { text: "```text exit 0", reason: expect.stringMatching(/`text` fence is output\/data/) },
+      { text: "use `tsc` here", reason: expect.stringMatching(/one-word span `tsc` mid-prose/) },
+    ]);
+    expect(extractVerifyEntries("## Item\nx\n")).toMatchObject({ commands: [], rejected: [], missingSection: true });
+  });
+});

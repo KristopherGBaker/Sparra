@@ -523,7 +523,7 @@ export interface SparraConfig {
     };
     /**
      * HOW the evaluator obtains its evidence: `exercise` (it runs the gates itself — the classic
-     * path), `evidence` (the harness runs the contract's verify commands once and injects the
+     * path), `evidence` (the harness runs the contract's verify commands, a failing gate once more, and injects the
      * `[HARNESS EVIDENCE]` bundle; the judge doesn't re-run them), `inspect` (read-only: no execution,
      * runtime-only assertions go un-run) or `auto` (default: `exercise` on a backend hosting the
      * in-process exercise MCP, for a web/ios/computer-use mechanism, or when there is nothing for the
@@ -537,7 +537,7 @@ export interface SparraConfig {
      * be graded, in [0, 1] (default 0.5). ABOVE it the verdict can't be `pass`: the harness forces
      * `fail` with an `ungraded: N/M assertions un-run (> P%)` reason, and the build loop treats the
      * round as inconclusive (environment, not the artifact), like an all-un-run one. `1` keeps only
-     * the all-un-run rule. Not command-bearing.
+     * the all-un-run rule. `inspect` is exempt from it (all-un-run still applies). Not command-bearing.
      */
     maxUnrunFraction: number;
   };

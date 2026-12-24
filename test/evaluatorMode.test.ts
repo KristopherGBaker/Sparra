@@ -8,12 +8,15 @@ import {
   AUTO_REASON_NO_EVIDENCE_COMMANDS,
   AUTO_REASON_NO_IN_PROCESS_MCP,
   autoReasonMechanism,
+  autoReasonNoCommands,
   autoReasonSandboxedSwift,
   evaluatorModeClause,
   evaluatorModeLine,
   evaluatorTaskInstruction,
+  inspectReadingLine,
   resolveEvaluatorMode,
 } from "../src/build/evaluatorMode.ts";
+import { extractVerifyEntries } from "../src/build/exec.ts";
 import { DEFAULT_PROMPTS, fill } from "../src/prompts.ts";
 import { EVALUATOR_MODES, EXERCISE_MECHANISMS, type EvaluatorMode, type ExerciseMechanism } from "../src/config.ts";
 
@@ -159,5 +162,37 @@ describe("auto — an OS-sandboxed judge on Swift/Xcode without full access gets
     expect(swift({ evidenceCommandCount: 0, mechanism: "cli" })).toEqual({ requested: "auto", effective: "exercise", reason: AUTO_REASON_NO_EVIDENCE_COMMANDS });
     expect(swift({ requested: "exercise" })).toEqual({ requested: "exercise", effective: "exercise" });
     expect(swift({ requested: "inspect" })).toEqual({ requested: "inspect", effective: "inspect" });
+  });
+});
+
+describe("rr-evidence — the auto no-commands reason says which verify lines were rejected", () => {
+  const section = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+  const auto = (md: string) => {
+    const e = extractVerifyEntries(md);
+    return resolveEvaluatorMode({
+      requested: "auto", inProcessMcp: false, mechanism: "cli", evidenceCommandCount: e.commands.length,
+      rejectedVerifyLines: e.rejected, verifySectionMissing: e.missingSection,
+    });
+  };
+
+  it("A16: names each rejected line with its reason; (+K more) past 5; a missing section says so; stays pure", () => {
+    const r = auto(section(["- run the whole suite", "```text", "exit 0", "```", "use `tsc` here"]));
+    expect(r.effective).toBe("exercise");
+    expect(r.reason!.startsWith(AUTO_REASON_NO_EVIDENCE_COMMANDS)).toBe(true);
+    for (const bit of ['"- run the whole suite" (prose', '"```text exit 0" (a `text` fence', '"use `tsc` here" (one-word span `tsc`']) expect(r.reason).toContain(bit);
+    const many = auto(section(Array.from({ length: 7 }, (_, i) => `- prose line ${i}`)));
+    expect(many.reason).toContain("- prose line 4");
+    expect(many.reason).not.toContain("- prose line 5");
+    expect(many.reason).toContain("(+2 more)");
+    expect(auto("## Item\nx\n").reason).toBe(`${AUTO_REASON_NO_EVIDENCE_COMMANDS}; the contract has no "## I will verify by" section`);
+    expect(autoReasonNoCommands()).toBe(AUTO_REASON_NO_EVIDENCE_COMMANDS);
+  });
+
+  it("the evidence clause tells the judge about the failing-gate rerun and FLAKY", () => {
+    expect(evaluatorModeClause("evidence")).toMatch(/failing gate ran once more/);
+    expect(evaluatorModeClause("evidence")).toContain("FLAKY");
+    expect(inspectReadingLine("inspect", 15, 16)).toContain("judged by reading or from conductor-supplied evidence");
+    expect(inspectReadingLine("inspect", 15, 16)).toContain("15/16");
+    expect(inspectReadingLine("evidence", 15, 16)).toBe("");
   });
 });

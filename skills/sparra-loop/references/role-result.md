@@ -23,7 +23,7 @@ reviewPath: string? # reviewer only: the runner-persisted, holdout-redacted find
 generatorReportPath: string? # generator only: the runner-persisted final report (.sparra/gen-reports/); a loop evaluator picks it up automatically
 selfAgreementStripped: true? # contract-generator only: it signed its own draft "CONTRACT: AGREED"; stripped before persisting — NOT agreement
 evidencePath: string? # evaluator only, final attempt in `evidence` mode: the runner-run gate bundle (.sparra/evidence/*.json)
-gatesObserved: number? # evaluator only, same gate (also when the bundle write failed): bundle entries that ran to an exit code; 0 → `errors` has "evidence mode observed no gate: …" + what was refused/skipped — fix the contract's verify lines, don't trust the grade
+gatesObserved: number? # evaluator only, same gate (also when the bundle write failed): bundle entries that ran to an exit code; 0 → `errors` has "evidence mode observed no gate: …" + what was refused/skipped — fix the contract's verify lines, don't trust the grade. `errors` also names each timed-out gate (command, limit, `build.verifyTimeoutSeconds`) and each gate that changed tracked files (restored before the judge). Bundle entries carry `logPath` (full output beside the JSON), a failure-aware excerpt, and for a failing gate one `rerun` (`flaky: true` = failed then passed — not a pass)
 evaluatorMode: object? # evaluator only: { requested, effective, reason? } — how the final attempt got its evidence (inspect|evidence|exercise; auto's reason)
 outPath: string?
 traceDir: string?
@@ -60,7 +60,10 @@ these keys per element. Use `repro` to re-check a failure before re-briefing the
 computed from the inputs it decided on: the model's own fail, below threshold, exercise blocked,
 every assertion un-run, `ungraded: N/M assertions un-run (> P%)` (more than
 `evaluator.maxUnrunFraction` of the assertions un-run — the environment couldn't run the gates, so
-the verdict can't pass; fix the evaluator mode, see recovery), an integrity violation (artifact files reverted and/or submodules
+the verdict can't pass; fix the evaluator mode, see recovery; an `inspect` run is exempt from this
+mostly-un-run part and its verdict carries a `- inspect:` line saying it judged by reading or from
+conductor-supplied evidence — not runtime proof), `unfinished test gate: \`<cmd>\` (timed out after Ns)`
+(evidence mode: a contract test command never ran to an exit code), an integrity violation (artifact files reverted and/or submodules
 changed — a submodule is judged by commit + dirty state). `overridden to fail: …` means the model said pass
 and the harness forced fail — usually an environment cause (re-grade on a `worktree`, fix the
 sandbox/simulator), not a bounce for the generator. It holds only normalized, holdout-redacted

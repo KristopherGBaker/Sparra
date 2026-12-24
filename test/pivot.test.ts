@@ -361,3 +361,19 @@ describe("ungraded (mostly un-run) verdicts move no streak", () => {
     expect(updateAssertionStreaks(it0, six)["1"]).toBe(2);
   });
 });
+
+describe("rr-evidence — an inspect verdict is exempt from the mostly-un-run part", () => {
+  const LOW = { design: 10, originality: 10, craft: 10, functionality: 10 };
+  it("A13: an inspect FAIL with 15/16 un-run advances both streaks; exercise/evidence leave them; all-un-run never counts", () => {
+    const v = unrunVerdict(16, 15, { verdict: "fail", scores: LOW, weightedTotal: 10 });
+    v.assertions[0]!.pass = false; // the one runnable assertion failed
+    const cfg = defaultConfig();
+    expect(updateStreaksAndDecide(makeItem({}), v, cfg, "inspect").streaks.design).toBe(1);
+    expect(updateStreaksAndDecide(makeItem({}), v, cfg, "exercise").streaks.design ?? 0).toBe(0);
+    expect(updateStreaksAndDecide(makeItem({}), v, cfg).streaks.design ?? 0).toBe(0);
+    expect(updateAssertionStreaks(assertionItem(), v, 0.5, "inspect")["1"]).toBe(1);
+    expect(updateAssertionStreaks(assertionItem(), v, 0.5, "evidence")["1"]).toBeUndefined();
+    const all = unrunVerdict(16, 16, { verdict: "fail", scores: LOW, weightedTotal: 10 });
+    expect(updateStreaksAndDecide(makeItem({}), all, cfg, "inspect").streaks.design ?? 0).toBe(0);
+  });
+});
