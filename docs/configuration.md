@@ -420,8 +420,8 @@ isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lan
   one before removing it. The scan has its own 5 s budget (after the worktree listing, which keeps
   its own), the real bound. It looks at the direct entries of every root first (those matches are
   sized next), then the second level, one folder from each root in turn. Per root it looks at up to
-  50,000 direct entries and 200,000 second-level ones, at most 50,000 in any one folder, so a crowded
-  temp dir is searched in full. Past any bound (time, an entry cap, 50 rows) the listing says
+  50,000 direct entries and 200,000 second-level ones, at most 50,000 in any one folder, so on a
+  crowded temp dir the time budget is what can stop the search, not an entry cap. Past any bound (time, an entry cap, 50 rows) the listing says
   `PARTIAL`: some folders may be missing and sizes may be lower bounds. `--json` carries `tempBuildDirs` (`dir`, `kind`, `sizeBytes`,
   `mtimeMs`, `partial?`) and `tempBuildDirsPartial`. `SPARRA_TEMP_BUILD_DIRS_ROOTS` replaces the roots
   (a `:`-separated list) or turns the scan off (`off`; the test setup does this).
