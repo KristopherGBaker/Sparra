@@ -108,10 +108,9 @@ export interface EnsureUnitWorktreeResult {
  * delegate (`runRoleInPlace`) provisions the linked worktree via the existing path. Never mutates
  * unrelated build state (branch/workspaceDir/etc.).
  *
- * SELF-HEAL: when the target dir already exists but `name` isn't in the registry (the registry
- * write is a full `state.json` read-modify-write, so concurrent `--unit-worktree` generators can
- * race and the last writer's save clobbers an earlier writer's entry — see the module doc), we
- * don't blindly refuse. We ask git ground truth (`listWorktreesFn`, default `listWorktrees`)
+ * SELF-HEAL: when the target dir already exists but `name` isn't in the registry (an
+ * older Sparra process still running can save its own stale copy of `state.json` over it; current
+ * code goes through `StateStore.setUnitWorktree`), we don't blindly refuse. We ask git ground truth (`listWorktreesFn`, default `listWorktrees`)
  * whether the dir is a LIVE linked worktree checked out on EXACTLY `sparra/<name>`. If so, the dir
  * is unambiguously ours — a registry entry a racing writer dropped, not foreign state — so we
  * ADOPT it: repair the registry entry, persist, and return `{ created: false }` instead of
@@ -222,8 +221,6 @@ export async function ensureUnitWorktree(
     pruneWorktreesFn(existing.src ?? src);
   }
 
-  const currentRegistry = ctx.store.data.build.unitWorktrees ?? {};
-
   // No adopting foreign state: a pre-existing dir not in OUR registry is someone else's — UNLESS
   // git ground truth confirms it's a live worktree on EXACTLY our branch, in which case it's OUR
   // own tree whose registry entry a racing writer dropped (see the doc comment above). Self-heal by
@@ -231,8 +228,7 @@ export async function ensureUnitWorktree(
   // that path, or a worktree on some other branch) falls through to the original refusal.
   if (existsFn(wtDir)) {
     if (isLiveOnBranch(wtDir, src)) {
-      ctx.store.data.build.unitWorktrees = { ...currentRegistry, [name]: { dir: wtDir, branch, src } };
-      await ctx.store.save();
+      await ctx.store.setUnitWorktree(name, { dir: wtDir, branch, src });
       return { dir: wtDir, branch, src, created: false };
     }
     throw new Error(
@@ -258,8 +254,7 @@ export async function ensureUnitWorktree(
   if (!added.ok) {
     throw new Error(`unitWorktree ${JSON.stringify(name)}: could not create the worktree at ${wtDir} on ${branch}: ${added.out.trim()}`);
   }
-  ctx.store.data.build.unitWorktrees = { ...currentRegistry, [name]: { dir: wtDir, branch, src } };
-  await ctx.store.save();
+  await ctx.store.setUnitWorktree(name, { dir: wtDir, branch, src });
   return { dir: wtDir, branch, src, created: true };
 }
 
@@ -436,10 +431,7 @@ export async function removeUnitWorktree(
   const check = checkUnitWorktreeRecord(name, rec, deps);
   if (check.problem) {
     if (isStaleRegistration(check, rec, deps.existsFn ?? exists)) {
-      const next = { ...registry };
-      delete next[name];
-      ctx.store.data.build.unitWorktrees = next;
-      await ctx.store.save();
+      await ctx.store.setUnitWorktree(name, null);
       return {
         ok: true,
         message:
@@ -499,10 +491,7 @@ export async function removeUnitWorktree(
   const delBr = deleteBranchFn(rec.src, rec.branch, force);
   // The tree is gone, so drop the registration even if the branch delete failed — a lingering entry
   // for a removed tree is worse than a best-effort git failure the message surfaces.
-  const next = { ...registry };
-  delete next[name];
-  ctx.store.data.build.unitWorktrees = next;
-  await ctx.store.save();
+  await ctx.store.setUnitWorktree(name, null);
 
   return {
     ok: delBr.ok,

@@ -1,4 +1,7 @@
-import { readJson, writeJson, exists } from "./util/io.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { readJson, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 import type { AssertionId } from "./build/types.ts";
 import type { WorkspaceRestore } from "./build/attemptLedger.ts";
@@ -167,8 +170,9 @@ export interface SparraState {
      *  each is created on first use on a `sparra/`-prefixed branch, reused across that unit's rounds
      *  (the generator's WIP survives round N → N+1), and torn down explicitly on accept/abandon.
      *  DISTINCT from the judges' throwaway `useWorktree` snapshots (which register nothing). `src` is
-     *  the source checkout the worktree was cut from, so teardown removes it from the right repo. */
-    unitWorktrees?: Record<string, { dir: string; branch: string; src: string }>;
+     *  the source checkout the worktree was cut from, so teardown removes it from the right repo.
+     *  Changed only through {@link StateStore.setUnitWorktree}. */
+    unitWorktrees?: Record<string, UnitWorktreeRecord>;
     /** Hash of the frozen plan the current items were decomposed from — lets `build`
      *  warn when the plan changed but the run wasn't re-decomposed (`--fresh` / `new`). */
     lastBuiltPlanHash?: string;
@@ -219,6 +223,101 @@ const VALID: Record<Phase, Phase[]> = {
   done: ["build", "plan"],
 };
 
+/** One `build.unitWorktrees` record. */
+export type UnitWorktreeRecord = { dir: string; branch: string; src: string };
+
+/** A state lock is held for one read + one write, so an older one was left by a crash. */
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 15_000;
+const LOCK_POLL_MS = 10;
+
+const lockOwnerDead = (token: string): boolean => {
+  const pid = Number(token.split(" ")[0]);
+  if (!Number.isInteger(pid) || pid <= 0) return false; // half-written: only its age can condemn it
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ESRCH";
+  }
+};
+
+/** Move a dead or stale lock aside. The rename is judged by what it actually moved: a live lock
+ *  taken over in between is put back (exclusively), never discarded. */
+function reapStaleLock(lock: string): void {
+  let seen: string;
+  try {
+    const age = Date.now() - fs.statSync(lock).mtimeMs;
+    seen = fs.readFileSync(lock, "utf8");
+    if (age < LOCK_STALE_MS && !lockOwnerDead(seen)) return;
+  } catch {
+    return; // released meanwhile
+  }
+  const aside = `${lock}.${randomUUID()}`;
+  try {
+    fs.renameSync(lock, aside);
+    if (fs.readFileSync(aside, "utf8") !== seen) fs.linkSync(aside, lock);
+  } catch {
+    // someone else reaped it, or a new holder is already there
+  } finally {
+    fs.rmSync(aside, { force: true });
+  }
+}
+
+/** Run the SYNC `fn` holding `<file>.lock`, so read-change-write cycles of separate Sparra processes
+ *  never interleave. */
+function withFileLock<T>(file: string, fn: () => T): T {
+  const lock = `${file}.lock`;
+  const token = `${process.pid} ${randomUUID()}`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, token, { flag: "wx" });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    reapStaleLock(lock);
+    if (Date.now() > deadline) throw new Error(`could not lock ${file}: ${lock} is held by another Sparra process.`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_POLL_MS);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (fs.readFileSync(lock, "utf8") === token) fs.unlinkSync(lock);
+    } catch {
+      // already reaped
+    }
+  }
+}
+
+function readStateSync(file: string): SparraState | null {
+  try {
+    const s = JSON.parse(fs.readFileSync(file, "utf8")) as SparraState;
+    return s && typeof s === "object" && s.build ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Temp file + rename, so a reader (which takes no lock) never sees half a file. */
+function writeStateSync(file: string, data: SparraState): void {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * The state of one project. Several processes share the file (parallel role-runs, a build), each with
+ * its own copy loaded at start. `build.unitWorktrees` is the one part they all change, so it has one
+ * writer, {@link setUnitWorktree}, and {@link save} always keeps the registry that is on disk.
+ */
 export class StateStore {
   private constructor(public readonly paths: Paths, public data: SparraState) {}
 
@@ -235,7 +334,31 @@ export class StateStore {
 
   async save(): Promise<void> {
     this.data.updatedAt = new Date().toISOString();
-    await writeJson(this.paths.state, this.data);
+    withFileLock(this.paths.state, () => {
+      const disk = readStateSync(this.paths.state);
+      if (disk) this.adoptRegistry(disk);
+      writeStateSync(this.paths.state, this.data);
+    });
+  }
+
+  /** Register (`rec`) or drop (`null`) one unit worktree, changing nothing else in the file: another
+   *  process's entries and build progress survive. */
+  async setUnitWorktree(name: string, rec: UnitWorktreeRecord | null): Promise<void> {
+    withFileLock(this.paths.state, () => {
+      const next = readStateSync(this.paths.state) ?? this.data;
+      const registry = { ...(next.build.unitWorktrees ?? {}) };
+      if (rec) registry[name] = rec;
+      else delete registry[name];
+      next.build.unitWorktrees = registry;
+      next.updatedAt = new Date().toISOString();
+      writeStateSync(this.paths.state, next);
+      this.adoptRegistry(next);
+    });
+  }
+
+  private adoptRegistry(from: SparraState): void {
+    if (from.build.unitWorktrees) this.data.build.unitWorktrees = from.build.unitWorktrees;
+    else delete this.data.build.unitWorktrees;
   }
 
   canTransition(to: Phase): boolean {

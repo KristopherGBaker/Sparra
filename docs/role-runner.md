@@ -146,8 +146,10 @@ Each role session's `sprj-*` scratch (its `TMPDIR`) is deleted when the session 
 carries the backend's `terminalReason` / `stopReason` / `refused` / `permissionDenials` / `permissionDenied` (see below). This makes **parallel generators run iff they
 use distinct `unitWorktree` names / workspaces**, so conductors no longer hand-roll `git worktree
 add` + dep provisioning or serialize. The registry (`state.json`'s `build.unitWorktrees`) is
+safe to change from several processes at once: each change re-reads the file under a short lock
+(`state.json.lock`) and touches one entry, and no other save overwrites it. It is also
 **self-healing**: if a registry entry for a name is missing but its worktree already exists on disk
-on exactly `sparra/<name>` (e.g. a registry write raced with another writer's `state.json` save), the
+on exactly `sparra/<name>` (e.g. dropped by an older Sparra process still running), the
 next `ensureUnitWorktree` for that name **adopts** it back into the registry from git ground truth
 instead of failing — no manual `--workspace` resume needed to recover a dropped entry. Pass it whenever the
 evaluator will **exercise** the tree (run `npm test`/builds), or a **contract-evaluator** will run

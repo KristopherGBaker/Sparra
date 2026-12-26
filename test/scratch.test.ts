@@ -532,7 +532,8 @@ describe("worktree prune --merged", () => {
   // targets. They are now name-derived records under a root, with git ground truth (listWorktreesFn)
   // and an identity realpath injected, so they pass the ownership check like a real registry would.
   function ctxWith(root: string, units: Record<string, { dir: string; branch: string; src: string }>) {
-    return { root, store: { data: { build: { unitWorktrees: units } }, save: async () => {} } } as never;
+    const setUnitWorktree = async (n: string, r: null) => void (r === null && delete units[n]);
+    return { root, store: { data: { build: { unitWorktrees: units } }, save: async () => {}, setUnitWorktree } } as never;
   }
   const rec = (root: string, name: string) => ({ dir: `${root}-unit-${name}`, branch: `sparra/${name}`, src: root });
   const gitTruth = (root: string, names: string[]) => ({

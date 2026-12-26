@@ -544,8 +544,7 @@ describe("sec-c: removal re-derives ownership — a tampered state.json registry
       const f = await fixture();
       try {
         const before = f.state();
-        f.ctx.store.data.build.unitWorktrees!.u1 = tamper(f);
-        await f.ctx.store.save();
+        await f.ctx.store.setUnitWorktree("u1", tamper(f)); // on disk, as a tampered state.json would be
 
         const rm = await removeUnitWorktree(f.ctx, "u1", { force: true });
         expect(rm.ok).toBe(false);
