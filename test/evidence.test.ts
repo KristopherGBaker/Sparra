@@ -33,7 +33,9 @@ import {
   type EvidenceDeps,
   type EvidenceRunOpts,
 } from "../src/build/evidence.ts";
-import { runVerifyCommand, unsafeExecReason, type ExecOutcome } from "../src/build/exec.ts";
+import { lintVerifyCommands, runVerifyCommand, unsafeExecReason, type ExecOutcome } from "../src/build/exec.ts";
+import { autoReasonNoCommands } from "../src/build/evaluatorMode.ts";
+import { contractVerifyAllowList } from "../src/build/roleInputs.ts";
 import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
 import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { Paths } from "../src/paths.ts";
@@ -138,6 +140,34 @@ describe("assembleEvidenceCommands", () => {
     empty.config.exercise.runExistingTests = true;
     empty.config.exercise.existingTestCommand = "  ";
     expect(assembleEvidenceCommands(empty, c)).toEqual(["npm test", "npm run typecheck"]);
+  });
+});
+
+describe("fk-lint — every reader of the extractor agrees on a one-word prose line and a lone unknown span", () => {
+  it("the evidence plan, the lint, the auto reason and the generator allow-list stay consistent", () => {
+    const bug = "`ArtifactRouteTests` runs twice back to back and both pass";
+    const md = `## Item\nx\n\n## I will verify by\n${bug}\n- \`mytool\`\n- \`npm test\`\n\n## Assertions\n1. y\n`;
+    const ctx = makeCtx("greenfield");
+    ctx.config.build.verifyCommands = ["npm test"];
+
+    const plan = assembleEvidencePlan(ctx, md);
+    for (const list of [plan.commands, plan.contract]) {
+      expect(list).toEqual(expect.arrayContaining(["mytool", "npm test"]));
+      expect(list).not.toContain("ArtifactRouteTests");
+    }
+    expect(plan.rejected.map((r) => r.text)).toContain(bug);
+
+    const lint = lintVerifyCommands(md, ["npm test"]);
+    expect(lint.map((l) => l.command)).toEqual(["mytool"]);
+    expect(lint[0]!.reason).toMatch(/not a known build\/test runner/);
+
+    expect(autoReasonNoCommands(plan.rejected)).toContain("ArtifactRouteTests");
+
+    const allow = contractVerifyAllowList(plan.contract, ["npm test"]);
+    expect(allow.accepted).toContain("npm test");
+    expect(allow.refused.map((r) => r.command)).toContain("mytool");
+    expect(allow.accepted.some((c) => c.includes("ArtifactRouteTests"))).toBe(false);
+    expect(allow.refused.some((r) => r.command.includes("ArtifactRouteTests"))).toBe(false);
   });
 });
 

@@ -17,6 +17,7 @@ import {
   timedOutText,
   verifyTimeoutMs,
   lintVerifyCommands,
+  isArgumentToken,
   VERIFY_LINT_MAX,
   type ExecOutcome,
   type LoadHandle,
@@ -962,6 +963,131 @@ describe("rr-evidence — the output sink and the extraction shapes", () => {
       { text: "use `tsc` here", reason: expect.stringMatching(/one-word span `tsc` mid-prose/) },
     ]);
     expect(extractVerifyEntries("## Item\nx\n")).toMatchObject({ commands: [], rejected: [], missingSection: true });
+  });
+});
+
+describe("fk-lint — a leading one-word span followed by prose is not a command; bare `--` in a plain gate line", () => {
+  const section = (lines: string[]) => `## Item\nx\n\n## I will verify by\n${lines.join("\n")}\n\n## Assertions\n1. y\n`;
+  const BUG = "`ArtifactRouteTests` runs twice back to back and both pass";
+  const proseOnly = (line: string, word: string, gates: string[] = []) => {
+    const e = extractVerifyEntries(section([line]), { gates });
+    expect(e.commands).toEqual([]);
+    expect(e.rejected).toEqual([{ text: line.trim(), reason: expect.stringContaining(`\`${word}\``) }]);
+    expect(e.rejected[0]!.reason).toMatch(/followed by prose/);
+  };
+
+  it("A1: the bug fixture — the fence command stays, the prose line is rejected quoting the word", () => {
+    const e = extractVerifyEntries(section(["```", "npm test", "```", BUG]));
+    expect(e.commands).toEqual(["npm test"]);
+    expect(e.rejected).toEqual([{ text: BUG, reason: expect.stringContaining("`ArtifactRouteTests`") }]);
+    // A later span is not leaked, a separator-joined span chain followed by prose, scaffolding before the span.
+    proseOnly("`ArtifactRouteTests` runs twice and prints `0 failures`", "ArtifactRouteTests");
+    proseOnly("- `ArtifactRouteTests` and `OtherTests` both pass", "ArtifactRouteTests");
+    proseOnly("- **Determinism:** `ArtifactRouteTests` runs twice", "ArtifactRouteTests");
+    proseOnly("- `**Lint:**` `ArtifactRouteTests` runs twice", "ArtifactRouteTests");
+    proseOnly("- [ ] `ArtifactRouteTests` passes.", "ArtifactRouteTests");
+    proseOnly("1. `mytool`.", "mytool"); // trailing punctuation is prose
+  });
+
+  it("A2: the bug fixture lints clean — no agreement downgrade", () => {
+    expect(lintVerifyCommands(section(["```", "npm test", "```", BUG]), [])).toEqual([]);
+    expect(lintVerifyCommands(section([BUG]), [])).toEqual([]);
+  });
+
+  it("A3: runner-like leading one-word spans with prose after them stay commands", () => {
+    expect(extractVerifyCommands(section(["- `tsc` type-checks everything"]))).toEqual(["tsc"]);
+    expect(extractVerifyCommands(section(["- `vitest` runs the suite"]))).toEqual(["vitest"]);
+    expect(extractVerifyCommands(section(["- `./check.sh` checks it"]))).toEqual(["./check.sh"]);
+    expect(extractVerifyCommands(section(["- `make` builds"]))).toEqual(["make"]);
+    expect(extractVerifyCommands(section(["- `/usr/bin/true` exits 0"]))).toEqual(["/usr/bin/true"]);
+    expect(extractVerifyCommands(section(["- `lintall` must be clean"]), { gates: ["lintall"] })).toEqual(["lintall"]);
+    // Contrast: the same line without the gate, and with a multi-word gate matched in full only.
+    proseOnly("- `lintall` must be clean", "lintall");
+    proseOnly("- `lintall` must be clean", "lintall", ["lintall check"]);
+    // A harmless runner as a PREFIX of the word is not the runner.
+    proseOnly("- `tscFoo` runs", "tscFoo");
+    proseOnly("- `makefile` builds", "makefile");
+  });
+
+  it("A4: the lone-span decision — a lone non-runner span stays a command and the lint says it won't run", () => {
+    for (const line of ["- `mytool`", "- `mytool` → exits 0", "- `mytool` -> `0`", "`mytool`   "]) {
+      const md = section([line]);
+      expect(extractVerifyCommands(md)).toEqual(["mytool"]);
+      const lint = lintVerifyCommands(md, []);
+      expect(lint).toHaveLength(1);
+      expect(lint[0]!.command).toBe("mytool");
+      expect(lint[0]!.reason).toMatch(/not a known build\/test runner/);
+      expect(lint[0]!.reason).toMatch(/build\.verifyCommands/);
+    }
+  });
+
+  it("A5: separator-joined spans with no prose after them keep today's results", () => {
+    expect(extractVerifyCommands(section(["- `mytool` then `npm test`"]))).toEqual(["mytool", "npm test"]);
+    expect(extractVerifyCommands(section(["- `Foo` and `npm test`"]))).toEqual(["Foo", "npm test"]);
+    expect(extractVerifyCommands(section(["- `tsc`, `mytool`"]))).toEqual(["tsc", "mytool"]);
+    expect(extractVerifyCommands(section(["- `tsc` then `vitest`"]))).toEqual(["tsc", "vitest"]);
+    expect(extractVerifyCommands(section(["- `Foo` then `npm test` → exit 0"]))).toEqual(["Foo", "npm test"]);
+    // Decision: a non-runner chain followed by prose is prose, the whole line.
+    proseOnly("- `Foo` then `npm test` passes", "Foo");
+    proseOnly("- `Foo` then", "Foo");
+  });
+
+  it("A6: multi-word spans are unchanged — kept with prose after them, then linted as an unknown argv[0]", () => {
+    const md = section(["- `mytool --check` runs it"]);
+    expect(extractVerifyCommands(md)).toEqual(["mytool --check"]);
+    const lint = lintVerifyCommands(md, []);
+    expect(lint).toHaveLength(1);
+    expect(lint[0]!.reason).toMatch(/argv\[0\] "mytool" is not a known build\/test runner/);
+  });
+
+  it("the mid-prose rule still wins over the new one, and later spans on a mid-prose line are unchanged", () => {
+    const e = extractVerifyEntries(section(["- then run `Foo` again", "use `tsc` here"]));
+    expect(e.commands).toEqual([]);
+    expect(e.rejected.map((r) => r.reason)).toEqual([
+      expect.stringMatching(/one-word span `Foo` mid-prose/),
+      expect.stringMatching(/one-word span `tsc` mid-prose/),
+    ]);
+    expect(extractVerifyCommands(section(["- then run `tsc --noEmit` again"]))).toEqual(["tsc --noEmit"]);
+  });
+
+  it("table cells: a non-runner label cell beside a command cell still yields the command", () => {
+    const t = extractVerifyEntries(section(["| Suite | Command |", "|---|---|", "| `Unit` tests | `npm test` |"]));
+    expect(t.commands).toEqual(["npm test"]);
+  });
+
+  it("A9: table cells keep their own runner-like filter — the whole-line prose rule is for ordinary lines only", () => {
+    // A cell's non-runner chain followed by prose still yields its runner-like span (as at c3bf247).
+    const chained = extractVerifyEntries(section(["| `Foo` then `npm test` passes |"]));
+    expect(chained.commands).toEqual(["npm test"]);
+    expect(chained.rejected).toEqual([]);
+    // A cell led by a non-runner word gives no command — the cell filter drops it.
+    const bug = extractVerifyEntries(section(["| `ArtifactRouteTests` runs twice |"]));
+    expect(bug.commands).toEqual([]);
+    expect(bug.rejected).toEqual([{ text: "| `ArtifactRouteTests` runs twice |", reason: expect.stringMatching(/table row with no cell that starts like a command/) }]);
+    // Contrast: the same chain on an ordinary line is prose, the whole line.
+    proseOnly("- `Foo` then `npm test` passes", "Foo");
+  });
+
+  it("A16: a bare `--` followed by an argument token passes a plain gate line", () => {
+    const gates = ["npm test"];
+    expect(extractVerifyCommands(section(["npm test -- test/exec.test.ts"]), { gates })).toEqual(["npm test -- test/exec.test.ts"]);
+    expect(extractVerifyCommands(section(["- npm test -- test/evidence.test.ts test/roleInputs.test.ts"]), { gates })).toEqual([
+      "npm test -- test/evidence.test.ts test/roleInputs.test.ts",
+    ]);
+    expect(extractVerifyCommands(section(["npm test -- --reporter=dot"]), { gates })).toEqual(["npm test -- --reporter=dot"]);
+    expect(lintVerifyCommands(section(["npm test -- test/exec.test.ts"]), gates)).toEqual([]);
+  });
+
+  it("A17: a bare `--` with nothing argument-shaped after it stays prose; no gate ⇒ never a command", () => {
+    const gates = ["npm test"];
+    const e = extractVerifyEntries(section(["npm test -- passes"]), { gates });
+    expect(e.commands).toEqual([]);
+    expect(e.rejected).toEqual([{ text: "npm test -- passes", reason: expect.stringMatching(/prose with no backtick command span/) }]);
+    expect(extractVerifyCommands(section(["npm test --"]), { gates })).toEqual([]);
+    expect(extractVerifyCommands(section(["npm test -- test/exec.test.ts passes"]), { gates })).toEqual([]);
+    expect(extractVerifyCommands(section(["npm test -- -- passes"]), { gates })).toEqual([]);
+    expect(extractVerifyCommands(section(["npm test -- test/exec.test.ts"]), { gates: [] })).toEqual([]);
+    expect(isArgumentToken("--")).toBe(false);
   });
 });
 

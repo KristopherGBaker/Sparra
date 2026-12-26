@@ -446,14 +446,17 @@ function stripScaffolding(text: string): string {
  *  `` `a`, `b` ``, `` `a` and `b` ``, `` `a` then `b` ``. Anything else (`prints`, `exits`) ends the list. */
 const SPAN_SEPARATOR = /^[\s,]*(?:(?:and|or|then)\b[\s,]*)?$/i;
 
-/** A plain (unbackticked) line that IS a configured gate, optionally narrowed by argument tokens. */
+/** A plain (unbackticked) line that IS a configured gate, optionally narrowed by argument tokens.
+ *  A bare `--` passes too when an argument token follows it (`npm test -- test/a.test.ts`); with
+ *  nothing argument-shaped after it (`npm test -- passes`, `npm test --`) the line stays prose. */
 function plainGateCommand(text: string, gates: readonly string[]): string | null {
   const words = stripScaffolding(text).trim().split(/\s+/).filter(Boolean);
   for (const raw of gates) {
     const gate = raw.trim().split(/\s+/).filter(Boolean);
     if (!gate.length || words.length < gate.length) continue;
     if (!gate.every((g, i) => words[i] === g)) continue;
-    if (words.slice(gate.length).every(isArgumentToken)) return words.join(" ");
+    const args = words.slice(gate.length);
+    if (args.every((tok, i) => isArgumentToken(tok) || (tok === "--" && args.slice(i + 1).some(isArgumentToken)))) return words.join(" ");
   }
   return null;
 }
@@ -473,13 +476,28 @@ interface LineRules {
   gates: readonly string[];
 }
 
+/** True when prose follows the separator-joined chain of spans that starts at `spans[i]`: a gap
+ *  that is not a {@link SPAN_SEPARATOR}, or any non-blank text between the chain's end and `cut`. */
+function proseAfterChain(line: string, spans: RegExpMatchArray[], i: number, cut: number): boolean {
+  let end = spans[i]!.index! + spans[i]![0].length;
+  for (const next of spans.slice(i + 1)) {
+    if (!SPAN_SEPARATOR.test(line.slice(end, next.index))) return true;
+    end = next.index! + next[0].length;
+  }
+  return line.slice(end, cut).trim() !== "";
+}
+
 /**
  * The commands on one non-fence line (or one table cell), or why it gave none. Spans before the
  * first `→`/`->` only. The first qualifying span is a command; a later span is one too when only
- * separators ({@link SPAN_SEPARATOR}) sit between it and the previous command. A line with no
- * backtick span counts only through {@link plainGateCommand}.
+ * separators ({@link SPAN_SEPARATOR}) sit between it and the previous command. On an ordinary line
+ * (not a `cell`), a leading one-word first span that is not {@link runnerLike} is a command only
+ * when nothing but separator-joined spans follows it (`` `mytool` ``, `` `mytool` → exits 0 ``) —
+ * the lint then says it won't run; followed by prose (`` `ArtifactRouteTests` runs twice ``) the
+ * whole line is prose. A table cell skips that rule: its caller keeps only runner-like commands.
+ * A line with no backtick span counts only through {@link plainGateCommand}.
  */
-function lineCommands(line: string, rules: LineRules): { commands: string[]; reject?: string } {
+function lineCommands(line: string, rules: LineRules, cell = false): { commands: string[]; reject?: string } {
   const cut = arrowIndex(line);
   const spans = [...line.matchAll(/`([^`]+)`/g)];
   const before = spans.filter((m) => m.index! < cut);
@@ -497,6 +515,12 @@ function lineCommands(line: string, rules: LineRules): { commands: string[]; rej
     if (prevEnd < 0 && !/\s/.test(span) && !isLeadingPosition(line.slice(0, m.index))) {
       reject ??= `one-word span \`${clipSkip(span)}\` mid-prose is a mention, not a command`;
       continue;
+    }
+    if (!cell && prevEnd < 0 && !/\s/.test(span) && !runnerLike(span, rules.gates) && proseAfterChain(line, before, before.indexOf(m), cut)) {
+      return {
+        commands: [],
+        reject: `one-word span \`${clipSkip(span)}\` followed by prose is not a known runner, a path or a configured build.verifyCommands gate — prose, not a command`,
+      };
     }
     commands.push(span);
     prevEnd = m.index! + m[0].length;
@@ -519,12 +543,17 @@ function lineCommands(line: string, rules: LineRules): { commands: string[]; rej
  *   - inline lines: the FIRST qualifying backtick span before any `→`/`->` annotation, plus each later
  *     span joined to the previous command only by separators (`,`, `and`, `or`, `then`); any other
  *     word ends the list ("prints \`5\`" is expected output). Not qualifying: a span that is only a
- *     bold label, a lone path to an existing non-executable file, and a single-token span after
- *     prose words. A table row is read cell by cell, and only a cell that starts like a command
- *     ({@link runnerLike}) counts — a label cell (`` `Suite 1` ``) does not;
+ *     bold label, a lone path to an existing non-executable file, a single-token span after prose
+ *     words, and (on an ordinary line, not a table cell) a leading single-token span that is not
+ *     {@link runnerLike} (a known runner, a path, a configured gate) when prose follows it — then
+ *     the whole line is prose ("\`ArtifactRouteTests\` runs twice"). Alone (or with only an
+ *     annotation or separator-joined spans after it) such a span stays a command, so the lint tells
+ *     the author it won't run. A table row is read cell by cell, and only a cell that starts like a
+ *     command ({@link runnerLike}) counts — a label cell (`` `Suite 1` ``) does not;
  *   - plain lines with NO backtick span: only a configured `build.verifyCommands` entry followed by
- *     argument-shaped tokens ({@link plainGateCommand}, e.g. `make test FILTER=X`). Other prose
- *     ("then run make test") is never a command;
+ *     argument-shaped tokens, a bare `--` included when an argument follows it ({@link plainGateCommand},
+ *     e.g. `make test FILTER=X`, `npm test -- test/a.test.ts`). Other prose ("then run make test") is
+ *     never a command;
  *   - shell fences (no info string, or sh/bash/shell/zsh/console): each non-empty, non-`#` line is
  *     one command, a leading `$ ` stripped. A script fence ({@link isScriptFence}) gives no
  *     commands and one {@link SCRIPT_BLOCK} skip; any other fence gives nothing and is `rejected`.
@@ -581,7 +610,7 @@ export function extractVerifyEntries(contractMd: string, opts: VerifyExtractOpti
       if (TABLE_SEPARATOR.test(t)) continue;
       // Cell by cell: a label cell never shadows the command cell beside it.
       const cells = t.replace(/^\|/, "").replace(/\|$/, "").split("|");
-      const found = cells.flatMap((cell) => lineCommands(cell, rules).commands.filter((c) => runnerLike(c, rules.gates)));
+      const found = cells.flatMap((cell) => lineCommands(cell, rules, true).commands.filter((c) => runnerLike(c, rules.gates)));
       if (found.length) out.commands.push(...found);
       else reject(t, "table row with no cell that starts like a command (label cells are not commands)");
       continue;
