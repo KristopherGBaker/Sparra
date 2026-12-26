@@ -10,6 +10,7 @@ import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuar
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
 import { reserveRunSimulator, SimulatorPoolError, simulatorEnvKey, simulatorTaskBlock, type ReservedSimulator, type SimulatorPoolDeps, type SimulatorReport, type SimulatorUnavailable } from "./simulatorPool.ts";
+import { redactLeaseSecrets, redactLeaseSecretsDeep } from "./touchstoneLease.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import {
@@ -1996,6 +1997,7 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
       roleKind: mechanismReq.roleKind,
       evaluatorMode: mechanismReq.evaluatorMode ?? mechanismReq.ctx.config.evaluator?.mode,
       repo: mechanismReq.ctx.root,
+      workspace: mechanismReq.workspace ?? mechanismReq.ctx.root,
       ...(mechanismReq.simulatorPoolDeps ? { deps: mechanismReq.simulatorPoolDeps } : {}),
     });
   } catch (e) {
@@ -2003,7 +2005,11 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
     unavailable = simulatorUnavailableResult(mechanismReq, e);
   }
   const mechanismRun = sim
-    ? { ...mechanismReq, ctx: { ...mechanismReq.ctx, config: sim.config }, simulator: { name: sim.report.name, udid: sim.report.udid } }
+    ? {
+        ...mechanismReq,
+        ctx: { ...mechanismReq.ctx, config: sim.config },
+        simulator: { name: sim.report.name, udid: sim.report.udid, ...(sim.report.touchstone?.lease ? { lease: true as const } : {}) },
+      }
     : mechanismReq;
   // guardPaths: the before-snapshot is taken HERE, ahead of every route, so a temp worktree, a
   // baseline run and the evidence gates all fall inside the watch; `runRoleInPlace` finishes it.
@@ -2027,7 +2033,13 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
     } finally {
       sim?.release(); // after the route returned: its gate and CLI process groups have ended
     }
-    if (sim) res.simulator = sim.report;
+    if (sim) {
+      res.simulator = sim.report;
+      const lost = touchstoneLeaseLostNote(res.roleKind, sim.report);
+      if (lost && !res.errors.includes(lost)) res.errors = [...res.errors, lost];
+    }
+    // A Touchstone lease handle a model or gate echoed never leaves in the envelope or the ledger.
+    res = redactLeaseSecretsDeep(res);
   }
   if (reported.source) res.reportPathSource = reported.source;
   res.configPath = provenance.configPath;
@@ -2048,6 +2060,15 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
     }
   }
   return res;
+}
+
+/** The `errors` line for a run whose Touchstone lease was lost mid-run (a renewal failed), or undefined. */
+export function touchstoneLeaseLostNote(roleKind: string, report: SimulatorReport): string | undefined {
+  if (!report.touchstone?.leaseLost) return undefined;
+  return (
+    `role-run-${roleKind}: the Touchstone lease on ${report.name} (${report.udid}) was lost mid-run — \`touchstone\` commands ` +
+    `under it exit 64 and never fall back. An environment cause, not a grade: re-run.`
+  );
 }
 
 /**
@@ -3303,7 +3324,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const writeArtifact = req.writeTextFn ?? writeText;
   const persist = async (artifact: string, file: string, content: string): Promise<boolean> => {
     try {
-      await writeArtifact(file, content);
+      await writeArtifact(file, redactLeaseSecrets(content)); // never a Touchstone lease handle on disk
       return true;
     } catch (e) {
       const msg = writeFailureNote(roleKind, artifact, file, e);

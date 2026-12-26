@@ -252,8 +252,30 @@ async function runBuild(
   // resumably, like the idle stop.
   const reserveFor = async (roleKind: "generator" | "evaluator", itemId: string): Promise<RunSimulator | undefined | "unavailable"> => {
     try {
-      const sim = await d.reserveSimulator(ctx.config, { roleKind, evaluatorMode: ctx.config.evaluator?.mode, repo: ctx.root });
-      if (sim) simReleases.add(sim.release);
+      const reserved = await d.reserveSimulator(ctx.config, {
+        roleKind,
+        evaluatorMode: ctx.config.evaluator?.mode,
+        repo: ctx.root,
+        workspace: ctx.store.data.build.workspaceDir ?? ctx.root,
+      });
+      if (!reserved) return reserved;
+      // A Touchstone lease lost mid-call (a renewal failed) is an environment cause: say so once.
+      let reported = false;
+      const sim: RunSimulator = {
+        ...reserved,
+        release: () => {
+          const released = reserved.release();
+          if (!reported && reserved.report.touchstone?.leaseLost) {
+            reported = true;
+            warn(
+              `the ${roleKind} for ${itemId} lost its Touchstone lease on ${reserved.report.name} mid-call — \`touchstone\` commands ` +
+                "under it exit 64. An environment cause, not a grade."
+            );
+          }
+          return released;
+        },
+      };
+      simReleases.add(sim.release);
       return sim;
     } catch (e) {
       if (!(e instanceof SimulatorPoolError)) throw e;
@@ -265,7 +287,8 @@ async function runBuild(
     }
   };
   const simCtx = (sim: RunSimulator | undefined): Ctx => (sim ? { ...ctx, config: sim.config } : ctx);
-  const simArg = (sim: RunSimulator | undefined) => (sim ? { simulator: { name: sim.report.name, udid: sim.report.udid } } : {});
+  const simArg = (sim: RunSimulator | undefined) =>
+    sim ? { simulator: { name: sim.report.name, udid: sim.report.udid, ...(sim.report.touchstone?.lease ? { lease: true as const } : {}) } } : {};
   // Active wall-clock accounting starts at process entry — the idle gap since a prior process is
   // never counted. `foldElapsed` (below) folds each segment into the run + the active item.
   let segStart = d.now();

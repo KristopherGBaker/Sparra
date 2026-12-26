@@ -1,10 +1,14 @@
 // Tiny console logger with ANSI color. No deps.
+import { redactLeaseSecrets } from "../build/touchstoneLease.ts";
+
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const c = (code: string) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
 
 // Silence phase-log noise under vitest so the runner's pass/fail summary stays readable.
 // Escape hatch: set SPARRA_LOG_IN_TESTS=1 to restore output while debugging tests.
 const silenced = (): boolean => !!process.env.VITEST && !process.env.SPARRA_LOG_IN_TESTS;
+// Every writer scrubs Touchstone lease handles (a bearer secret) before anything reaches a stream.
+const r = redactLeaseSecrets;
 
 export const color = {
   dim: c("2"),
@@ -20,33 +24,34 @@ export const color = {
 
 export function banner(title: string): void {
   if (silenced()) return;
-  const line = "─".repeat(Math.max(8, title.length + 2));
-  process.stdout.write(`\n${color.cyan("┌" + line)}\n${color.cyan("│")} ${color.bold(title)}\n${color.cyan("└" + line)}\n`);
+  const t = r(title);
+  const line = "─".repeat(Math.max(8, t.length + 2));
+  process.stdout.write(`\n${color.cyan("┌" + line)}\n${color.cyan("│")} ${color.bold(t)}\n${color.cyan("└" + line)}\n`);
 }
 
 export function info(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(`${color.blue("›")} ${msg}\n`);
+  process.stdout.write(`${color.blue("›")} ${r(msg)}\n`);
 }
 export function ok(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(`${color.green("✓")} ${msg}\n`);
+  process.stdout.write(`${color.green("✓")} ${r(msg)}\n`);
 }
 export function warn(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(`${color.yellow("!")} ${msg}\n`);
+  process.stdout.write(`${color.yellow("!")} ${r(msg)}\n`);
 }
 export function err(msg: string): void {
   if (silenced()) return;
-  process.stderr.write(`${color.red("✗")} ${msg}\n`);
+  process.stderr.write(`${color.red("✗")} ${r(msg)}\n`);
 }
 export function step(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(`${color.magenta("◆")} ${color.bold(msg)}\n`);
+  process.stdout.write(`${color.magenta("◆")} ${color.bold(r(msg))}\n`);
 }
 export function detail(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(`  ${color.gray(msg)}\n`);
+  process.stdout.write(`  ${color.gray(r(msg))}\n`);
 }
 
 /**
@@ -56,5 +61,5 @@ export function detail(msg: string): void {
  */
 export function raw(msg: string): void {
   if (silenced()) return;
-  process.stdout.write(msg);
+  process.stdout.write(r(msg));
 }

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { evaluateItem } from "../src/build/evaluate.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { renderPatchFeedback } from "../src/build/feedback.ts";
 import { holdoutId, RETIRED_HOLDOUT_MARKER } from "../src/build/holdout.ts";
 import { RETIRED_HOLDOUT_INSTRUCTION } from "../src/build/contract.ts";
@@ -2367,5 +2368,33 @@ describe("rr-evidence — evaluateItem", () => {
     const verdict = fs.readFileSync(ctx.paths.verdictFile(ITEM.id, 1), "utf8");
     expect(verdict.split("\n").find((l) => l.startsWith("- evaluator mode:"))).toContain("rejected verify lines: \"- run the whole suite\"");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("evaluateItem — Touchstone lease redaction (sp-touchstone A12)", () => {
+  it("a model verdict echoing the handle: the written verdict file and the returned verdict/raw carry no sentinel", async () => {
+    const S = "tslease-SENTINEL-7f3a";
+    registerLeaseSecret(S);
+    try {
+      const { ctx, dir } = await makeCtx();
+      const echoing =
+        '```json\n{"assertions":[{"id":1,"pass":true,"evidence":"TOUCHSTONE_LEASE=' + S + '"}],' +
+        '"scores":{"design":90,"originality":90,"craft":90,"functionality":90},"verdict":"pass","blocking":["lease ' + S + '"],"notes":"' + S + '"}\n```';
+      const written: string[] = [];
+      const out = await evaluateItem({
+        ctx, item: ITEM, contractText: "contract", workspaceDir: dir, round: 1, traceDir: path.join(dir, "trace"), traceSeq: 1,
+        runSessionFn: recorder(echoing).fn, integrityDeps: cleanIntegrityDeps,
+        writeTextFn: async (_file, content) => void written.push(content),
+      });
+      expect(written).toHaveLength(1);
+      expect(written[0]).not.toContain(S);
+      expect(written[0]).toContain(LEASE_REDACTED);
+      expect(JSON.stringify(out.verdict)).not.toContain(S);
+      expect(out.raw).not.toContain(S);
+      expect(out.verdict.notes).toBe(LEASE_REDACTED);
+      fs.rmSync(dir, { recursive: true, force: true });
+    } finally {
+      resetTouchstoneForTests();
+    }
   });
 });

@@ -34,6 +34,7 @@ import type { PromptState } from "../src/prompts.ts";
 import { createStalenessCheck, STALENESS_TTL_MS } from "../src/runnerVersion.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RoleRunResult } from "../src/build/roleRun.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 
 
 // The holdout-safe field split for the `run_role` MCP payload. The wall-critical invariant is that
@@ -1128,5 +1129,41 @@ describe("run_role rr-inputs — parity, pre-probe validation, configPath", () =
     expect(line).toBeDefined();
     expect(JSON.parse(line!).configPath).toBe(path.resolve(ctx.paths.config));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("handleRunRole — Touchstone lease redaction (sp-touchstone A12)", () => {
+  const S = "tslease-SENTINEL-7f3a";
+
+  it("a catch-path error carrying the handle is returned redacted; so is a payload echoing it", async () => {
+    registerLeaseSecret(S);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-rrs-lease-"));
+    try {
+      const ctx = { root: dir, paths: new Paths(dir), config: defaultConfig() } as unknown as Ctx;
+      const failing = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, {
+        loadCtxFn: (async () => ctx) as never,
+        autoProbeFn: async () => {},
+        runRoleFn: (async () => {
+          throw new Error(`touchstone said TOUCHSTONE_LEASE=${S}`);
+        }) as never,
+        promptDriftFn: (async () => []) as never,
+      });
+      expect(failing.isError).toBe(true);
+      expect(failing.content[0]!.text).toContain("run_role failed");
+      expect(failing.content[0]!.text).toContain(LEASE_REDACTED);
+      expect(failing.content[0]!.text).not.toContain(S);
+
+      const echoing = await handleRunRole(dir, { roleKind: "generator", brief: "build" }, undefined, {
+        loadCtxFn: (async () => ctx) as never,
+        autoProbeFn: async () => {},
+        runRoleFn: (async () => baseResult({ resultText: `lease ${S}`, errors: [`e ${S}`] })) as never,
+        promptDriftFn: (async () => []) as never,
+      });
+      expect(echoing.content[0]!.text).not.toContain(S);
+      expect((JSON.parse(echoing.content[0]!.text) as RunRolePayload).resultText).toBe(`lease ${LEASE_REDACTED}`);
+    } finally {
+      resetTouchstoneForTests();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

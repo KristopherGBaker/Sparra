@@ -5,6 +5,7 @@ import type { Paths } from "./paths.ts";
 import { warn } from "./util/log.ts";
 import { deniedBuildEnvKeyReason } from "./build/env.ts";
 import { DEFAULT_SIMULATOR_ENV, SIMULATOR_UDID_ENV, simulatorEntryProblem, TOUCHSTONE_WAIT_DEVICE_ENV } from "./build/simulatorPool.ts";
+import { TOUCHSTONE_LEASE_ENV, TOUCHSTONE_SETTINGS } from "./build/touchstoneLease.ts";
 import { deriveVerifyCommands, detectIosCli, type DerivedVerifyCommand } from "./detect.ts";
 
 /** Model alias accepted by the SDK ('opus' | 'sonnet' | 'haiku' | 'fable') or a full model id. */
@@ -495,9 +496,13 @@ export interface SparraConfig {
      *             (src/build/simulatorPool.ts). Empty → no pool, behavior unchanged.
      *   simulatorEnv the variable the reserved simulator's NAME is handed over in (default
      *             "SIMULATOR"; the UDID always goes in SIMULATOR_UDID). Command-bearing (trust).
+     *   touchstone "auto" (default): when Touchstone (>= 2026.52.6) is installed, a reservation also
+     *             boots a shut-down simulator through it and holds an exclusive Touchstone lease,
+     *             handed over in TOUCHSTONE_LEASE (src/build/touchstoneLease.ts). "off" → the pool
+     *             alone. Never a path or command; not command-bearing.
      * iOS (Simulator) guidance always carries the visual-verification recipe (src/sdk/exercise.ts).
      */
-    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos"; simulators?: string[]; simulatorEnv?: string };
+    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos"; simulators?: string[]; simulatorEnv?: string; touchstone?: "auto" | "off" };
   };
 
   deviation: {
@@ -733,7 +738,7 @@ export function defaultConfig(): SparraConfig {
       customRecipe: "",
       web: { startCommand: "", baseUrl: "http://localhost:3000" },
       // simulator: "" → auto-discover; platform: "macos" for a Mac app; simulators: [] → no pool
-      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios", simulators: [], simulatorEnv: DEFAULT_SIMULATOR_ENV },
+      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios", simulators: [], simulatorEnv: DEFAULT_SIMULATOR_ENV, touchstone: "auto" },
     },
     deviation: { strictness: "moderate" },
     review: { enabled: false, blockOn: "high" },
@@ -814,7 +819,8 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
  * `exercise.ios.simulators` / `exercise.ios.simulatorEnv`, checked on the raw value. Pool entries
  * reach a Makefile's shell, so each must match the conservative entry charset (no quotes, `$`,
  * backticks, `;`, `,` or newlines). The name variable must be a plain identifier that `build.env`
- * could set (the one denylist, `deniedBuildEnvKeyReason`) and not one of the two fixed hand-over keys.
+ * could set (the one denylist, `deniedBuildEnvKeyReason`) and not one of the fixed hand-over keys.
+ * `exercise.ios.touchstone` is `auto` or `off` only.
  */
 function validateSimulatorPoolKnobs(parsed: unknown, configPath: string): void {
   if (!isMap(parsed) || !isMap(parsed.exercise) || !isMap(parsed.exercise.ios)) return;
@@ -839,8 +845,14 @@ function validateSimulatorPoolKnobs(parsed: unknown, configPath: string): void {
     }
     const denied = deniedBuildEnvKeyReason(key);
     if (denied) throw new Error(`${configPath}: exercise.ios.simulatorEnv ${key} ${denied} — it cannot carry the simulator name`);
-    const fixed = [SIMULATOR_UDID_ENV, TOUCHSTONE_WAIT_DEVICE_ENV].find((k) => k === key.toUpperCase());
+    const fixed = [SIMULATOR_UDID_ENV, TOUCHSTONE_WAIT_DEVICE_ENV, TOUCHSTONE_LEASE_ENV].find((k) => k === key.toUpperCase());
     if (fixed) throw new Error(`${configPath}: exercise.ios.simulatorEnv must not be ${fixed} — Sparra sets that variable itself`);
+  }
+  if ("touchstone" in ios && !(TOUCHSTONE_SETTINGS as readonly unknown[]).includes(ios.touchstone)) {
+    throw new Error(
+      `${configPath}: exercise.ios.touchstone must be "auto" or "off", got ${JSON.stringify(ios.touchstone ?? null)} — ` +
+        `never a path or command (Sparra finds Touchstone itself)`
+    );
   }
 }
 

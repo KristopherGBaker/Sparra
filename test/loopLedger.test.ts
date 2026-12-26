@@ -491,4 +491,18 @@ describe("sp-pool — the ledger record carries the simulator fields, rebuilt fr
     expect(none).not.toHaveProperty("simulator");
     expect(none).not.toHaveProperty("simulatorUnavailable");
   });
+
+  it("sp-touchstone: the Touchstone booleans/code ride the record (never a handle); a Touchstone holder keeps its client", () => {
+    const t = { lease: true, booted: true, leaseLost: true, problem: "x", handle: "tslease-SENTINEL-7f3a" };
+    const rec = loopLedgerRecord({ id: "L", unit: "u" }, {}, { ...base, simulator: { name: "iPhone 16e", udid: "U1", waitSeconds: 0, touchstone: t } as never }, { hash });
+    expect(rec.simulator).toEqual({ name: "iPhone 16e", udid: "U1", waitSeconds: 0, touchstone: { lease: true, booted: true, leaseLost: true, problem: "x" } });
+    expect(JSON.stringify(rec)).not.toContain("SENTINEL");
+    const busy = loopLedgerRecord(
+      { id: "L", unit: "u" },
+      {},
+      { ...base, ok: false, simulatorUnavailable: { waitedSeconds: 60, holders: [{ name: "iPhone 16e", udid: "U1", client: "another Touchstone client (device_busy)" }] } },
+      { hash }
+    );
+    expect(busy.simulatorUnavailable!.holders[0]).toEqual({ name: "iPhone 16e", udid: "U1", client: "another Touchstone client (device_busy)" });
+  });
 });

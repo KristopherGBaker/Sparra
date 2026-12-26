@@ -430,3 +430,22 @@ describe("sp-pool — exercise.ios.simulators / simulatorEnv", () => {
     });
   });
 });
+
+describe("sp-touchstone — exercise.ios.touchstone", () => {
+  it("A13: defaults to auto, loads off, refuses a path, a command or a boolean, naming the knob", () => {
+    expect(defaultConfig().exercise.ios.touchstone).toBe("auto");
+    expect(configFromParsed({ build: { maxRoundsPerItem: 2 } }, "/c.yaml").exercise.ios.touchstone).toBe("auto");
+    expect(configFromParsed({ exercise: { ios: { touchstone: "off" } } }, "/c.yaml").exercise.ios.touchstone).toBe("off");
+    for (const bad of ["/usr/local/bin/touchstone", "touchstone", true]) {
+      expect(() => configFromParsed({ exercise: { ios: { touchstone: bad } } }, "/c.yaml"), String(bad)).toThrow(/exercise\.ios\.touchstone must be "auto" or "off"/);
+    }
+  });
+
+  it("A13: simulatorEnv may not be TOUCHSTONE_LEASE; the knob is not command-bearing (trust hash unchanged)", () => {
+    expect(() => configFromParsed({ exercise: { ios: { simulatorEnv: "TOUCHSTONE_LEASE" } } }, "/c.yaml")).toThrow(/must not be TOUCHSTONE_LEASE/);
+    const base = { build: { verifyCommands: ["npm test"] }, exercise: { ios: { simulators: ["iPhone 16e"] } } };
+    const withKnob = { ...base, exercise: { ios: { simulators: ["iPhone 16e"], touchstone: "off" } } };
+    expect(configTrustHash(commandBearingSubset(withKnob))).toBe(configTrustHash(commandBearingSubset(base)));
+    expect(COMMAND_BEARING_FIELDS.some((f) => f.includes("touchstone"))).toBe(false);
+  });
+});

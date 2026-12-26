@@ -122,3 +122,9 @@ inlined-contract marker on a worktree remap — fenced/inline code spans are exe
 and how long it waited for it (absent with an empty pool). `simulatorUnavailable: { waitedSeconds,
 holders }` — no pool simulator came free in time: an ENVIRONMENT outcome (`ok: false`, no session,
 no spend, no verdict). Not a fail to feed back; re-run once a holder finishes.
+
+`simulator.touchstone: { lease, booted, leaseLost?, problem? }` — present when Touchstone was used
+(`exercise.ios.touchstone: auto`). `leaseLost: true` (plus one `errors` line) means a renewal failed
+mid-run, so `touchstone` commands under the lease exited 64: an ENVIRONMENT cause, not a grade —
+don't feed it back as a fail; re-run the role. `problem` names a boot/hold failure the run survived
+without a lease. A holder `held by another Touchstone client (device_busy)` is waited on like any other.

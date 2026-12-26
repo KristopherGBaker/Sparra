@@ -6,6 +6,7 @@ import { detectAppleProject, onPath, type AppleProjectKind } from "../detect.ts"
 import { mergedBuildEnv, stringProcessEnv } from "../build/env.ts";
 import { reservedSimulatorText, simulatorEnvKey, type ReservedSimulator } from "../build/simulatorPool.ts";
 import type { ExerciseStatus } from "../build/types.ts";
+import { redactLeaseSecrets } from "../build/touchstoneLease.ts";
 
 /** What the evaluator gets to EXERCISE the artifact, chosen by config.exercise.mechanism. */
 export interface Exerciser {
@@ -325,8 +326,11 @@ export function buildExerciser(
       const timeout = Math.min(args.timeout_ms ?? 60_000, 600_000);
       const r = await runShell(args.command, artifactDir, timeout, opts.envFn?.() ?? defaultEnv, opts.spawnFn);
       observations.push(classifyExerciseExit(r));
+      // A Touchstone lease handle the command echoes never reaches the model or its transcript.
       return block(
-        `$ ${args.command}\n[cwd: ${artifactDir}]\n[exit code: ${r.code}${r.timedOut ? " — TIMED OUT" : ""}]\n\n--- stdout ---\n${r.stdout || "(empty)"}\n\n--- stderr ---\n${r.stderr || "(empty)"}`
+        redactLeaseSecrets(
+          `$ ${args.command}\n[cwd: ${artifactDir}]\n[exit code: ${r.code}${r.timedOut ? " — TIMED OUT" : ""}]\n\n--- stdout ---\n${r.stdout || "(empty)"}\n\n--- stderr ---\n${r.stderr || "(empty)"}`
+        )
       );
     }
   );

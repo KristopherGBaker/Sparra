@@ -74,11 +74,14 @@ export interface LoopSimulator {
   name: string;
   udid: string;
   waitSeconds: number;
+  /** Touchstone (src/build/touchstoneLease.ts): lease held, booted by Touchstone, lease lost, the
+   *  problem code. Booleans and a code only — never the lease handle. */
+  touchstone?: { lease: boolean; booted: boolean; leaseLost?: true; problem?: string };
 }
 
 export interface LoopSimulatorUnavailable {
   waitedSeconds: number;
-  holders: Array<{ name: string; udid: string; pid?: number; host?: string; role?: string; repo?: string; unknown?: string }>;
+  holders: Array<{ name: string; udid: string; pid?: number; host?: string; role?: string; repo?: string; unknown?: string; client?: string }>;
 }
 
 /** The evaluator-mode metadata a ledger line carries — mode names + the fixed `auto` reason line. */
@@ -200,12 +203,23 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
   }
   // Rebuilt from named keys too (metadata only: simulator names/UDIDs, pids, roles, repo roots).
   const s = res.simulator;
-  if (s) rec.simulator = { name: s.name, udid: s.udid, waitSeconds: finite(s.waitSeconds) };
+  if (s) {
+    rec.simulator = { name: s.name, udid: s.udid, waitSeconds: finite(s.waitSeconds) };
+    const t = s.touchstone;
+    if (t) {
+      rec.simulator.touchstone = {
+        lease: t.lease === true,
+        booted: t.booted === true,
+        ...(t.leaseLost === true ? { leaseLost: true as const } : {}),
+        ...(typeof t.problem === "string" ? { problem: t.problem } : {}),
+      };
+    }
+  }
   const u = res.simulatorUnavailable;
   if (u) {
     rec.simulatorUnavailable = {
       waitedSeconds: finite(u.waitedSeconds),
-      holders: u.holders.map(({ name, udid, pid, host, role, repo, unknown }) => ({
+      holders: u.holders.map(({ name, udid, pid, host, role, repo, unknown, client }) => ({
         name,
         udid,
         ...(pid !== undefined ? { pid } : {}),
@@ -213,6 +227,7 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
         ...(role !== undefined ? { role } : {}),
         ...(repo !== undefined ? { repo } : {}),
         ...(unknown !== undefined ? { unknown } : {}),
+        ...(client !== undefined ? { client } : {}),
       })),
     };
   }

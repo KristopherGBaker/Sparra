@@ -32,6 +32,7 @@ import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import { createSandboxSessionEnv } from "./judgeScratch.ts";
 import { simulatorEnvKey, simulatorTaskBlock, type ReservedSimulator } from "./simulatorPool.ts";
+import { redactLeaseSecrets, redactLeaseSecretsDeep } from "./touchstoneLease.ts";
 import { environmentNotesSection } from "../environment.ts";
 
 export interface Deviation {
@@ -251,9 +252,10 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
   recordSessionTotals(sessionLedger, { backend: backendId, sessionId: res.sessionId, ...spend.session });
 
   const p = parsed ?? {};
-  const deviations = Array.isArray(p.deviations) ? p.deviations : [];
+  // A Touchstone lease handle the model echoed never reaches state, attempts or the evaluator.
+  const deviations = redactLeaseSecretsDeep(Array.isArray(p.deviations) ? p.deviations : []);
   return {
-    report: p.report ?? reportText.slice(0, 500),
+    report: redactLeaseSecrets(p.report ?? reportText.slice(0, 500)),
     deviations,
     assertionsClaimed: Array.isArray(p.assertionsClaimed) ? p.assertionsClaimed : undefined,
     sessionId: res.sessionId,

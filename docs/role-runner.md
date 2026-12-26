@@ -1097,3 +1097,13 @@ The run's session, gates, baselines and exercise tool get `SIMULATOR` (`simulato
 waitSeconds }`; a wait that expires returns `ok: false` with `simulatorUnavailable: { waitedSeconds,
 holders }`, no session, no spend and no verdict (an evaluator's `traceDir`/`resultText` are
 withheld). Both fields also reach the parent summary and the loop ledger.
+
+With Touchstone installed (`exercise.ios.touchstone: auto`, see
+[ios.md](ios.md#touchstone-leases-on-a-pool-simulator)) the reservation also holds a Touchstone lease,
+handed over in `TOUCHSTONE_LEASE`, and `simulator` carries `touchstone: { lease, booted, leaseLost?,
+problem? }` (never the handle; absent when Touchstone was not used). A renewal that fails mid-run sets
+`leaseLost: true` and adds one `errors` line — the Touchstone lease was lost mid-run, `touchstone`
+commands under it exit 64, an environment cause, not a grade: re-run. A simulator another Touchstone
+client holds (`device_busy`) is a holder like any other: `held by another Touchstone client
+(device_busy)` in `simulatorUnavailable.holders` (`client` field). The handle is redacted from the
+envelope, verdict, generator report, `--out` file, traces, evidence and logs.

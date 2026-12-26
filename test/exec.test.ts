@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +22,7 @@ import {
   type LoadHandle,
 } from "../src/build/exec.ts";
 import { defaultConfig } from "../src/config.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { allowVerifyBash } from "../src/sdk/scoping.ts";
 
 /**
@@ -962,4 +963,63 @@ describe("rr-evidence — the output sink and the extraction shapes", () => {
     ]);
     expect(extractVerifyEntries("## Item\nx\n")).toMatchObject({ commands: [], rejected: [], missingSection: true });
   });
+});
+
+// ── sp-touchstone: a lease handle a gate echoes never reaches the sink or the capped output ──
+describe("runVerifyCommand — Touchstone lease redaction (sp-touchstone A12)", () => {
+  const S = "tslease-SENTINEL-7f3a";
+  afterEach(() => resetTouchstoneForTests());
+
+  /** A node script that writes `pre + S[0..cut]`, waits, then `S[cut..] + post` (two pipe chunks). */
+  function splitter(dir: string, cut: number, pre: string, post: string, stream: "stdout" | "stderr"): string {
+    const file = path.join(dir, `split-${stream}-${cut}-${pre.length}-${post.length}.cjs`);
+    fs.writeFileSync(
+      file,
+      `process.${stream}.write(${JSON.stringify(pre + S.slice(0, cut))});\n` +
+        `setTimeout(() => process.${stream}.write(${JSON.stringify(S.slice(cut) + post)}), 150);\n`
+    );
+    return file;
+  }
+
+  it("a handle split across two output chunks is absent from the sink log and the returned output, also past the cap", async () => {
+    registerLeaseSecret(S);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-exec-lease-"));
+    try {
+      for (const stream of ["stdout", "stderr"] as const) {
+        for (const [capFrom, cap, pre, post] of [
+          ["head", 100_000, "before ", " after"],
+          ["tail", 100_000, "before ", " after"],
+          ["head", 40, "x".repeat(30), " after"],
+          ["tail", 40, "before ", "y".repeat(60)],
+        ] as const) {
+          const file = splitter(dir, 9, pre, post, stream);
+          const sunk: string[] = [];
+          const o = await runVerifyCommand(dir, `node ${file}`, { capFrom, outputCap: cap, sink: (c) => sunk.push(c), timeoutMs: 30_000 });
+          const label = `${stream} ${capFrom} cap ${cap}`;
+          expect(o.ran, label).toBe(true);
+          if (!o.ran) continue;
+          expect(o.exitCode, label).toBe(0);
+          expect(sunk.join(""), label).toBe(`${pre}${LEASE_REDACTED}${post}`);
+          expect(o.stdout + o.stderr, label).not.toContain(S);
+          expect(o.stdout + o.stderr, label).not.toContain(S.slice(0, 9) + S.slice(9, 10));
+          expect((o.stdout + o.stderr).length, label).toBeLessThanOrEqual(cap);
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("with no lease ever held the output is byte-identical", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-exec-lease-"));
+    try {
+      const file = splitter(dir, 9, "before ", " after", "stdout");
+      const sunk: string[] = [];
+      const o = await runVerifyCommand(dir, `node ${file}`, { sink: (c) => sunk.push(c), timeoutMs: 30_000 });
+      expect(o.ran && o.stdout).toBe(`before ${S} after`);
+      expect(sunk.join("")).toBe(`before ${S} after`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

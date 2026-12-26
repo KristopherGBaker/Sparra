@@ -20,6 +20,7 @@ vi.mock("@openai/codex-sdk", () => ({
 }));
 import { consumeQuery, namePermissionDenials, limitFromErrors as claudeLimit, limitFromResultText } from "../src/sdk/backends/claude.ts";
 import { TraceWriter } from "../src/sdk/trace.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import "../src/sdk/session.ts"; // side-effect: registers the claude + codex backends
 
 describe("agent backend registry (the AgentBackend seam)", () => {
@@ -738,6 +739,26 @@ describe("consumeQuery — completed-session usage/rate limit → ok:false + lim
       expect(r.ok, text).toBe(true);
       expect(r.limitHit, text).toBeUndefined();
       expect(resultEvent.ok).toBe(true);
+    }
+  });
+});
+
+describe("sp-touchstone — TraceWriter redacts a Touchstone lease handle (A12)", () => {
+  it("a header and a write carrying the handle leave no sentinel in the trace file", async () => {
+    const S = "tslease-SENTINEL-7f3a";
+    const fs = await import("node:fs");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-trace-lease-"));
+    registerLeaseSecret(S);
+    try {
+      const file = path.join(dir, "01-evaluator.md");
+      const trace = new TraceWriter(file, `# header TOUCHSTONE_LEASE=${S}\n`);
+      await trace.write(`**assistant:** my lease is ${S}\n`);
+      const text = fs.readFileSync(file, "utf8");
+      expect(text).not.toContain(S);
+      expect(text.split(LEASE_REDACTED)).toHaveLength(3);
+    } finally {
+      resetTouchstoneForTests();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

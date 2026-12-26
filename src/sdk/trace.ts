@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { appendText, ensureDir, writeText } from "../util/io.ts";
+import { redactLeaseSecrets } from "../build/touchstoneLease.ts";
 
 /**
  * Streams a session's transcript to traces/<runId>/<role>-<seq>.md as readable
@@ -18,13 +19,13 @@ export class TraceWriter {
   private async open(): Promise<void> {
     if (this.opened) return;
     await ensureDir(path.dirname(this.file));
-    await writeText(this.file, this.header + "\n");
+    await writeText(this.file, redactLeaseSecrets(this.header) + "\n");
     this.opened = true;
   }
 
   async write(md: string): Promise<void> {
     await this.open();
-    await appendText(this.file, md);
+    await appendText(this.file, redactLeaseSecrets(md));
   }
 
   async record(msg: SDKMessage): Promise<void> {

@@ -8,6 +8,7 @@ import { addExitSignalCleanup, pidIsAlive, type ProcessLike } from "../util/scra
 import { installGroupExitCleanup } from "../util/procGroup.ts";
 import { info } from "../util/log.ts";
 import { sleep as defaultSleep } from "../util/sleep.ts";
+import { prepareTouchstone, TOUCHSTONE_LEASE_ENV, touchstoneLeaseText, type TouchstoneDeps, type TouchstoneReport } from "./touchstoneLease.ts";
 
 /**
  * The iOS simulator pool (`exercise.ios.simulators`): each generator/evaluator role-run that can
@@ -18,7 +19,8 @@ import { sleep as defaultSleep } from "../util/sleep.ts";
  *
  * The rules this module enforces:
  *   - Entries resolve through `xcrun simctl list devices available --json` — the ONLY simctl call.
- *     Sparra never makes, boots, wipes, stops or removes a simulator. A name must match exactly one
+ *     Sparra never makes, wipes, stops or removes a simulator, and boots one only through Touchstone
+ *     (src/build/touchstoneLease.ts, when it is installed). A name must match exactly one
  *     available device, and the resolved device's name must be unique on this Mac: `xcodebuild
  *     -destination "platform=iOS Simulator,name=…"` matches names only (a UDID needs `id=`), so the
  *     handed-over `SIMULATOR` is always the name and a shared name would be ambiguous there.
@@ -68,11 +70,20 @@ const UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0
 export interface ReservedSimulator {
   name: string;
   udid: string;
+  /** A Touchstone lease is held on it (the handle itself rides only the env layer). */
+  lease?: true;
+}
+
+/** A device from the simctl listing, with its state (`Booted`, `Shutdown`, …) for the boot decision. */
+export interface ListedSimulator extends ReservedSimulator {
+  state?: string;
 }
 
 /** What the envelope / loop ledger report for a reserved run. */
 export interface SimulatorReport extends ReservedSimulator {
   waitSeconds: number;
+  /** Present when Touchstone was used: lease held, booted by Touchstone, lease lost, problem code. */
+  touchstone?: TouchstoneReport;
 }
 
 /** Who holds a pool simulator (an `unknown` reason when the file is not a record Sparra can read). */
@@ -85,6 +96,8 @@ export interface SimulatorHolder {
   repo?: string;
   createdAt?: string;
   unknown?: string;
+  /** Held outside Sparra's reservation files (e.g. another Touchstone client). */
+  client?: string;
 }
 
 /** The wait expired: how long it waited and who held the pool. */
@@ -146,18 +159,26 @@ export interface SimulatorPoolDeps {
   pollMs?: number;
   /** The process the exit release hooks into (default `process`). */
   proc?: ProcessLike;
-  /** SEAM for the follow-up Touchstone lease unit — see {@link ReservationHooks}. */
+  /** Reservation hooks — see {@link ReservationHooks}; `reserveRunSimulator` sets Touchstone's. */
   hooks?: ReservationHooks;
+  /** Touchstone seams (src/build/touchstoneLease.ts); `reserveRunSimulator` only. */
+  touchstone?: TouchstoneDeps;
 }
 
+/** What `afterReserve` may answer: the simulator is busy elsewhere (give it back, report the
+ *  holder, keep waiting), or a Touchstone lease is now held on it. */
+export type ReserveOutcome = { busy: SimulatorHolder } | { lease: true };
+
 /**
- * SEAM — Touchstone device leases (follow-up unit, NOT built here). A lease is taken on top of a
- * reservation: `afterReserve` runs once the simulator is ours (before the run starts), `beforeRelease`
- * runs synchronously just before the reservation file is removed (so it also runs on the exit path).
- * Nothing in this unit sets them.
+ * Hooks around a reservation (Touchstone leases, src/build/touchstoneLease.ts, use them). `skip`
+ * runs before a reservation file is tried: a holder skips that simulator for this poll (a cooldown).
+ * `afterReserve` runs once the simulator is ours (before the run starts); a `busy` answer releases
+ * it again. `beforeRelease` runs synchronously just before the reservation file is removed (so it
+ * also runs on the exit and signal paths).
  */
 export interface ReservationHooks {
-  afterReserve?: (sim: ReservedSimulator) => void | Promise<void>;
+  skip?: (sim: ReservedSimulator) => SimulatorHolder | undefined;
+  afterReserve?: (sim: ReservedSimulator) => void | ReserveOutcome | Promise<void | ReserveOutcome>;
   beforeRelease?: (sim: ReservedSimulator) => void;
 }
 
@@ -206,7 +227,7 @@ export function simulatorEntryProblem(v: unknown): string | null {
 }
 
 /** Parse `simctl list devices available --json` into its available devices. Throws `simctl`. */
-export function parseSimctlDevices(stdout: string): ReservedSimulator[] {
+export function parseSimctlDevices(stdout: string): ListedSimulator[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -217,16 +238,16 @@ export function parseSimctlDevices(stdout: string): ReservedSimulator[] {
   if (!runtimes || typeof runtimes !== "object" || Array.isArray(runtimes)) {
     throw new SimulatorPoolError("simctl", "simctl JSON has no `devices` map (`xcrun simctl list devices available --json`)");
   }
-  const out: ReservedSimulator[] = [];
+  const out: ListedSimulator[] = [];
   for (const list of Object.values(runtimes as Record<string, unknown>)) {
     if (!Array.isArray(list)) throw new SimulatorPoolError("simctl", "simctl JSON lists a runtime whose devices are not an array");
     for (const d of list) {
-      const dev = d as { name?: unknown; udid?: unknown; isAvailable?: unknown };
+      const dev = d as { name?: unknown; udid?: unknown; isAvailable?: unknown; state?: unknown };
       if (typeof dev?.name !== "string" || typeof dev.udid !== "string") {
         throw new SimulatorPoolError("simctl", "simctl JSON lists a device without a string name and udid");
       }
       if (dev.isAvailable === false) continue;
-      out.push({ name: dev.name, udid: dev.udid.toUpperCase() });
+      out.push({ name: dev.name, udid: dev.udid.toUpperCase(), ...(typeof dev.state === "string" ? { state: dev.state } : {}) });
     }
   }
   return out;
@@ -243,7 +264,7 @@ const defaultLister: SimctlLister = (argv) =>
   });
 
 /** Run the one simctl listing and parse it. Throws `simctl` on a spawn error, nonzero exit or bad JSON. */
-export async function listAvailableSimulators(deps: Pick<SimulatorPoolDeps, "listDevices"> = {}): Promise<ReservedSimulator[]> {
+export async function listAvailableSimulators(deps: Pick<SimulatorPoolDeps, "listDevices"> = {}): Promise<ListedSimulator[]> {
   let r: SimctlResult;
   try {
     r = await (deps.listDevices ?? defaultLister)(SIMCTL_LIST_ARGV);
@@ -519,6 +540,7 @@ function holderOf(sim: ReservedSimulator, res: ReadResult): SimulatorHolder {
 
 /** One line per holder, for logs and the expiry error. */
 export function describeHolder(h: SimulatorHolder): string {
+  if (h.client) return `${h.name} (${h.udid}) held by ${h.client}`;
   if (h.unknown) return `${h.name} (${h.udid}) held by unknown — ${h.unknown}`;
   const what = [h.role, h.repo].filter(Boolean).join(", ");
   return `${h.name} (${h.udid}) held by pid ${h.pid} on ${h.host}${what ? ` (${what})` : ""}`;
@@ -689,19 +711,40 @@ export async function acquireSimulator(
       if (controller.signal.aborted) throw new SimulatorPoolError("aborted", "the wait for a pool simulator was cancelled");
       const holders: SimulatorHolder[] = [];
       for (const sim of pool) {
+        const skipped = deps.hooks?.skip?.(sim);
+        if (skipped) {
+          holders.push(skipped);
+          continue;
+        }
         const got = tryReserveResolved(sim, meta, r);
         if (got.ok) {
           const h: Held = { sim, file: got.file, token: got.token, r, ...(deps.hooks ? { hooks: deps.hooks } : {}), released: false };
           held.add(h);
           const waitSeconds = Math.max(0, Math.round((now() - start) / 1000));
-          if (logged) log(`simulator pool: reserved ${sim.name} (${sim.udid}) after ${waitSeconds}s`);
+          let outcome: void | ReserveOutcome;
           try {
-            await deps.hooks?.afterReserve?.(sim);
+            outcome = await deps.hooks?.afterReserve?.(sim);
           } catch (e) {
             releaseHeld(h);
             throw e;
           }
-          return { name: sim.name, udid: sim.udid, waitSeconds, release: () => releaseHeld(h) };
+          if (h.released) {
+            // an exit signal released it while the hook ran: end what the hook just took, too
+            try {
+              deps.hooks?.beforeRelease?.(sim);
+            } catch {
+              // best effort
+            }
+            throw new SimulatorPoolError("aborted", "the wait for a pool simulator was cancelled");
+          }
+          if (outcome && "busy" in outcome) {
+            releaseHeld(h); // held elsewhere (another Touchstone client): give it back, keep waiting
+            holders.push(outcome.busy);
+            continue;
+          }
+          if (logged) log(`simulator pool: reserved ${sim.name} (${sim.udid}) after ${waitSeconds}s`);
+          const lease = outcome && "lease" in outcome ? { lease: true as const } : {};
+          return { name: sim.name, udid: sim.udid, ...lease, waitSeconds, release: () => releaseHeld(h) };
         }
         holders.push(got.holder);
       }
@@ -731,23 +774,31 @@ export async function acquireSimulator(
 // ── The hand-over: env, config copy, prompt text ─────────────────────────────────────────────
 
 /** The env a reserved run hands to its session, gates and exercise tool. `TOUCHSTONE_WAIT_DEVICE`
- *  is added only when neither the process env nor `build.env` sets it. */
+ *  is added only when neither the process env nor `build.env` sets it; `TOUCHSTONE_LEASE` only
+ *  when a Touchstone lease is held (`lease` is its handle). */
 export function simulatorEnvLayer(
   config: Pick<SparraConfig, "exercise" | "build">,
   sim: ReservedSimulator,
-  src: NodeJS.ProcessEnv = process.env
+  src: NodeJS.ProcessEnv = process.env,
+  lease?: string
 ): Record<string, string> {
   const out: Record<string, string> = { [simulatorEnvKey(config)]: sim.name, [SIMULATOR_UDID_ENV]: sim.udid };
   if (src[TOUCHSTONE_WAIT_DEVICE_ENV] === undefined && config.build.env?.[TOUCHSTONE_WAIT_DEVICE_ENV] === undefined) {
     out[TOUCHSTONE_WAIT_DEVICE_ENV] = TOUCHSTONE_WAIT_DEVICE_DEFAULT;
   }
+  if (lease) out[TOUCHSTONE_LEASE_ENV] = lease;
   return out;
 }
 
 /** A COPY of `config` for a reserved run: the env layer over `build.env` (it wins) and
  *  `exercise.ios.simulator` = the reserved name. The loaded config is never mutated. */
-export function withReservedSimulator(config: SparraConfig, sim: ReservedSimulator, src: NodeJS.ProcessEnv = process.env): SparraConfig {
-  const layer = simulatorEnvLayer(config, sim, src);
+export function withReservedSimulator(
+  config: SparraConfig,
+  sim: ReservedSimulator,
+  src: NodeJS.ProcessEnv = process.env,
+  lease?: string
+): SparraConfig {
+  const layer = simulatorEnvLayer(config, sim, src, lease);
   return {
     ...config,
     build: { ...config.build, env: { ...(config.build.env ?? {}), ...layer } },
@@ -760,7 +811,8 @@ export function reservedSimulatorText(sim: ReservedSimulator, envKey: string = D
   return (
     `RESERVED SIMULATOR: this run holds the simulator "${sim.name}" (UDID ${sim.udid}) — use no other simulator ` +
     `(another run may own it). It is in $${envKey} and $${SIMULATOR_UDID_ENV} for every command you run; ` +
-    `boot it if needed (\`xcrun simctl boot ${sim.udid}\`) and never shut down, erase or remove it.`
+    `boot it if needed (\`xcrun simctl boot ${sim.udid}\`) and never shut down, erase or remove it.` +
+    (sim.lease ? ` ${touchstoneLeaseText()}` : "")
   );
 }
 
@@ -781,20 +833,34 @@ export interface RunSimulator {
 /**
  * Reserve a pool simulator for one role-run, or `undefined` when the pool does not apply (empty
  * pool, macOS, a role that never executes on a simulator, an `inspect` evaluator) — in which case
- * nothing is listed, created or read. Throws a {@link SimulatorPoolError}.
+ * nothing is listed, created or read, and nothing looks for Touchstone. Unless
+ * `exercise.ios.touchstone` is `off`, a usable Touchstone adds its hooks (src/build/touchstoneLease.ts);
+ * `workspace` is the run's workspace (its `touchstone.project` picks the slim setting). Throws a
+ * {@link SimulatorPoolError}.
  */
 export async function reserveRunSimulator(
   config: SparraConfig,
-  opts: { roleKind: string; evaluatorMode?: string; repo?: string; deps?: SimulatorPoolDeps }
+  opts: { roleKind: string; evaluatorMode?: string; repo?: string; workspace?: string; deps?: SimulatorPoolDeps }
 ): Promise<RunSimulator | undefined> {
   if (!simulatorPoolApplies(config, opts.roleKind, opts.evaluatorMode)) return undefined;
   const deps = opts.deps ?? {};
-  const pool = resolvePool(configuredPool(config), await listAvailableSimulators(deps));
-  const res = await acquireSimulator(pool, { role: opts.roleKind, ...(opts.repo ? { repo: opts.repo } : {}) }, deps);
+  const devices = await listAvailableSimulators(deps);
+  const pool = resolvePool(configuredPool(config), devices);
+  const ts = deps.hooks
+    ? undefined
+    : await prepareTouchstone({
+        setting: config.exercise.ios.touchstone,
+        ...(opts.workspace ?? opts.repo ? { workspace: opts.workspace ?? opts.repo } : {}),
+        listedState: new Map(devices.map((d) => [d.udid, d.state])),
+        deps: { now: deps.now, log: deps.log, ...deps.touchstone },
+      });
+  const res = await acquireSimulator(pool, { role: opts.roleKind, ...(opts.repo ? { repo: opts.repo } : {}) }, ts ? { ...deps, hooks: ts.hooks } : deps);
   const sim = { name: res.name, udid: res.udid };
+  const lease = res.lease ? ts?.leaseFor(res.udid) : undefined;
+  const touchstone = ts?.reportFor(res.udid);
   return {
-    report: { ...sim, waitSeconds: res.waitSeconds },
-    config: withReservedSimulator(config, sim, deps.env ?? process.env),
+    report: { ...sim, waitSeconds: res.waitSeconds, ...(touchstone ? { touchstone } : {}) },
+    config: withReservedSimulator(config, sim, deps.env ?? process.env, lease),
     release: res.release,
   };
 }

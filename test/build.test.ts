@@ -27,6 +27,8 @@ import type { CommandExecutor, ExecOutcome } from "../src/build/exec.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import type { LimitHit } from "../src/sdk/backend.ts";
 import { reserveRunSimulator, type SimulatorPoolDeps } from "../src/build/simulatorPool.ts";
+import { resetTouchstoneForTests, type TouchstoneDeps } from "../src/build/touchstoneLease.ts";
+import { buildExerciser } from "../src/sdk/exercise.ts";
 
 function makeVerdict(pass: boolean, scores: Partial<Verdict["scores"]> = {}): Verdict {
   return {
@@ -4128,5 +4130,69 @@ describe("build loop — simulator pool (sp-pool A18)", () => {
     expect(fs.existsSync(ctx.paths.verdictFile("item-001", 1, ctx.store.data.build.runId))).toBe(false);
     expect(warns.join("\n")).toMatch(new RegExp(`no pool simulator[\\s\\S]*pid ${process.pid}`));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sp-touchstone A9: a Touchstone lease reaches generateItem, evaluateItem and the pass rerun; both texts say how to use it", async () => {
+    const L = "tslease-BUILD-91c2";
+    const touchstone: TouchstoneDeps = {
+      discover: () => "/nonexistent/fake/touchstone",
+      env: { PATH: "/nonexistent" },
+      log: () => {},
+      warn: () => {},
+      run: async (_b, a) =>
+        a[0] === "--version"
+          ? { code: 0, stdout: "touchstone 2026.52.9", stderr: "" }
+          : a[0] === "hold"
+            ? { code: 0, stdout: JSON.stringify({ leaseId: L }), stderr: "" }
+            : { code: 0, stdout: "{}", stderr: "" },
+      runSync: () => ({ code: 0, stdout: "{}", stderr: "" }),
+    };
+    try {
+      for (const leased of [true, false]) {
+        const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1, verifyCommands: ["npm test"] });
+        ctx.config.exercise.ios.simulators = ["iPhone 16e"];
+        ctx.config.exercise.mechanism = "ios";
+        if (!leased) ctx.config.exercise.ios.touchstone = "off";
+        const simDir = path.join(dir, "sims");
+        const prompts: string[] = [];
+        const envs: Record<string, Record<string, string> | undefined> = {};
+        const session = async (p: RunSessionParams): Promise<RunResult> => (
+          prompts.push(p.prompt + "\n" + p.systemPrompt),
+          {
+            ok: true, subtype: "success", resultText: '```json\n{"report":"ok","deviations":[]}\n```', sessionId: "s",
+            costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "",
+          }
+        );
+        let guidance = "";
+        await cmdBuild(ctx, { workspaceOverride: dir }, {
+          ...baseDeps(),
+          negotiateContract: contract,
+          decompose: async () => one,
+          reserveSimulator: reserveWith({ ...poolDeps(simDir, []), touchstone }),
+          // The real generateItem with a stubbed session: the prompt is the one the loop builds.
+          generateItem: async (a) => ((envs.gen = a.ctx.config.build.env), generateItem({ ...a, runSessionFn: session })),
+          evaluateItem: async (a) => {
+            envs.eval = a.ctx.config.build.env;
+            guidance = buildExerciser(a.ctx.config, dir, { onPath: () => true, detectAppleProjectFn: () => undefined, ...(a.simulator ? { simulator: a.simulator } : {}) }).guidance;
+            return evalOut(true);
+          },
+          execVerifyCommand: async (_ws, command, o) => ((envs.rerun = o?.env), { ran: true as const, command, exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+        });
+        const label = leased ? "leased" : "no lease";
+        for (const k of ["gen", "eval", "rerun"]) {
+          if (leased) expect(envs[k], `${label} ${k}`).toMatchObject({ SIMULATOR: "iPhone 16e", TOUCHSTONE_LEASE: L });
+          else expect(envs[k], `${label} ${k}`).not.toHaveProperty("TOUCHSTONE_LEASE");
+        }
+        const gen = prompts.join("\n");
+        expect(gen, label).toContain("RESERVED SIMULATOR");
+        expect(gen.includes('--lease "$TOUCHSTONE_LEASE"'), label).toBe(leased);
+        expect(gen.includes("`touchstone run` reads it"), label).toBe(leased);
+        expect(guidance.includes('--lease "$TOUCHSTONE_LEASE"'), label).toBe(leased);
+        expect(gen + guidance, label).not.toContain(L);
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      resetTouchstoneForTests();
+    }
   });
 });

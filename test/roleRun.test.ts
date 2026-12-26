@@ -1,4 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { TraceWriter } from "../src/sdk/trace.ts";
+import { LEASE_REDACTED, resetTouchstoneForTests, type TouchstoneDeps } from "../src/build/touchstoneLease.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7010,4 +7012,197 @@ describe("runRole — simulator pool (sp-pool)", () => {
   function readTokenOf(file: string): string {
     return (JSON.parse(fs.readFileSync(file, "utf8")) as { token: string }).token;
   }
+
+  // ── sp-touchstone: a Touchstone lease on top of the reservation (injected fakes; never the real CLI) ──
+  const S = "tslease-SENTINEL-7f3a";
+  function touchstone(over: Partial<TouchstoneDeps> = {}, renew: () => { code: number; stdout: string; stderr: string } = () => ({ code: 0, stdout: "{}", stderr: "" })) {
+    const argv: string[][] = [];
+    const warns: string[] = [];
+    const deps: TouchstoneDeps = {
+      discover: () => "/nonexistent/fake/touchstone",
+      env: { PATH: "/nonexistent" },
+      warn: (m) => warns.push(m),
+      log: () => {},
+      run: async (_b, a) => {
+        argv.push([...a]);
+        if (a[0] === "--version") return { code: 0, stdout: "touchstone 2026.52.9\n", stderr: "" };
+        if (a[0] === "boot") return { code: 0, stdout: JSON.stringify({ device: a[1], bootedByTsd: true, alreadyBooted: false }), stderr: "" };
+        if (a[0] === "hold") return { code: 0, stdout: JSON.stringify({ leaseId: S, session: "s", epoch: 1, expiresAt: "x" }), stderr: "" };
+        if (a[0] === "renew") return renew();
+        return { code: 0, stdout: "{}", stderr: "" };
+      },
+      runSync: (_b, a) => (argv.push([...a]), { code: 0, stdout: "{}", stderr: "" }),
+      ...over,
+    };
+    return { argv, warns, deps };
+  }
+  afterEach(() => resetTouchstoneForTests());
+
+  it("sp-touchstone A4: boot gets --project <workspace> only when the run's workspace has touchstone.project", async () => {
+    for (const where of ["workspace", "root"] as const) {
+      const { ctx, dir } = await makeCtx(false);
+      const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-ts-ws-"));
+      fs.writeFileSync(path.join(where === "workspace" ? ws : ctx.root, "touchstone.project"), "simulator.slim: standard\n");
+      const t = touchstone();
+      const p = pool(ctx, dir, { touchstone: t.deps });
+      await runRole({ ctx, roleKind: "generator", brief: "build it", workspace: ws, simulatorPoolDeps: p.deps, runSessionFn: recorder("done").fn });
+      const boot = t.argv.find((a) => a[0] === "boot")!;
+      expect(boot, where).toEqual(where === "workspace" ? ["boot", U, "--json", "--project", path.resolve(ws)] : ["boot", U, "--json"]);
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sp-touchstone A9: TOUCHSTONE_LEASE reaches the generator session, gates, baselines and the exercise tool; the texts say how (both scratchHome modes)", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const t = touchstone();
+    const p = pool(ctx, dir, { touchstone: t.deps });
+    const rec = recorder("done");
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build it", simulatorPoolDeps: p.deps, runSessionFn: rec.fn });
+    expect(rec.calls[0]!.env).toMatchObject({ SIMULATOR: "iPhone 16e", TOUCHSTONE_LEASE: S });
+    expect(rec.calls[0]!.prompt).toContain('--lease "$TOUCHSTONE_LEASE"');
+    expect(rec.calls[0]!.prompt).toContain("`touchstone run` reads it");
+    expect(rec.calls[0]!.prompt).not.toContain(S);
+    expect(r.simulator).toEqual({ name: "iPhone 16e", udid: U, waitSeconds: 0, touchstone: { lease: true, booted: true } });
+    expect(t.argv.filter((a) => a[0] === "release")).toEqual([["release", "--lease", S]]);
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    for (const scratchHome of [false, true]) {
+      const { ctx, dir } = await makeCtx(false);
+      const p = pool(ctx, dir, { touchstone: touchstone().deps });
+      ctx.config.build.verifyCommands = ["npm test"];
+      const envs: Array<Record<string, string> | undefined> = [];
+      const exSims: unknown[] = [];
+      const exConfigs: Ctx["config"][] = [];
+      await runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract: "# C\n\n## I will verify by\n- `npm test`\n\n## Assertions\n1. x\n",
+        evalBaseRef: "main", baselineCommand: "npm test", baselineFailingGates: true, harnessEvidence: true, scratchHome,
+        provenanceDeps: { headFn: () => "headsha", resolveRefFn: () => "base000000000000000000000000000000000ba5e", diffNamesFn: () => [], wipFn: () => [] },
+        integrityDeps: cleanIntegrityDeps,
+        harnessEvidenceDeps: { runCommandFn: async (_ws, command, o) => (envs.push(o.env), { ran: true, command, exitCode: 1, stdout: "", stderr: "", timedOut: false }), headFn: () => "headsha", dirtyFn: () => false, nowFn: () => 0 },
+        baselineCommandDeps: {
+          resolveRefFn: () => "base000000000000000000000000000000000ba5e",
+          addDetachedWorktreeFn: () => ({ ok: true, out: "" }),
+          provisionFn: () => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] }),
+          runCommandFn: async (_c, _cwd, _a, _t, env) => (envs.push(env), { exitCode: 1, combined: "fails at base" }),
+          removeWorktreeFn: () => ({ ok: true, out: "" }),
+          worktreeDirFn: () => "/tmp/sparra-fake-ts-base-wt",
+        },
+        simulatorPoolDeps: p.deps,
+        buildExerciserFn: (config, _ws, o) => (exConfigs.push(config), exSims.push(o?.simulator), { mcpServers: {}, allowedTools: [], guidance: "", exerciseStatus: () => "ran" }) as Exerciser,
+        runSessionFn: recorder().fn,
+      });
+      expect(envs.length, `scratchHome ${scratchHome}`).toBeGreaterThanOrEqual(3); // evidence gate + baselineCommand + failing gate
+      for (const env of [...envs, mergedBuildEnv(exConfigs[0]!)]) expect(env, `scratchHome ${scratchHome}`).toMatchObject({ SIMULATOR_UDID: U, TOUCHSTONE_LEASE: S });
+      expect(exSims[0]).toEqual({ name: "iPhone 16e", udid: U, lease: true }); // the iOS guidance gets the lease sentence
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // contrast: Touchstone off → no TOUCHSTONE_LEASE, no sentence
+    const off = await makeCtx(false);
+    const po = pool(off.ctx, off.dir, { touchstone: touchstone().deps });
+    off.ctx.config.exercise.ios.touchstone = "off";
+    const rec2 = recorder("done");
+    const r2 = await runRole({ ctx: off.ctx, roleKind: "generator", brief: "build it", simulatorPoolDeps: po.deps, runSessionFn: rec2.fn });
+    expect(rec2.calls[0]!.env).not.toHaveProperty("TOUCHSTONE_LEASE");
+    expect(rec2.calls[0]!.prompt).not.toContain("TOUCHSTONE_LEASE");
+    expect(r2.simulator).toEqual({ name: "iPhone 16e", udid: U, waitSeconds: 0 });
+    fs.rmSync(off.dir, { recursive: true, force: true });
+  });
+
+  it("sp-touchstone A10: a renewal failing mid-run → leaseLost in the envelope + ledger, one environment errors line, no re-hold", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const t = touchstone({ renewMs: 20 }, () => ({ code: 1, stdout: "", stderr: "lease ended" }));
+    const p = pool(ctx, dir, { touchstone: t.deps });
+    const envs: Array<Record<string, string> | undefined> = [];
+    const slow = async (q: RunSessionParams): Promise<RunResult> => {
+      envs.push(q.env);
+      await new Promise((res) => setTimeout(res, 200));
+      return recorder("done").fn(q);
+    };
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build it", loop: { id: "L1", unit: "u1" }, simulatorPoolDeps: p.deps, runSessionFn: slow });
+    expect(r.simulator!.touchstone).toEqual({ lease: true, booted: true, leaseLost: true });
+    const lost = r.errors.filter((e) => e.includes("Touchstone lease"));
+    expect(lost).toHaveLength(1);
+    expect(lost[0]).toMatch(/lost mid-run[\s\S]*exit 64[\s\S]*environment cause, not a grade[\s\S]*re-run/);
+    const payload = buildRunRolePayload(r, 70);
+    expect(payload.simulator!.touchstone!.leaseLost).toBe(true);
+    const ledger = parseLoopLedger(fs.readFileSync(loopLedgerPath(ctx.root, "L1"), "utf8"));
+    expect(ledger![0]!.simulator!.touchstone).toEqual({ lease: true, booted: true, leaseLost: true });
+    expect(t.argv.filter((a) => a[0] === "hold")).toHaveLength(1);
+    expect(envs[0]!.TOUCHSTONE_LEASE).toBe(S);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sp-touchstone A12: an evaluator run echoing the handle leaves it in no envelope, ledger, trace, evidence, verdict, reservation, log or prompt", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    ctx.config.build.verifyCommands = ["npm test"];
+    ctx.config.exercise.mechanism = "ios";
+    const t = touchstone();
+    let reservation = "";
+    const p = pool(ctx, dir, { touchstone: t.deps });
+    const traceDir = path.join(dir, "trace-ts");
+    const echoVerdict = EVAL_JSON.replace('"notes":"good"', `"notes":"lease ${S}"`);
+    const sessions: RunSessionParams[] = [];
+    const logs: string[] = [];
+    const prevLog = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((c: unknown) => (logs.push(String(c)), true)) as never);
+    let r: Awaited<ReturnType<typeof runRole>>;
+    try {
+      r = await runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract: "# C\n\n## I will verify by\n- `npm test`\n\n## Assertions\n1. x\n",
+        evaluatorMode: "evidence", traceDir, loop: { id: "L1", unit: "u1" }, integrityDeps: cleanIntegrityDeps, simulatorPoolDeps: p.deps,
+        harnessEvidenceDeps: {
+          runCommandFn: async (_ws, command, o) => {
+            reservation = fs.readFileSync(p.file, "utf8");
+            o.sink?.(`TOUCHSTONE_LEASE=${o.env?.TOUCHSTONE_LEASE}\n`, "stdout");
+            return { ran: true, command, exitCode: 0, stdout: `TOUCHSTONE_LEASE=${o.env?.TOUCHSTONE_LEASE}\n`, stderr: "", timedOut: false };
+          },
+          headFn: () => "headsha", dirtyFn: () => false, nowFn: () => 0,
+        },
+        runSessionFn: async (q) => {
+          sessions.push(q);
+          await new TraceWriter(path.join(traceDir, "01-evaluator.md"), `# trace ${q.env?.TOUCHSTONE_LEASE}`).write(`echo ${q.env?.TOUCHSTONE_LEASE}\n`);
+          return recorder(echoVerdict).fn(q);
+        },
+      });
+    } finally {
+      spy.mockRestore();
+      if (prevLog === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+      else process.env.SPARRA_LOG_IN_TESTS = prevLog;
+    }
+    expect(sessions[0]!.env!.TOUCHSTONE_LEASE).toBe(S); // the session and gates DO get it
+    expect(reservation).toContain(U);
+    const texts: Array<[string, string]> = [
+      ["envelope", JSON.stringify(buildRunRolePayload(r, 70))],
+      ["result", JSON.stringify(r)],
+      ["ledger", fs.readFileSync(loopLedgerPath(ctx.root, "L1"), "utf8")],
+      ["verdict", fs.readFileSync(r.verdictPath!, "utf8")],
+      ["reservation", reservation],
+      ["logs", logs.join("")],
+      ["prompt", sessions.map((s) => s.prompt + s.systemPrompt).join("\n")],
+    ];
+    const walk = (d: string): string[] => (fs.existsSync(d) ? fs.readdirSync(d, { recursive: true }).map((f) => path.join(d, String(f))).filter((f) => fs.statSync(f).isFile()) : []);
+    for (const f of [...walk(traceDir), ...walk(path.join(ctx.root, ".sparra", "evidence"))]) texts.push([f, fs.readFileSync(f, "utf8")]);
+    expect(texts.some(([n]) => n.includes(`${path.sep}evidence${path.sep}`) && n.endsWith(".json"))).toBe(true);
+    expect(texts.some(([n]) => n.includes(`${path.sep}evidence${path.sep}`) && !n.endsWith(".json"))).toBe(true);
+    for (const [name, text] of texts) expect(text, name).not.toContain(S);
+    expect(r.verdict!.notes).toContain(LEASE_REDACTED);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sp-touchstone A12: a generator reply echoing the handle leaves it in no report file, --out file or envelope", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const p = pool(ctx, dir, { touchstone: touchstone().deps });
+    const out = path.join(dir, "gen-out.md");
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build it", out, simulatorPoolDeps: p.deps, runSessionFn: recorder(`done; my lease is ${S}`).fn });
+    expect(fs.readFileSync(r.generatorReportPath!, "utf8")).not.toContain(S);
+    expect(fs.readFileSync(out, "utf8")).not.toContain(S);
+    expect(fs.readFileSync(out, "utf8")).toContain(LEASE_REDACTED);
+    expect(r.resultText).not.toContain(S);
+    expect(JSON.stringify(r.errors)).not.toContain(S);
+    expect(JSON.stringify(buildRunRolePayload(r, 70))).not.toContain(S);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

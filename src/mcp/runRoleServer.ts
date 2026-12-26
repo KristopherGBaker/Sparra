@@ -24,6 +24,7 @@ export type { RunRolePayload, PromptDriftNote } from "../roleEnvelope.ts";
 import type { RunRolePayload, PromptDriftNote } from "../roleEnvelope.ts";
 import { parseContractAgreement } from "../roleEnvelope.ts";
 import { createStalenessCheck, runnerVersion, type StaleServer } from "../runnerVersion.ts";
+import { redactLeaseSecrets, redactLeaseSecretsDeep } from "../build/touchstoneLease.ts";
 
 /** The `run_role` tool's argument shape (mirrors the zod schema below). */
 export interface RunRoleToolArgs {
@@ -511,11 +512,13 @@ export async function handleRunRole(
     const drift = deps.driftGate ? deps.driftGate.pass(actionable, req.roleKind) : actionable;
     // Never return holdout: evaluator → verdict summary only; others → result text. The
     // holdout-safe field split (incl. evaluator omitting `traceDir`) lives in buildRunRolePayload.
-    const payload = withStaleServer(buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift), deps.staleCheckFn);
+    // A Touchstone lease handle never leaves in the envelope (runRole redacts too; defense in depth).
+    const payload = redactLeaseSecretsDeep(withStaleServer(buildRunRolePayload(r, ctx.config.rubric.passThreshold, drift), deps.staleCheckFn));
     return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
   } catch (e) {
     // Holdout-leak, untrusted-config and other failures surface as a (sanitized) tool error.
-    return { content: [{ type: "text" as const, text: staleServerLine(`run_role failed: ${(e as Error).message}`, deps.staleCheckFn) }], isError: true };
+    const text = redactLeaseSecrets(staleServerLine(`run_role failed: ${(e as Error).message}`, deps.staleCheckFn));
+    return { content: [{ type: "text" as const, text }], isError: true };
   } finally {
     stopHeartbeat();
   }

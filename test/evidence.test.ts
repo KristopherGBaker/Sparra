@@ -35,6 +35,7 @@ import {
 } from "../src/build/evidence.ts";
 import { runVerifyCommand, unsafeExecReason, type ExecOutcome } from "../src/build/exec.ts";
 import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { Paths } from "../src/paths.ts";
 import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -651,6 +652,24 @@ describe("rr-evidence — full logs, failure-aware excerpts, reruns, timeouts, u
     expect(fs.readFileSync(c.logPath!, "utf8")).toContain(marker); // …but the log has it
     expect(out.block).toContain(`log: ${c.logPath}`);
     expect(JSON.parse(fs.readFileSync(file, "utf8")).commands[0].logPath).toBe(c.logPath);
+  });
+
+  it("sp-touchstone A12: a gate echoing a Touchstone lease handle leaves it in neither the bundle JSON, the log nor the block", async () => {
+    const S = "tslease-SENTINEL-7f3a";
+    registerLeaseSecret(S);
+    try {
+      const ctx = makeCtx();
+      const file = ctx.paths.evidenceFile("item-1", 1, "run-ts");
+      const r = seqRunner({ "npm test": [{ stdout: `TOUCHSTONE_LEASE=${S}\nok` }] });
+      const out = await prepareHarnessEvidence(ctx, "/ws", contract("npm test"), file, fixed({ runCommandFn: r.fn }));
+      const log = out.bundle.commands[0]!.logPath!;
+      for (const [name, text] of [["json", fs.readFileSync(file, "utf8")], ["log", fs.readFileSync(log, "utf8")], ["block", out.block], ["bundle", JSON.stringify(out.bundle)]] as const) {
+        expect(text, name).not.toContain(S);
+      }
+      expect(fs.readFileSync(log, "utf8")).toContain(LEASE_REDACTED);
+    } finally {
+      resetTouchstoneForTests();
+    }
   });
 
   it("A1: an over-cap log is truncated with a marker within the documented cap; a throwing log write is a note", async () => {

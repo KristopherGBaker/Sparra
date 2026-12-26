@@ -135,4 +135,13 @@ pass `--resume-session <id>` and `--resume-backend <backend>`. Session IDs are b
 Every `exercise.ios.simulators` simulator stayed held for the whole wait. Nothing ran and nothing
 was spent, so there is nothing to resume: read `simulatorUnavailable.holders` (pid, role, repo),
 let those runs finish (or end a stuck one), then re-run the same role. A holder whose process
-died is taken over automatically on the next attempt.
+died is taken over automatically on the next attempt. A holder `held by another Touchstone client
+(device_busy)` is a non-Sparra Touchstone client on that simulator: let it finish, or add a pool
+simulator.
+
+## Touchstone lease lost (`simulator.touchstone.leaseLost`)
+
+A lease renewal failed mid-run, so `touchstone` commands under it exited 64 (they never fall back).
+The `errors` line says so. It is an environment cause, never a grade: re-run the same role (it takes a
+fresh lease). If it repeats, check that `tsd` is running (`touchstone --version`), or set
+`exercise.ios.touchstone: off` to run with the pool reservation alone.

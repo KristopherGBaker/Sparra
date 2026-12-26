@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import os from "node:os";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { buildExerciser, iosGuidance, nativeRunnerGuidance, resolveIosCli } from "../src/sdk/exercise.ts";
 import { defaultConfig } from "../src/config.ts";
 
@@ -255,5 +256,33 @@ describe("sp-pool — iosGuidance with a reserved simulator", () => {
     const g = buildExerciser(cfg, os.tmpdir(), { simulator: reserved, onPath: () => true, detectAppleProjectFn: () => undefined }).guidance;
     expect(g).toContain(reserved.udid);
     expect(buildExerciser(cfg, os.tmpdir(), { onPath: () => true, detectAppleProjectFn: () => undefined }).guidance).not.toContain(reserved.udid);
+  });
+});
+
+describe("sp-touchstone — the exercise tool redacts a lease handle (A12)", () => {
+  const S = "tslease-SENTINEL-7f3a";
+  afterEach(() => resetTouchstoneForTests());
+
+  it("run_command output echoing the handle comes back redacted", async () => {
+    registerLeaseSecret(S);
+    const cfg = defaultConfig();
+    cfg.build.env = { TOUCHSTONE_LEASE: S };
+    const ex = buildExerciser(cfg, os.tmpdir());
+    const handler = (ex.mcpServers.exercise as unknown as { instance: { _registeredTools: Record<string, { handler: (a: unknown) => Promise<{ content: Array<{ text: string }> }> }> } }).instance
+      ._registeredTools.run_command!.handler;
+    const r = await handler({ command: 'echo "lease=$TOUCHSTONE_LEASE"; echo "$TOUCHSTONE_LEASE" >&2' });
+    const text = r.content.map((c) => c.text).join("\n");
+    expect(text).toContain(`lease=${LEASE_REDACTED}`);
+    expect(text).not.toContain(S);
+  });
+
+  it("the leased iOS guidance names $TOUCHSTONE_LEASE and the --lease flag, never the handle", () => {
+    const cfg = defaultConfig();
+    cfg.exercise.mechanism = "ios";
+    const leased = iosGuidance(cfg, undefined, () => true, { name: "iPhone 16e", udid: "CCCCCCCC-0000-4000-8000-000000000003", lease: true });
+    expect(leased).toContain('--lease "$TOUCHSTONE_LEASE"');
+    expect(leased).toContain("`touchstone run` reads it");
+    const plain = iosGuidance(cfg, undefined, () => true, { name: "iPhone 16e", udid: "CCCCCCCC-0000-4000-8000-000000000003" });
+    expect(plain).not.toContain("TOUCHSTONE_LEASE");
   });
 });

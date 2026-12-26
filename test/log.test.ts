@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { banner, info, ok, warn, err, step, detail, raw } from "../src/util/log.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 
 // Every output function in the logger, exercised as a group so the gate is checked uniformly.
 const logFns: Array<(msg: string) => void> = [banner, info, ok, warn, err, step, detail];
@@ -106,5 +107,37 @@ describe("log gate under vitest", () => {
 
     expect(s.outCalls()).toBe(1);
     expect(s.out()).toBe("visible diff");
+  });
+});
+
+describe("sp-touchstone — every writer redacts a Touchstone lease handle (A12)", () => {
+  const S = "tslease-SENTINEL-7f3a";
+  let prior: string | undefined;
+  beforeEach(() => {
+    prior = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    registerLeaseSecret(S);
+  });
+  afterEach(() => {
+    if (prior === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+    else process.env.SPARRA_LOG_IN_TESTS = prior;
+    resetTouchstoneForTests();
+  });
+
+  it("banner, info, ok, warn, err, step, detail and raw emit no sentinel", () => {
+    const writers: Array<[string, (m: string) => void]> = [
+      ["banner", banner], ["info", info], ["ok", ok], ["warn", warn], ["err", err], ["step", step], ["detail", detail], ["raw", raw],
+    ];
+    for (const [name, fn] of writers) {
+      const s = spyStreams();
+      try {
+        fn(`lease is ${S} here`);
+      } finally {
+        s.restore();
+      }
+      const all = s.out() + s.err();
+      expect(all, name).toContain(LEASE_REDACTED);
+      expect(all, name).not.toContain(S);
+    }
   });
 });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { generateItem } from "../src/build/generate.ts";
+import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 import { appleConventions, isApplePlatform } from "../src/build/swiftConventions.ts";
 import { JUDGE_SCRATCH_ENV_KEYS } from "../src/build/judgeScratch.ts";
 import { swiftpmCacheDir } from "../src/util/provision.ts";
@@ -622,5 +623,36 @@ describe("generateItem — idle watchdog (rr-procs)", () => {
     const plan = fs.readFileSync(path.resolve("src/phases/plan.ts"), "utf8");
     expect(plan).toContain("runSession({");
     expect(plan).not.toContain("idleTimeoutMs");
+  });
+});
+
+describe("generateItem — Touchstone lease (sp-touchstone A9/A12)", () => {
+  const S = "tslease-SENTINEL-7f3a";
+  const U = "CCCCCCCC-0000-4000-8000-000000000003";
+
+  it("the returned report/deviations echoing the handle are redacted; the task names $TOUCHSTONE_LEASE only with a lease", async () => {
+    registerLeaseSecret(S);
+    try {
+      const { ctx, dir } = await ctxFor("ios");
+      const REPORT = '```json\n{"report":"used lease ' + S + '","deviations":[{"summary":"lease ' + S + '","rationale":"r","scope":"in-scope"}]}\n```';
+      const prompts: string[] = [];
+      const run = async (p: RunSessionParams): Promise<RunResult> => (
+        prompts.push(p.prompt),
+        { ok: true, subtype: "success", resultText: REPORT, sessionId: "s", costUsd: 0, tokens: 0, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" }
+      );
+      const out = await generateItem({
+        ctx, item, contractText: "c", workspaceDir: dir, traceDir: dir, traceSeq: 1, runSessionFn: run, simulator: { name: "iPhone 16e", udid: U, lease: true },
+      });
+      expect(JSON.stringify(out)).not.toContain(S);
+      expect(out.report).toBe(`used lease ${LEASE_REDACTED}`);
+      expect(prompts[0]).toContain('--lease "$TOUCHSTONE_LEASE"');
+      expect(prompts[0]).toContain("`touchstone run` reads it");
+      await generateItem({ ctx, item, contractText: "c", workspaceDir: dir, traceDir: dir, traceSeq: 2, runSessionFn: run, simulator: { name: "iPhone 16e", udid: U } });
+      expect(prompts[1]).toContain("RESERVED SIMULATOR");
+      expect(prompts[1]).not.toContain("TOUCHSTONE_LEASE");
+      fs.rmSync(dir, { recursive: true, force: true });
+    } finally {
+      resetTouchstoneForTests();
+    }
   });
 });

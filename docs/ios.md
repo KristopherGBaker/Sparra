@@ -211,7 +211,9 @@ exercise:
 - **Sizing:** a stock simulator takes about 10 GB of disk and several GB of RAM while booted, so
   two or so is the practical pool on a 32 GB Mac. Make one with Xcode or
   `xcrun simctl create "iPhone 17 Pro (pool 2)" "iPhone 17 Pro"` — Sparra never creates, clones,
-  boots, erases, shuts down or deletes a simulator; it only runs `xcrun simctl list devices available --json`.
+  erases, shuts down or deletes a simulator; its one simctl call is `xcrun simctl list devices available --json`,
+  and it boots a simulator only through Touchstone (below). With Touchstone's slim simulators
+  (about 3 GB instead of about 10 GB) a 32 GB Mac holds 3–4 instead of 2.
 - **Unique names are required.** `xcodebuild -destination "platform=iOS Simulator,name=…"`
   matches the device name only (a UDID needs the `id=` key — see `man xcodebuild`, Destinations),
   and a common Makefile feeds one variable to both `-destination "…,name=$(SIMULATOR)"` and
@@ -237,6 +239,74 @@ exercise:
   as held by unknown and never deleted.
 - Not used for contract roles, reviewers, an `inspect` evaluator, or `platform: macos`. An empty
   pool behaves exactly as before.
-- **Touchstone leases** (a follow-up) attach at the `ReservationHooks` seam in
-  `src/build/simulatorPool.ts`: `afterReserve` once the simulator is held, `beforeRelease` just
-  before the reservation is removed.
+
+## Touchstone leases on a pool simulator
+
+A reservation only stops other *Sparra* runs. Touchstone (a separate macOS tool) drives simulators
+through its daemon `tsd` and knows nothing of Sparra's files, so when it is installed Sparra also
+takes a Touchstone lease (`src/build/touchstoneLease.ts`, attached at the pool's `ReservationHooks`):
+
+```yaml
+exercise:
+  ios:
+    touchstone: auto   # default; `off` = the pool alone. Never a path or a command.
+```
+
+- **Setup:** install Touchstone 2026.52.6 or newer. Sparra uses `touchstone` on `PATH`, else
+  `/Applications/Touchstone.app/Contents/Helpers/touchstone`. Missing → the pool works exactly as
+  without it (no log line); older or an unreadable `--version` → the same, with one log line naming the
+  version and the minimum. An empty pool never looks for Touchstone.
+- **Boot:** a pool simulator the listing reports shut down is booted through Touchstone
+  (`touchstone boot <UDID> --json`, always the UDID). A simulator that is already booted is left as it
+  is. Sparra never reboots, shuts down or reconfigures one.
+- **Slim simulators (recommended):** Touchstone applies its slim setting only when it boots the
+  simulator itself. Add a `touchstone.project` to the workspace with an alias for each pool simulator
+  and `simulator.slim: standard`; Sparra then passes `--project <workspace>` to `boot` (the run's
+  actual workspace, e.g. a unit worktree). Memory on a 32 GB Mac: about 2 stock simulators, or 3–4 slim.
+  **A simulator that was already booted stays stock**: shut it down once yourself so Touchstone boots it slim.
+- **Lease:** `touchstone hold <UDID> --for 10m --json` after the boot, renewed every 4 minutes on a
+  timer that never keeps the process alive, and `touchstone release --lease …` (sync, at most 5 s)
+  just before the reservation file is removed — on a normal end, `exit` and SIGINT/SIGTERM/SIGHUP. A
+  lease that is never released ends by itself 10 minutes after its last use.
+- **Hand-over:** `TOUCHSTONE_LEASE` goes everywhere `SIMULATOR` goes (session, gates, baselines,
+  reruns, exercise tool), only while a lease is held. `touchstone run` reads it by itself; single
+  commands (`tap`, `launch`, …) need `--lease "$TOUCHSTONE_LEASE"` — the generator task and the
+  evaluator's iOS guidance say so. Sparra's own `touchstone` calls run without `TOUCHSTONE_LEASE` and
+  `TOUCHSTONE_WAIT_DEVICE`, so a `hold` answers at once. Leases do not cover `xcodebuild` or `simctl`;
+  `xcodebuild test` is safe on a simulator Touchstone is connected to.
+- **`device_busy`** (another Touchstone client holds it): the reservation is given back, the simulator
+  counts as held — `held by another Touchstone client (device_busy)` — and the bounded pool wait goes
+  on with the other entries. That simulator is not asked again for 30 s (a cooldown; Sparra-held
+  ones are still checked every 2 s), and it is booted at most once per wait.
+- **Any other failure** (approval needed, daemon error, timeout, unparseable output, spawn error): one
+  warning naming the code (`boot:<code>` for a boot), and the run goes on with the reservation alone.
+  Sparra never waits for a person's approval and never passes `--guard-mode`.
+- **A lost lease:** when a renewal fails mid-run, Sparra reports it and does not re-acquire under a
+  new handle (children already hold the old one). `touchstone` commands under the old lease exit 64 and
+  never fall back, so the envelope's `simulator.touchstone.leaseLost` is `true` and `errors` has one line
+  saying it is an environment cause, not a grade: re-run.
+- **Report:** `simulator.touchstone: { lease, booted, leaseLost?, problem? }` in the envelope and the
+  loop ledger (absent when Touchstone was not used); never the handle.
+- **The handle is a secret.** It is redacted (`[TOUCHSTONE_LEASE redacted]`) from Sparra's logs, traces,
+  evidence bundles and logs, exercise-tool output, verdicts, generator reports, `--out` files, envelopes
+  and the ledger, and it is never in a prompt (prompts name `$TOUCHSTONE_LEASE`) or the reservation
+  file. **Residual:** a backend's own transcript (Claude/Codex/agy session files under their own
+  config dirs) is outside Sparra's reach — if the model echoes the variable, it is there.
+- **`scratchHome`:** an evaluator with `scratchHome` points `HOME` (and `CFFIXED_USER_HOME`) of its
+  gates and exercise tool into the session scratch, so a `touchstone run` in a gate may not find the
+  `tsd` connection it would find under your real `HOME`. Sparra's own `hold`/`renew`/`release` use the
+  runner's real environment, so the lease itself is unaffected.
+- **Codex sandbox:** a sandboxed Codex session may be unable to reach the `tsd` socket; the runner's
+  own gates (evidence mode) can.
+
+### Confirm on the first real run
+
+Built from Touchstone's help text (2026.52.9) without a live `tsd`; check these once:
+
+- the JSON error envelope's shape, and where `device_busy` sits (top-level `code`, `error.code`, a
+  string `error`, or stderr text — Sparra accepts all four);
+- that `boot` before `hold` is the right order, and what `boot` prints for an already-booted device;
+- whether `hold` honours `TOUCHSTONE_WAIT_DEVICE` (Sparra strips it from its own calls either way);
+- `renew` exit codes (1 = lease ended) and `release` exit codes (0 released, 1 already gone, 64 none
+  or several named);
+- `tsd` reachability from a gate under `scratchHome` and from a Codex sandbox.

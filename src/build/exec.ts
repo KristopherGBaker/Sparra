@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { unsafeVerifyCommandReason } from "../sdk/scoping.ts";
 import { stringProcessEnv } from "./env.ts";
+import { createLeaseStreamRedactor, redactLeaseSecrets } from "./touchstoneLease.ts";
 import { endGroup, groupAlive, isRegisteredGroup, spawnGroup, unregisterGroup, type ProcGroupDeps } from "../util/procGroup.ts";
 
 /**
@@ -293,19 +294,30 @@ export async function runVerifyCommand(
         // a broken sink must never change the run's outcome
       }
     };
-    child.stdout!.on("data", (d: Buffer) => {
-      toSink(d.toString(), "stdout");
-      if (capFrom === "tail") { stdout = (stdout + d.toString()).slice(-cap); }
-      else { if (stdout.length < cap) stdout += d.toString(); }
-    });
-    child.stderr!.on("data", (d: Buffer) => {
-      toSink(d.toString(), "stderr");
-      if (capFrom === "tail") { stderr = (stderr + d.toString()).slice(-cap); }
-      else { if (stderr.length < cap) stderr += d.toString(); }
-    });
+    // A Touchstone lease handle the command echoes is redacted BEFORE the sink and the cap, with a
+    // per-stream holdback so a handle split across two chunks is still caught (pass-through when no
+    // lease was ever held).
+    const outRedactor = createLeaseStreamRedactor();
+    const errRedactor = createLeaseStreamRedactor();
+    const onStdout = (text: string) => {
+      if (!text) return;
+      toSink(text, "stdout");
+      if (capFrom === "tail") { stdout = (stdout + text).slice(-cap); }
+      else { if (stdout.length < cap) stdout += text; }
+    };
+    const onStderr = (text: string) => {
+      if (!text) return;
+      toSink(text, "stderr");
+      if (capFrom === "tail") { stderr = (stderr + text).slice(-cap); }
+      else { if (stderr.length < cap) stderr += text; }
+    };
+    child.stdout!.on("data", (d: Buffer) => onStdout(outRedactor.push(d.toString())));
+    child.stderr!.on("data", (d: Buffer) => onStderr(errRedactor.push(d.toString())));
     const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
+      onStdout(outRedactor.flush());
+      onStderr(errRedactor.flush());
       clearTimeout(timer);
       if (bound) clearTimeout(bound);
       // Head: slice(0, cap) to trim the final chunk that pushed over cap.
@@ -319,7 +331,7 @@ export async function runVerifyCommand(
       clearTimeout(timer);
       if (bound) clearTimeout(bound);
       unregisterGroup(pgid);
-      resolve({ ran: true, command: cmd, exitCode: 127, stdout: "", stderr: String(e.message ?? e).slice(0, cap), timedOut, timeoutMs });
+      resolve({ ran: true, command: cmd, exitCode: 127, stdout: "", stderr: redactLeaseSecrets(String(e.message ?? e)).slice(0, cap), timedOut, timeoutMs });
     });
     child.on("close", (code) => finish(code));
   });

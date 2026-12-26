@@ -118,7 +118,10 @@ Then, in order:
    `exercise.ios.scheme`, `simulator`, `platform`; see `docs/ios.md`; when iOS units run in
    parallel, set a pool of uniquely named simulators in `exercise.ios.simulators` — about 10 GB
    each, two or so on a 32 GB Mac — and keep `simulatorEnv: SIMULATOR` unless the Makefile uses
-   another variable), `computer-use` for desktop UI,
+   another variable; with Touchstone ≥ 2026.52.6 installed, leave `exercise.ios.touchstone: auto`
+   so each reservation also holds a Touchstone lease, and suggest a `touchstone.project` alias per
+   pool simulator with `simulator.slim: standard` for 3–4 slim simulators instead; `off` = the pool
+   alone), `computer-use` for desktop UI,
    `custom` with a `customRecipe`.
 2. **Codex judge on Swift/Xcode:** recommend `evaluator.mode: evidence` (the harness runs the gates
    outside the judge sandbox), or `exercise.sandbox: danger-full-access` in a linked worktree.

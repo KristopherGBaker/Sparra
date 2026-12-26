@@ -18,6 +18,7 @@ import { hasUnsafeAncestor, realIntegrityDeps, submoduleChange, type IntegrityGi
 import { isDirty, isLinkedWorktree, revParse } from "../util/git.ts";
 import { writeText } from "../util/io.ts";
 import { warn } from "../util/log.ts";
+import { redactLeaseSecrets, redactLeaseSecretsDeep } from "./touchstoneLease.ts";
 
 /**
  * The HARNESS EVIDENCE bundle — separating who EXECUTES the gates from who JUDGES them. The runner
@@ -903,9 +904,11 @@ export async function computeHarnessEvidence(
       error = errText(e);
     }
     const durationMs = Math.max(0, d.nowFn() - started);
-    const combined = outcome?.ran ? [outcome.stdout, outcome.stderr].filter(Boolean).join("\n") : "";
+    // Lease handles are redacted again here (defense in depth: `runVerifyCommand` already did, a
+    // fake runner may not).
+    const combined = outcome?.ran ? redactLeaseSecrets([outcome.stdout, outcome.stderr].filter(Boolean).join("\n")) : "";
     if (outcome?.ran && log.received === 0 && combined) log.push(combined);
-    const full = log.text();
+    const full = redactLeaseSecrets(log.text());
     const rec: RunRecord = { outcome, error, durationMs, excerpt: { key: keyLines(full), tail: combined }, full };
     if (outcome?.ran && opts.logFor) {
       try {
@@ -1126,14 +1129,16 @@ export async function prepareHarnessEvidence(
   deps: Partial<EvidenceDeps> = {},
   opts: Pick<EvidenceComputeOpts, "env" | "existingTestCommand"> = {}
 ): Promise<HarnessEvidence> {
-  const bundle = await computeHarnessEvidence(ctx, workspaceDir, contractText, deps, {
-    logFor: (index, rerun) => ctx.paths.evidenceLogFile(file, index, rerun),
-    existingTestCommand: opts.existingTestCommand,
-    ...(opts.env ? { env: opts.env } : {}),
-  });
-  const block = renderHarnessEvidence(bundle);
+  const bundle = redactLeaseSecretsDeep(
+    await computeHarnessEvidence(ctx, workspaceDir, contractText, deps, {
+      logFor: (index, rerun) => ctx.paths.evidenceLogFile(file, index, rerun),
+      existingTestCommand: opts.existingTestCommand,
+      ...(opts.env ? { env: opts.env } : {}),
+    })
+  );
+  const block = redactLeaseSecrets(renderHarnessEvidence(bundle));
   try {
-    await (deps.writeFn ?? defaultEvidenceDeps.writeFn)(file, `${JSON.stringify(bundle, null, 2)}\n`);
+    await (deps.writeFn ?? defaultEvidenceDeps.writeFn)(file, redactLeaseSecrets(`${JSON.stringify(bundle, null, 2)}\n`));
     return { bundle, block, evidencePath: file };
   } catch (e) {
     warn(`harness evidence: could not persist ${file} (${errText(e)}); the eval proceeds without an evidence file.`);

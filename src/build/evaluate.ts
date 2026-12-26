@@ -7,6 +7,7 @@ import { evaluatorGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, type Exerciser } from "../sdk/exercise.ts";
 import type { ReservedSimulator } from "./simulatorPool.ts";
+import { redactLeaseSecrets, redactLeaseSecretsDeep } from "./touchstoneLease.ts";
 import {
   snapshotArtifact,
   enforceArtifactIntegrity,
@@ -194,9 +195,17 @@ function missingVerdictFields(candidate: Record<string, unknown>): string[] {
 /**
  * The adversarial evaluator EXERCISES the artifact (via the pluggable exerciser)
  * and grades it against the agreed contract + rubric. Returns a structured verdict
- * with the weighted total recomputed by us.
+ * with the weighted total recomputed by us. A Touchstone lease handle the model or a gate echoed is
+ * redacted from the verdict file and from the returned verdict/raw (they feed state, attempts, stop
+ * reports, memory and generator feedback).
  */
-export async function evaluateItem(args: {
+export async function evaluateItem(args: Parameters<typeof evaluateItemUnredacted>[0]): Promise<EvalOutput> {
+  const write = args.writeTextFn ?? writeText;
+  const out = await evaluateItemUnredacted({ ...args, writeTextFn: (file, content) => write(file, redactLeaseSecrets(content)) });
+  return redactLeaseSecretsDeep(out);
+}
+
+async function evaluateItemUnredacted(args: {
   ctx: Ctx;
   item: WorkItem;
   contractText: string;
