@@ -42,6 +42,7 @@ endReason: object?   # { terminalReason?, stopReason?, refused?, permissionDenia
 configPath: string?  # every result: absolute path of the .sparra/config.yaml that applied, or "defaults"
 workspaceConfigPath: string? # workspace is in ANOTHER git repo whose own .sparra/config.yaml was NOT applied (errors says so)
 priorCritiqueHint: object? # contract-evaluator in a loop given no priorCritiquePaths: { priorCritiquePaths, note } — the ledger's critiques for the unit, to pass next round
+contractDrift: object? # { stage: "generator-end" | "grade", contractPath, readHash, currentHash, hint } — the contract file changed after the generator read it; run another generator round with the changed clauses in addendum, or restore the contract. The grade itself is unchanged
 verifyAllowRefused: object[]? # self-verifying generator: [{ command, reason }] contract verify lines NOT auto-approved (program not in build.verifyCommands, or unsafe); the parent summary has verifyAllowRefusedCount
 verifyLint: object[]? # contract-generator / contract-evaluator: [{ command, reason }] verify lines the harness executor would refuse (≤20); on a contract-evaluator it DOWNGRADES an agreement to contractStatus "rejected"
 emptyCompletion: boolean?

@@ -247,6 +247,12 @@ export interface RunRolePayload {
   /** contract-evaluator in a loop given no `priorCritiquePaths` while the ledger holds critiques for
    *  the unit: `{ priorCritiquePaths, note }` — absolute paths in ledger order + one fixed note. */
   priorCritiqueHint?: RoleRunResult["priorCritiqueHint"];
+  /** The contract file differs from the text the generator read: `{ stage: "generator-end" | "grade",
+   *  contractPath, readHash, currentHash, hint }` — at a generator's end, or when a loop evaluator grades
+   *  against a contract the unit's newest generator did not read (the grade is unchanged). `hint` is
+   *  fixed text: another generator round with the changed clauses in `addendum`, or restore the
+   *  contract. Holdout-safe (a path, two hashes, fixed text — never contract text). */
+  contractDrift?: RoleRunResult["contractDrift"];
   /** Self-verifying writer: the contract verify lines NOT admitted to the allow-hook, with why. Full
    *  envelope only — the parent summary carries {@link verifyAllowRefusedCount}. */
   verifyAllowRefused?: RoleRunResult["verifyAllowRefused"];

@@ -96,7 +96,7 @@ import { guardedPathsWarning, renderGuardedPathsSection, resolveGuardPaths, star
 import { createScratch, ensureScratch, releaseScratch, SCRATCH_DIR_ENV } from "../util/scratch.ts";
 import { environmentNotesSection } from "../environment.ts";
 import { info, warn } from "../util/log.ts";
-import { appendLoopLedger, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef } from "../loopLedger.ts";
+import { appendLoopLedger, contractDriftLine, contractDriftOf, gradeContractDrift, loopLedgerPath, loopLedgerRecord, newestGeneratorReportPath, parseLoopLedger, validateLoopRef, type ContractDrift } from "../loopLedger.ts";
 import { contractMarkerMention, parseContractAgreement, stripTrailingAgreementMarker, type ContractAgreement } from "../roleEnvelope.ts";
 import { contractHashOf } from "../lineage.ts";
 
@@ -927,6 +927,13 @@ export interface RoleRunResult {
   /** contract-evaluator in a loop, given no `priorCritiquePaths`, while the loop ledger already holds
    *  critique(s) for the unit: the exact paths to pass next time. Nothing was injected. */
   priorCritiqueHint?: PriorCritiqueHint;
+  /** Generator only: `contractHashOf` of the contract text the role was GIVEN (set when non-empty).
+   *  For the loop ledger only — it is not in the envelope. */
+  contractReadHash?: string;
+  /** The contract file differs from the text the generator read: at the end of a generator run with a
+   *  `contractPath`, or when a loop evaluator grades against a contract the unit's newest generator did
+   *  not read. Reported only — the grade is unchanged. Paths, hashes and a fixed hint. */
+  contractDrift?: ContractDrift;
   /** Self-verifying writer only: the agreed contract's verify lines `contractVerifyAllowList` did NOT
    *  admit to the allow-hook, with why (warned before the session launched). */
   verifyAllowRefused?: { command: string; reason: string }[];
@@ -1351,17 +1358,20 @@ function renderInteractiveVerdict(
   evaluatorMode?: EvaluatorModeResolution,
   sandboxWarning?: string,
   /** The bundle's warnings (timeouts naming build.verifyTimeoutSeconds, gate-dirtied files). */
-  evidenceLines: readonly string[] = []
+  evidenceLines: readonly string[] = [],
+  /** fk-contract: the grade-time {@link ContractDrift}, rendered as ONE warning line (hashes only). */
+  contractDrift?: ContractDrift
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
   const inspectLine = inspectReadingLine(evaluatorMode?.effective, verdict.unrunAssertionIds?.length ?? 0, verdict.assertions.length);
   const evidenceWarn = evidenceLines.map((w) => `- warning: ${w}\n`).join("");
+  const driftWarn = contractDrift ? `- warning: ${contractDriftLine(contractDrift)}\n` : "";
   const failed = verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
   const fallbackNote = fallbackFrom ? ` — fell back from ${fallbackFrom.backend}/${fallbackFrom.model ?? "?"}` : "";
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${inspectLine}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidenceWarn}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${inspectLine}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidenceWarn}${driftWarn}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -2046,6 +2056,15 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   if (provenance.workspaceConfigPath) res.workspaceConfigPath = provenance.workspaceConfigPath;
   if (configNote && !res.errors.includes(configNote)) res.errors = [...res.errors, configNote];
   if (critiqueHint) res.priorCritiqueHint = critiqueHint;
+  // Generator end: the contract file no longer holds the text the generator was given (the conductor
+  // edited it mid-run). Reported before a grade is paid for; an unreadable file reports nothing. Read
+  // and hashed the way the role's text was (`readText`), so an unchanged file always compares equal.
+  if (res.roleKind === "generator" && res.contractReadHash && req.contractPath) {
+    const contractPath = path.resolve(req.contractPath);
+    const now = await readText(contractPath);
+    const drift = now === null ? undefined : contractDriftOf("generator-end", contractPath, res.contractReadHash, contractHashOf(now));
+    if (drift) res.contractDrift = drift;
+  }
   // ONE ledger line per role-run, under the PROJECT root (never the worktree) — every route above
   // returns here exactly once. Best-effort: a write failure never throws and leaves the outcome
   // intact, but it is ONE `errors` entry naming the ledger and the code — an unrecorded run is
@@ -2374,6 +2393,13 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
 
   // Resolve the contract first so a default brief can be gated on its presence (below).
   const contract = req.contract ?? (req.contractPath ? (await readText(req.contractPath)) ?? "" : "");
+  // Grade time (loop evaluator): the contract this judge is given vs the text the unit's NEWEST
+  // generator read — read before the session (and before this run's own ledger line). Reported only.
+  const gradeLoop = isEvaluator(roleKind) && req.contractPath && contract.trim() ? validateLoopRef(req.loop) : undefined;
+  const gradeDrift =
+    gradeLoop && req.contractPath
+      ? gradeContractDrift(parseLoopLedger(await readText(loopLedgerPath(ctx.root, gradeLoop.id))), gradeLoop.unit, req.contractPath, contractHashOf(contract))
+      : undefined;
 
   // Verify-gate advisory: emit BEFORE any session launches so the conductor can act on it.
   // Compute self-verify-enabled via the SAME predicate as selfVerifyGuidance (Assertion 4 —
@@ -3033,6 +3059,10 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Inputs the guard refused this role (see `degraded`). Only READ tools count: a refused write or
     // Bash mutation is the guard doing its job, not an input the role was starved of.
     ...deniedInputSummary(denials),
+    // fk-contract: the hash of the contract text a generator was given (ledger only), and a loop
+    // evaluator's grade-time drift (computed before the session). Absent otherwise.
+    ...(roleKind === "generator" && contract.trim() ? { contractReadHash: contractHashOf(contract) } : {}),
+    ...(gradeDrift ? { contractDrift: gradeDrift } : {}),
   };
   // The Swift/Xcode exercise-sandbox warning reaches the conductor, not just the log (once, even
   // across a fallback chain — it is computed at most once above).
@@ -3407,7 +3437,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // actually graded. When a fallback occurred, append a note naming the requested identity.
     const header = renderInteractiveVerdict(
       roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode, appleWarning,
-      gradedEvidence ? evidenceWarnings(gradedEvidence.bundle) : []
+      gradedEvidence ? evidenceWarnings(gradedEvidence.bundle) : [], result.contractDrift
     );
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence

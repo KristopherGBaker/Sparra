@@ -148,6 +148,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
       configPath: true, workspaceConfigPath: true, priorCritiqueHint: true, verifyAllowRefused: true,
       scratchHome: true, guardedPathChanges: true, simulator: true, simulatorUnavailable: true,
+      contractReadHash: true, contractDrift: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -179,6 +180,8 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       scratchHome: { session: "isolated", gates: "isolated", backend: "codex" },
       guardedPathChanges: [{ path: "/home/u/.claude", change: "entries-changed", paths: ["/home/u/.claude/skills/x"] }],
       simulator: { name: "iPhone 16e", udid: "U-16E", waitSeconds: 3 },
+      contractReadHash: "aaaaaaaaaaaa",
+      contractDrift: { stage: "grade", contractPath: "/p/.sparra/contracts/u.contract.md", readHash: "aaaaaaaaaaaa", currentHash: "bbbbbbbbbbbb", hint: "h" },
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -189,7 +192,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
       "reportMissing", "awaitingUser", "contractMarkerWarning", "resumeHint",
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
-      "scratchHome", "guardedPathChanges", "simulator",
+      "scratchHome", "guardedPathChanges", "simulator", "contractDrift",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
@@ -197,7 +200,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "gatesObserved", "evaluatorMode",
-      "reportPathSource", "awaitingUser", "resumeHint", "scratchHome", "guardedPathChanges", "simulator",
+      "reportPathSource", "awaitingUser", "resumeHint", "scratchHome", "guardedPathChanges", "simulator", "contractDrift",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -226,7 +229,11 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "contractAgreement", // → contractAgreed / contractStatus / caveats (contract-evaluator only)
       "idleTimeout", // carried as-is; an idle EVALUATOR drops resultText/traceDir (see the rr-procs test)
       "simulatorUnavailable", // no-verdict branch only; an EVALUATOR then drops resultText/traceDir (sp-pool test above)
+      "contractReadHash", // ledger-only (fk-contract): never in RunRolePayload, asserted below
     ]);
+    for (const p of [worker, evaluator]) expect(p).not.toHaveProperty("contractReadHash");
+    expect(PARENT_SAFE_FIELDS).toContain("contractDrift");
+    expect(PARENT_SAFE_FIELDS).not.toContain("contractReadHash" as never);
     expect(Object.keys(resultFields).filter((key) => !accounted.has(key as keyof RoleRunResult))).toEqual([]);
   });
 

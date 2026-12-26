@@ -174,11 +174,15 @@ export function buildRunRolePayload(
     ...(r.priorCritiqueHint ? { priorCritiqueHint: r.priorCritiqueHint } : {}),
     ...(r.verifyAllowRefused?.length ? { verifyAllowRefused: r.verifyAllowRefused, verifyAllowRefusedCount: r.verifyAllowRefused.length } : {}),
   };
+  // fk-contract: the contract changed after the generator read it (a path, two hashes, a fixed hint),
+  // on both branches. `contractReadHash` is the ledger's alone and never rides the envelope.
+  const driftFields = r.contractDrift ? { contractDrift: r.contractDrift } : {};
   return r.verdict
     ? {
         ...driftField,
         ...versionField,
         ...inputsFields,
+        ...driftFields,
         roleKind: r.roleKind,
         backend: r.backend,
         model: r.model,
@@ -251,6 +255,7 @@ export function buildRunRolePayload(
         ...driftField,
         ...versionField,
         ...inputsFields,
+        ...driftFields,
         roleKind: r.roleKind,
         backend: r.backend,
         model: r.model,

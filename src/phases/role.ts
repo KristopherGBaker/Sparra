@@ -3,7 +3,7 @@ import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
 import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, validateExistingTestCommand, validateRoleInputs, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateEvaluatorHomeOptions } from "../build/scratchHome.ts";
-import { validateLoopRef } from "../loopLedger.ts";
+import { contractDriftLine, validateLoopRef } from "../loopLedger.ts";
 import { buildRunRolePayload } from "../mcp/runRoleServer.ts";
 import { buildPromptDriftNote } from "../prompts.ts";
 import { banner, detail, err, info, ok, warn } from "../util/log.ts";
@@ -119,6 +119,7 @@ async function runRoleCommand(
   if (res.workspaceConfigPath) warn(`workspace config NOT applied: ${res.workspaceConfigPath}`);
   if (res.priorCritiqueHint)
     detail(`priorCritiqueHint: ${res.priorCritiqueHint.note} ${res.priorCritiqueHint.priorCritiquePaths.map((p) => `--prior-critique ${p}`).join(" ")}`);
+  if (res.contractDrift) warn(`contractDrift: ${contractDriftLine(res.contractDrift)}`);
   if (res.verifyAllowRefused?.length)
     warn(`verifyAllowRefused: ${res.verifyAllowRefused.map((r) => `\`${r.command}\` (${r.reason})`).join("; ")}`);
   if (res.scratchHome) detail(`scratchHome: session ${res.scratchHome.session}, gates ${res.scratchHome.gates} (${res.scratchHome.backend})`);

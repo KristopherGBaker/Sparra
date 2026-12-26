@@ -68,7 +68,7 @@ Copy every decision field supplied by the runner; do not replace control data wi
 - grade: `verdict`, `weightedTotal`, `passThreshold`, `blocking`, `failedAssertions`, `evaluatorMode`;
 - safe role output: `resultText`, with optional worker-written `resultDigest`;
 - recovery: `limitHit`, `hitMaxTurns`, `hitBudget`, `emptyCompletion`, `noProgress`,
-  `sameModelGrade`, `fallbackFrom`, `verifyGateWarning`;
+  `sameModelGrade`, `fallbackFrom`, `verifyGateWarning`, `contractDrift`;
 - artifacts/telemetry: `verdictPath`, `critiquePath`, `reviewPath`, `generatorReportPath`,
   `reportPathSource`, `selfAgreementStripped`, `outPath`, `traceDir`, `filesChanged`, `unitWorktree`,
   `errors`, `promptDrift`, `tokens`, `costUsd`;

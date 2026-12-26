@@ -73,6 +73,8 @@ export const PARENT_SAFE_FIELDS = [
   "configPath",
   "workspaceConfigPath",
   "priorCritiqueHint",
+  // fk-contract: a path, two hashes and one fixed hint — never contract text.
+  "contractDrift",
   "verifyAllowRefusedCount",
   "contractAgreed",
   "contractStatus",

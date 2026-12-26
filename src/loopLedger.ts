@@ -58,6 +58,9 @@ export interface LoopLedgerRecord {
   contractPath?: string;
   /** `contractHashOf` of the contract's bytes after the run (`contract sha256:<hash>` grammar). */
   contractHash?: string;
+  /** Generator only: `contractHashOf` of the contract text the role was GIVEN (set when non-empty).
+   *  A loop evaluator compares it with the contract it grades against ({@link ContractDrift}). */
+  contractReadHash?: string;
   /** The evaluator's verdict, when the role produced one. */
   pass?: boolean;
   score?: number;
@@ -147,6 +150,8 @@ export interface LoopRunOutcome {
   critiquePath?: string;
   outPath?: string;
   generatorReportPath?: string;
+  /** Generator only: the hash of the contract text the role was given (never the text). */
+  contractReadHash?: string;
   verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
   sameModelGrade?: boolean;
   evaluatorMode?: LoopEvaluatorMode;
@@ -191,6 +196,7 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
     const bytes = (deps.readBytes ?? readBytesSync)(rec.contractPath);
     if (bytes !== null) rec.contractHash = deps.hash(bytes);
   }
+  if (res.roleKind === "generator" && typeof res.contractReadHash === "string" && res.contractReadHash) rec.contractReadHash = res.contractReadHash;
   if (res.verdict) {
     rec.pass = res.verdict.verdict === "pass";
     if (Number.isFinite(res.verdict.weightedTotal)) rec.score = res.verdict.weightedTotal;
@@ -283,6 +289,62 @@ export function newestContractPath(records: readonly LoopLedgerRecord[], unit: s
     if (r.unit === unit && typeof r.contractPath === "string" && r.contractPath) return r.contractPath;
   }
   return null;
+}
+
+/** The unit's newest `generator` record, or null. Other roles' later records are skipped; the scan
+ *  STOPS at that record — an older generator record is never a fallback. */
+export function newestGeneratorRecord(records: readonly LoopLedgerRecord[], unit: string): LoopLedgerRecord | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i]!;
+    if (r.unit === unit && r.role === "generator") return r;
+  }
+  return null;
+}
+
+/** The fixed remedy every {@link ContractDrift} carries (no contract text, ever). */
+export const CONTRACT_DRIFT_HINT =
+  "the contract changed after its generator read it — run another generator round with the changed clauses in `addendum` (`--addendum`), " +
+  "or restore the contract to the text the generator read";
+
+/**
+ * A contract file that differs from the text a generator was given: at the end of that generator run
+ * (`generator-end`), or when a loop evaluator grades against a contract the unit's newest generator
+ * did not read (`grade`). Reported only — it never changes a verdict. Paths, hashes and fixed text.
+ */
+export interface ContractDrift {
+  stage: "generator-end" | "grade";
+  contractPath: string;
+  readHash: string;
+  currentHash: string;
+  hint: string;
+}
+
+/** The {@link ContractDrift} for two hashes of one contract, or undefined when they are equal. */
+export function contractDriftOf(stage: ContractDrift["stage"], contractPath: string, readHash: string, currentHash: string): ContractDrift | undefined {
+  if (readHash === currentHash) return undefined;
+  return { stage, contractPath, readHash, currentHash, hint: CONTRACT_DRIFT_HINT };
+}
+
+/** The one human line for a {@link ContractDrift} (the persisted verdict and the CLI print it). */
+export function contractDriftLine(d: ContractDrift): string {
+  return `contract drift (${d.stage}): ${d.contractPath} was read as sha256:${d.readHash}, is now sha256:${d.currentHash} — ${d.hint}`;
+}
+
+/**
+ * Grade time: compare the contract an evaluator is given (`currentHash`, of the text it receives) with
+ * what the unit's NEWEST generator record read. Nothing when there is no such record, it has no
+ * `contractReadHash` (an older ledger), it names another contract path, or the hashes are equal.
+ */
+export function gradeContractDrift(
+  records: readonly LoopLedgerRecord[] | null,
+  unit: string,
+  contractPath: string,
+  currentHash: string
+): ContractDrift | undefined {
+  const gen = records ? newestGeneratorRecord(records, unit) : null;
+  const resolved = path.resolve(contractPath);
+  if (!gen || gen.contractPath !== resolved || typeof gen.contractReadHash !== "string" || !gen.contractReadHash) return undefined;
+  return contractDriftOf("grade", resolved, gen.contractReadHash, currentHash);
 }
 
 /** The `generatorReportPath` of the newest record for `unit` that carries one, or null. Later records

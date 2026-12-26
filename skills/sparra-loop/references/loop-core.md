@@ -93,8 +93,12 @@ result, and don't grade, merge or relaunch until you know which.
   for all of them `sparra worktree prune --merged [--into <branch>] --yes`. Both refuse a dirty
   tree or an unmerged branch, and a tree whose submodule is dirty or off its pinned commit (the
   message names the submodule; a clean, pinned submodule tree is removed normally).
-- FAIL: give the generator only concise blocking issues and each failed assertion's
-  `#<id>: <evidence>` line. Pivot after repeated failure on the same point.
+- FAIL: send the next generator round the concise blocking issues and each failed assertion's
+  `#<id>: <evidence>` line through `addendum` (`--addendum`, max 4096 bytes) or the brief.
+  `priorBlockingPaths` (`--prior-blocking`) is for the evaluator's re-grade only; a generator refuses
+  it. Never edit a contract while its generator runs: put changed clauses in the next round's
+  `addendum`. A result's `contractDrift` says the contract changed after the generator read it.
+  Pivot after repeated failure on the same point.
 - `sameModelGrade: true`: change evaluator backend/model or wait, then obtain an independent grade.
 - An abnormal completion is not automatically FAIL; follow [recovery.md](recovery.md).
 

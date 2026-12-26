@@ -947,8 +947,21 @@ skill's `references/loop-plan.md`) and the runner writes `ledger.jsonl`.
   `v`, `at`, `loop`, `unit`, `role`, `backend`, `model`, `sessionId`, `ok`, `costUsd`, and when
   present `verdictPath` / `critiquePath` / `outPath` / `generatorReportPath`, `addendum` +
   `addendumSha256` (presence + hash only), `contractPath` + `contractHash` (the
-  `contract sha256:` hash of its bytes after the run), the evaluator's `pass` / `score`, and
-  `sameModelGrade`.
+  `contract sha256:` hash of its bytes after the run), on a generator line `contractReadHash` (the
+  same hash of the contract text the generator was given, set when that text was non-empty), the
+  evaluator's `pass` / `score`, and `sameModelGrade`.
+- **Contract drift (`contractDrift`).** A contract edited while its generator ran is reported, never
+  acted on. A generator run with a `contractPath` re-reads the file when it ends; if it is readable and
+  its hash differs from what the generator read, the result carries `contractDrift: { stage:
+  "generator-end", contractPath, readHash, currentHash, hint }`. A loop evaluator compares the contract
+  it is given with the `contractReadHash` of the unit's newest generator line (only that line, and only
+  for the same resolved `contractPath`); a difference sets `contractDrift` with `stage: "grade"` and
+  adds one `- warning: contract drift …` line to the persisted verdict. The grade, `failReason`,
+  `blocking` and exit code are unchanged. `hint` is fixed text: run another generator round with the
+  changed clauses in `addendum` (`--addendum`), or restore the contract. Hashes and a path only, never
+  contract text; the field reaches MCP, `--json`, the CLI's human output (one warning line) and the
+  parent summary. Nothing is reported for a missing/empty/unreadable contract, a ledger line without
+  `contractReadHash`, or another contract path.
 - **Paths and metadata only.** Never verdict, contract, brief, report or holdout text, and never a
   holdout path. The paths are built with `containedJoin`.
 - **Best-effort, but never silent.** A write failure never throws and never changes the verdict,
