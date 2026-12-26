@@ -226,14 +226,21 @@ const VALID: Record<Phase, Phase[]> = {
 /** One `build.unitWorktrees` record. */
 export type UnitWorktreeRecord = { dir: string; branch: string; src: string };
 
-/** A state lock is held for one read + one write, so an older one was left by a crash. */
+/** A state lock is held for one read + one write, so one that stays longer was left by a crash. */
 const LOCK_STALE_MS = 10_000;
-const LOCK_WAIT_MS = 15_000;
 const LOCK_POLL_MS = 10;
+/** How many polls in a row must see the SAME lock before it is taken from an owner whose pid is alive
+ *  (a reused pid). Counted, not timed: while the Mac sleeps nobody polls, so a holder that was
+ *  suspended mid-write is not robbed on wake. */
+const LOCK_STALE_POLLS = LOCK_STALE_MS / LOCK_POLL_MS;
+const LOCK_MAX_POLLS = 3 * LOCK_STALE_POLLS;
 
-const lockOwnerDead = (token: string): boolean => {
+const lockPid = (token: string): number | undefined => {
   const pid = Number(token.split(" ")[0]);
-  if (!Number.isInteger(pid) || pid <= 0) return false; // half-written: only its age can condemn it
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined; // undefined = half-written
+};
+
+const pidDead = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return false;
@@ -242,17 +249,17 @@ const lockOwnerDead = (token: string): boolean => {
   }
 };
 
-/** Move a dead or stale lock aside. The rename is judged by what it actually moved: a live lock
- *  taken over in between is put back (exclusively), never discarded. */
-function reapStaleLock(lock: string): void {
-  let seen: string;
+const readLock = (lock: string): string | undefined => {
   try {
-    const age = Date.now() - fs.statSync(lock).mtimeMs;
-    seen = fs.readFileSync(lock, "utf8");
-    if (age < LOCK_STALE_MS && !lockOwnerDead(seen)) return;
+    return fs.readFileSync(lock, "utf8");
   } catch {
-    return; // released meanwhile
+    return undefined; // released meanwhile
   }
+};
+
+/** Move the abandoned lock `seen` aside. The rename is judged by what it actually moved: a live lock
+ *  taken over in between is put back (exclusively), never discarded. */
+function reapLock(lock: string, seen: string): void {
   const aside = `${lock}.${randomUUID()}`;
   try {
     fs.renameSync(lock, aside);
@@ -270,16 +277,24 @@ function withFileLock<T>(file: string, fn: () => T): T {
   const lock = `${file}.lock`;
   const token = `${process.pid} ${randomUUID()}`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
+  let last: string | undefined;
+  let same = 0;
+  for (let polls = 0; ; polls++) {
     try {
       fs.writeFileSync(lock, token, { flag: "wx" });
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    reapStaleLock(lock);
-    if (Date.now() > deadline) throw new Error(`could not lock ${file}: ${lock} is held by another Sparra process.`);
+    const seen = readLock(lock);
+    same = seen === last ? same + 1 : 0;
+    last = seen;
+    const pid = seen === undefined ? undefined : lockPid(seen);
+    if (seen !== undefined && ((pid !== undefined && pidDead(pid)) || same >= LOCK_STALE_POLLS)) {
+      reapLock(lock, seen);
+      same = 0;
+    }
+    if (polls > LOCK_MAX_POLLS) throw new Error(`could not lock ${file}: ${lock} is held by another Sparra process.`);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_POLL_MS);
   }
   try {
@@ -334,26 +349,37 @@ export class StateStore {
 
   async save(): Promise<void> {
     this.data.updatedAt = new Date().toISOString();
-    withFileLock(this.paths.state, () => {
-      const disk = readStateSync(this.paths.state);
+    const file = this.file();
+    withFileLock(file, () => {
+      const disk = readStateSync(file);
       if (disk) this.adoptRegistry(disk);
-      writeStateSync(this.paths.state, this.data);
+      writeStateSync(file, this.data);
     });
   }
 
   /** Register (`rec`) or drop (`null`) one unit worktree, changing nothing else in the file: another
    *  process's entries and build progress survive. */
   async setUnitWorktree(name: string, rec: UnitWorktreeRecord | null): Promise<void> {
-    withFileLock(this.paths.state, () => {
-      const next = readStateSync(this.paths.state) ?? this.data;
+    const file = this.file();
+    withFileLock(file, () => {
+      const next = readStateSync(file) ?? this.data;
       const registry = { ...(next.build.unitWorktrees ?? {}) };
       if (rec) registry[name] = rec;
       else delete registry[name];
       next.build.unitWorktrees = registry;
       next.updatedAt = new Date().toISOString();
-      writeStateSync(this.paths.state, next);
+      writeStateSync(file, next);
       this.adoptRegistry(next);
     });
+  }
+
+  /** `state.json`, or what it links to: the atomic rename must not replace a symlink. */
+  private file(): string {
+    try {
+      return fs.realpathSync(this.paths.state);
+    } catch {
+      return this.paths.state;
+    }
   }
 
   private adoptRegistry(from: SparraState): void {

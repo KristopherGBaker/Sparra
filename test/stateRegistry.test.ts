@@ -64,16 +64,36 @@ describe("unit-worktree registry shared by several stores", () => {
     expect(await names()).toEqual(["u1"]);
   });
 
-  it("a lock left by a dead process, or an old half-written one, is taken over; nothing is left behind", async () => {
-    const lock = `${paths.state}.lock`;
-    fs.writeFileSync(lock, "2147483646 crashed");
+  it("a dead process's lock is taken over at once; nothing is left behind", async () => {
+    fs.writeFileSync(`${paths.state}.lock`, "2147483646 crashed");
+    const t0 = Date.now();
     await (await load()).setUnitWorktree("a", rec("a"));
-    fs.writeFileSync(lock, "");
-    const old = new Date(Date.now() - 60_000);
-    fs.utimesSync(lock, old, old);
-    await (await load()).setUnitWorktree("b", rec("b"));
-    expect(await names()).toEqual(["a", "b"]);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(await names()).toEqual(["a"]);
     expect(leftovers()).toEqual([]);
+  });
+
+  it("a live owner's lock is not taken because its file is old, only after ~10 s of watching it", { timeout: 60_000 }, async () => {
+    const lock = `${paths.state}.lock`;
+    fs.writeFileSync(lock, `${process.pid} suspended`);
+    const old = new Date(Date.now() - 3_600_000); // the Mac slept for an hour mid-write
+    fs.utimesSync(lock, old, old);
+    const t0 = Date.now();
+    await (await load()).setUnitWorktree("b", rec("b"));
+    expect(Date.now() - t0).toBeGreaterThan(9_000);
+    expect(await names()).toEqual(["b"]);
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("a symlinked state.json stays a link and its target is updated", async () => {
+    const target = path.join(root, "elsewhere.json");
+    fs.renameSync(paths.state, target);
+    fs.symlinkSync(target, paths.state);
+    const s = await load();
+    await s.setUnitWorktree("a", rec("a"));
+    await s.save();
+    expect(fs.lstatSync(paths.state).isSymbolicLink()).toBe(true);
+    expect(Object.keys(JSON.parse(fs.readFileSync(target, "utf8")).build.unitWorktrees)).toEqual(["a"]);
   });
 
   it("real processes registering at the same moment lose nothing", { timeout: 60_000 }, async () => {
