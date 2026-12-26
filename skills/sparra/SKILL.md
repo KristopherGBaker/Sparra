@@ -113,12 +113,13 @@ an out-of-repo work dir.
 
 ## Configuring (`.sparra/config.yaml`)
 
-Seeded on `init`; edit and re-run (picked up live). For a guided, role-by-role setup of a
-project's config, use the **[sparra-setup](../sparra-setup/SKILL.md)** skill. **Trust gate:** a config that sets a
+Seeded on `init`; edit and re-run (picked up live). For a guided role-by-role setup, use the
+**[sparra-setup](../sparra-setup/SKILL.md)** skill. **Trust gate:** a config that sets a
 command-bearing field (`scriptHooks`, `build.verifyCommands`, `build.env`, `format.command`,
-`measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`) runs nothing —
+`measure.command`, `exercise.existingTestCommand`, `exercise.web.startCommand`,
+`exercise.ios.simulatorEnv`) runs nothing —
 every phase/`role run`/`eval`/MCP `run_role` refuses with `config not trusted` — until
-its hash is approved: `sparra trust` (dry run: fields, values, hash) then `sparra trust --yes`
+its hash is approved: `sparra trust` (dry run) then `sparra trust --yes`
 (`--revoke` removes it). `init` trusts only a config it writes; a cloned one needs review, and any
 edit to those values needs re-trust. `build.env` rejects security-relevant keys (`PATH`,
 `NODE_OPTIONS`, `LD_*`, `*_API_KEY`, proxies, …). Full per-knob reference

@@ -193,3 +193,50 @@ and **`SWIFTPM_CACHE_DIR`** — and the session env is the Codex CLI process's e
 
 So the clang fix removes the module-cache EPERM, but a Codex judge exercising SwiftPM under
 `workspace-write` still hits SwiftPM's nested sandbox — hence the recommendation above.
+
+## Simulator pool (parallel runs)
+
+Two runs of one app can never share a simulator: installing a build ends the running copy, so a
+generator, a grader and an end-to-end test on one "iPhone 17 Pro" kill each other's test hosts
+(Touchstone answers `device_busy`). List simulators you already have and each generator/evaluator
+role-run reserves one for its whole life:
+
+```yaml
+exercise:
+  ios:
+    simulators: ["iPhone 16e", "iPhone 17 Pro (pool 2)"]   # names or UDIDs; default [] = no pool
+    simulatorEnv: SIMULATOR                                  # the name variable (default)
+```
+
+- **Sizing:** a stock simulator takes about 10 GB of disk and several GB of RAM while booted, so
+  two or so is the practical pool on a 32 GB Mac. Make one with Xcode or
+  `xcrun simctl create "iPhone 17 Pro (pool 2)" "iPhone 17 Pro"` — Sparra never creates, clones,
+  boots, erases, shuts down or deletes a simulator; it only runs `xcrun simctl list devices available --json`.
+- **Unique names are required.** `xcodebuild -destination "platform=iOS Simulator,name=…"`
+  matches the device name only (a UDID needs the `id=` key — see `man xcodebuild`, Destinations),
+  and a common Makefile feeds one variable to both `-destination "…,name=$(SIMULATOR)"` and
+  `touchstone run --device "$(SIMULATOR)"`. So `SIMULATOR` is always the name, and a pool entry
+  whose simulator shares its name with another available one (this Mac has several runtimes with
+  the same device names) is refused, listing the UDIDs — rename one (`xcrun simctl rename <udid> <name>`).
+  Entries must match `[A-Za-z0-9 ._()-]` (no quotes, `$`, backticks, `;`, `,`, newlines).
+- **Hand-over:** the session, every runner-spawned gate (evidence gates, reruns, baselines, the
+  build loop's flakiness reruns) and the exercise tool get `SIMULATOR` (or your `simulatorEnv`) =
+  the name, `SIMULATOR_UDID` = the UDID, and `TOUCHSTONE_WAIT_DEVICE=10m` unless the environment
+  or `build.env` already sets it. The reservation wins over `build.env` for these keys. The
+  evaluator's iOS guidance and the generator's task name the simulator and say to use no other.
+- **Makefiles:** write `SIMULATOR ?= iPhone 16e` so the environment wins. A plain
+  `SIMULATOR = iPhone 16e` assignment ignores the environment and every run uses that one device.
+- **Waiting:** when every pool simulator is held, the run waits before any session (no spend, no
+  idle watchdog), logs who holds each one, takes the first freed, and after 30 minutes fails as an
+  environment problem naming the holders (`simulatorUnavailable` in the envelope; the build loop
+  gives the round back and stops resumably) — never as a failing grade.
+- **Reservations** live in a user-level dir (`$SPARRA_SIMULATOR_RESERVATIONS_DIR`, else
+  `$XDG_STATE_HOME`/`~/.local/state` `/sparra/simulators/`), one `<UDID>.json` per simulator, shared
+  by every repo, worktree and Sparra process on the Mac. A crashed owner's file is taken over (pid +
+  process start time, so a reused pid doesn't count); a symlink or another user's file is reported
+  as held by unknown and never deleted.
+- Not used for contract roles, reviewers, an `inspect` evaluator, or `platform: macos`. An empty
+  pool behaves exactly as before.
+- **Touchstone leases** (a follow-up) attach at the `ReservationHooks` seam in
+  `src/build/simulatorPool.ts`: `afterReserve` once the simulator is held, `beforeRelease` just
+  before the reservation is removed.

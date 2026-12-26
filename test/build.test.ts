@@ -26,6 +26,7 @@ import type { EvalOutput } from "../src/build/evaluate.ts";
 import type { CommandExecutor, ExecOutcome } from "../src/build/exec.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 import type { LimitHit } from "../src/sdk/backend.ts";
+import { reserveRunSimulator, type SimulatorPoolDeps } from "../src/build/simulatorPool.ts";
 
 function makeVerdict(pass: boolean, scores: Partial<Verdict["scores"]> = {}): Verdict {
   return {
@@ -4013,6 +4014,119 @@ describe("cmdBuild — rr-evidence: an inspect FAIL with 15/16 un-run is a GRADE
     };
     await cmdBuild(ctx, { workspaceOverride: dir }, deps);
     expect(ctx.store.data.build.items["item-001"]!.status).not.toBe("passed");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ── sp-pool: the build loop takes one simulator reservation per generateItem/evaluateItem call ──
+describe("build loop — simulator pool (sp-pool A18)", () => {
+  const U = "CCCCCCCC-0000-4000-8000-000000000003";
+  const LIST = JSON.stringify({ devices: { "iOS-26": [{ name: "iPhone 16e", udid: U, isAvailable: true }] } });
+  const one: WorkItem[] = [{ id: "item-001", title: "only", summary: "", dependsOn: [], rationale: "" }];
+  const contract = async () => ({ text: "## Item\nx\n## I will verify by\n- `npm test` → exit 0\n## Assertions\n1. works", agreed: true, tracesUsed: 0 });
+
+  function poolDeps(simDir: string, lister: string[][]): SimulatorPoolDeps {
+    return { dir: simDir, listDevices: (a) => (lister.push([...a]), { code: 0, stdout: LIST }), log: () => {} };
+  }
+  const reserveWith = (deps: SimulatorPoolDeps): BuildDeps["reserveSimulator"] => (config, opts) => reserveRunSimulator(config, { ...opts, deps });
+
+  it("each call gets the reserved env and releases it; the evaluator's reservation covers the pass reruns", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1, verifyCommands: ["npm test"] });
+    ctx.config.exercise.ios.simulators = ["iPhone 16e"];
+    const simDir = path.join(dir, "sims");
+    const file = path.join(simDir, `${U}.json`);
+    const listed: string[][] = [];
+    const seen: Array<{ who: string; sim?: string; udid?: string; held: boolean; wait?: string }> = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      negotiateContract: contract,
+      decompose: async () => one,
+      reserveSimulator: reserveWith(poolDeps(simDir, listed)),
+      generateItem: async (a) => {
+        seen.push({ who: "gen", sim: a.ctx.config.build.env?.SIMULATOR, udid: a.simulator?.udid, held: fs.existsSync(file) });
+        return genOut();
+      },
+      evaluateItem: async (a) => {
+        seen.push({ who: "eval", sim: a.ctx.config.build.env?.SIMULATOR, udid: a.simulator?.udid, held: fs.existsSync(file) });
+        return evalOut(true);
+      },
+      execVerifyCommand: async (_ws, command, o) => {
+        seen.push({ who: "rerun", sim: o?.env?.SIMULATOR, udid: o?.env?.SIMULATOR_UDID, wait: o?.env?.TOUCHSTONE_WAIT_DEVICE, held: fs.existsSync(file) });
+        return { ran: true as const, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(seen.find((s) => s.who === "gen")).toMatchObject({ sim: "iPhone 16e", udid: U, held: true });
+    expect(seen.find((s) => s.who === "eval")).toMatchObject({ sim: "iPhone 16e", udid: U, held: true });
+    const reruns = seen.filter((s) => s.who === "rerun");
+    expect(reruns.length).toBeGreaterThan(0);
+    for (const r of reruns) expect(r).toMatchObject({ sim: "iPhone 16e", udid: U, held: true });
+    expect(fs.existsSync(file)).toBe(false);
+    expect(listed.length).toBe(2); // one reservation per call
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("an inspect evaluator / platform macos takes no reservation", async () => {
+    for (const tweak of [(c: SparraConfig) => (c.evaluator.mode = "inspect"), (c: SparraConfig) => (c.exercise.ios.platform = "macos")]) {
+      const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+      ctx.config.exercise.ios.simulators = ["iPhone 16e"];
+      tweak(ctx.config);
+      const listed: string[][] = [];
+      let evalSim: unknown = "unset";
+      let evalEnv: Record<string, string> | undefined;
+      const simDir = path.join(dir, "sims");
+      await cmdBuild(ctx, { workspaceOverride: dir }, {
+        ...baseDeps(),
+        decompose: async () => one,
+        reserveSimulator: reserveWith(poolDeps(simDir, listed)),
+        // Stubbed: the default generateItem would start a real session.
+        generateItem: async () => genOut(),
+        evaluateItem: async (a) => ((evalSim = a.simulator), (evalEnv = a.ctx.config.build.env), evalOut(true)),
+      });
+      expect(evalSim).toBeUndefined();
+      expect(Object.keys(evalEnv ?? {}).filter((k) => k.startsWith("SIMULATOR") || k === "TOUCHSTONE_WAIT_DEVICE")).toEqual([]);
+      // The generator's reservation (inspect case) was released: no record is left behind.
+      expect(fs.existsSync(simDir) ? fs.readdirSync(simDir).filter((n) => n.endsWith(".json")) : []).toEqual([]);
+      if (ctx.config.exercise.ios.platform === "macos") {
+        expect(listed).toHaveLength(0);
+        expect(fs.existsSync(simDir)).toBe(false); // reservation dir untouched
+      } else expect(listed).toHaveLength(1); // the generator still reserves; the inspect judge does not
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("expiry: no verdict, no failed round, the round is given back and the run stops resumably; the warn names the holder", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 3 });
+    ctx.config.exercise.ios.simulators = ["iPhone 16e"];
+    const simDir = path.join(dir, "sims");
+    fs.mkdirSync(simDir, { recursive: true });
+    fs.writeFileSync(path.join(simDir, `${U}.json`), JSON.stringify({ v: 1, udid: U, name: "iPhone 16e", pid: process.pid, host: os.hostname(), token: "x", role: "evaluator", createdAt: "t" }));
+    const t = { now: 0 };
+    const sim = { ...poolDeps(simDir, []), now: () => t.now, sleep: async (ms: number) => void (t.now += ms), maxWaitMs: 4_000 };
+    const warns: string[] = [];
+    const prevLog = process.env.SPARRA_LOG_IN_TESTS;
+    process.env.SPARRA_LOG_IN_TESTS = "1";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => (warns.push(String(chunk)), true)) as never);
+    let generated = 0;
+    try {
+      await cmdBuild(ctx, { workspaceOverride: dir }, {
+        ...baseDeps(),
+        decompose: async () => one,
+        reserveSimulator: reserveWith(sim),
+        generateItem: async () => (generated++, genOut()),
+      });
+    } finally {
+      spy.mockRestore();
+      if (prevLog === undefined) delete process.env.SPARRA_LOG_IN_TESTS;
+      else process.env.SPARRA_LOG_IN_TESTS = prevLog;
+    }
+    const st = ctx.store.data.build.items["item-001"]!;
+    expect(generated).toBe(0);
+    expect(st.round).toBe(0);
+    expect(st.status).not.toBe("failed");
+    expect(st.failedRounds ?? 0).toBe(0);
+    expect(fs.existsSync(ctx.paths.verdictFile("item-001", 1, ctx.store.data.build.runId))).toBe(false);
+    expect(warns.join("\n")).toMatch(new RegExp(`no pool simulator[\\s\\S]*pid ${process.pid}`));
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -31,6 +31,7 @@ import { idleTimeoutMs, type RoleConfig } from "../config.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import { createSandboxSessionEnv } from "./judgeScratch.ts";
+import { simulatorEnvKey, simulatorTaskBlock, type ReservedSimulator } from "./simulatorPool.ts";
 import { environmentNotesSection } from "../environment.ts";
 
 export interface Deviation {
@@ -98,6 +99,9 @@ export async function generateItem(args: {
   /** Injectable for tests; defaults to git `changedFiles`. Used only to confirm a turn-capped
    *  run LANDED work before the tightCap report re-ask fires. */
   changedFilesFn?: (root: string) => string[];
+  /** The pool simulator the build loop reserved for this call (`exercise.ios.simulators`); its
+   *  hand-over env already rides `ctx.config.build.env`. Named in the task. */
+  simulator?: ReservedSimulator;
 }): Promise<GenerateOutput> {
   const { ctx, item, contractText, workspaceDir } = args;
   const role = args.role ?? ctx.config.roles.generator;
@@ -112,7 +116,7 @@ export async function generateItem(args: {
   const map = await readText(ctx.paths.frozenMap);
   const memory = memorySection(args.priorLearnings ?? (await readMemory(ctx.paths)));
   const conventions = isApplePlatform(ctx) ? `\n${appleConventions(ctx.config.exercise.ios.platform, detectAppleProject(workspaceDir))}\n` : "";
-  const environment = await environmentNotesSection(ctx.paths);
+  const environment = (await environmentNotesSection(ctx.paths)) + simulatorTaskBlock(args.simulator, simulatorEnvKey(ctx.config));
 
   const task = `Implement work item ${item.id}: ${item.title}
 

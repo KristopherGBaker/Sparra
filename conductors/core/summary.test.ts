@@ -185,3 +185,17 @@ describe("toParentSummary — idleTimeout (rr-procs)", () => {
     expect(toParentSummary(none)).not.toHaveProperty("idleTimeout");
   });
 });
+
+describe("sp-pool — simulator fields are parent-safe metadata", () => {
+  it("simulator and simulatorUnavailable are allowlisted, not holdout-bearing, and carried", () => {
+    expect(PARENT_SAFE_FIELDS).toContain("simulator");
+    expect(PARENT_SAFE_FIELDS).toContain("simulatorUnavailable");
+    expect(HOLDOUT_BEARING_FIELDS as readonly string[]).not.toContain("simulator");
+    const p = {
+      roleKind: "evaluator", backend: "claude", model: "opus", sessionId: "", ok: false, errors: [],
+      simulator: { name: "iPhone 16e", udid: "U1", waitSeconds: 4 },
+      simulatorUnavailable: { waitedSeconds: 1800, holders: [{ name: "iPhone 16e", udid: "U1", pid: 42 }] },
+    } as unknown as RunRolePayload;
+    expect(toParentSummary(p)).toMatchObject({ simulator: p.simulator, simulatorUnavailable: p.simulatorUnavailable });
+  });
+});

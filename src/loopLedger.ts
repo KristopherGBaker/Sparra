@@ -64,6 +64,21 @@ export interface LoopLedgerRecord {
   sameModelGrade?: boolean;
   /** Evaluator only: the requested / effective evaluator mode and the `auto` reason (metadata). */
   evaluatorMode?: LoopEvaluatorMode;
+  /** The pool simulator the run held (`exercise.ios.simulators`): name, UDID, seconds waited. */
+  simulator?: LoopSimulator;
+  /** The wait for a pool simulator expired (an environment outcome): seconds waited + holders. */
+  simulatorUnavailable?: LoopSimulatorUnavailable;
+}
+
+export interface LoopSimulator {
+  name: string;
+  udid: string;
+  waitSeconds: number;
+}
+
+export interface LoopSimulatorUnavailable {
+  waitedSeconds: number;
+  holders: Array<{ name: string; udid: string; pid?: number; host?: string; role?: string; repo?: string; unknown?: string }>;
 }
 
 /** The evaluator-mode metadata a ledger line carries — mode names + the fixed `auto` reason line. */
@@ -132,6 +147,8 @@ export interface LoopRunOutcome {
   verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
   sameModelGrade?: boolean;
   evaluatorMode?: LoopEvaluatorMode;
+  simulator?: LoopSimulator;
+  simulatorUnavailable?: LoopSimulatorUnavailable;
 }
 
 export interface LoopLedgerDeps {
@@ -180,6 +197,24 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
   const m = res.evaluatorMode;
   if (m && typeof m.requested === "string" && typeof m.effective === "string") {
     rec.evaluatorMode = { requested: m.requested, effective: m.effective, ...(typeof m.reason === "string" ? { reason: m.reason } : {}) };
+  }
+  // Rebuilt from named keys too (metadata only: simulator names/UDIDs, pids, roles, repo roots).
+  const s = res.simulator;
+  if (s) rec.simulator = { name: s.name, udid: s.udid, waitSeconds: finite(s.waitSeconds) };
+  const u = res.simulatorUnavailable;
+  if (u) {
+    rec.simulatorUnavailable = {
+      waitedSeconds: finite(u.waitedSeconds),
+      holders: u.holders.map(({ name, udid, pid, host, role, repo, unknown }) => ({
+        name,
+        udid,
+        ...(pid !== undefined ? { pid } : {}),
+        ...(host !== undefined ? { host } : {}),
+        ...(role !== undefined ? { role } : {}),
+        ...(repo !== undefined ? { repo } : {}),
+        ...(unknown !== undefined ? { unknown } : {}),
+      })),
+    };
   }
   return rec;
 }

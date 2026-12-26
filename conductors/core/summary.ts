@@ -55,6 +55,9 @@ export const PARENT_SAFE_FIELDS = [
   "limitHit",
   "authFailure",
   "idleTimeout",
+  // Pool simulator metadata: name/UDID/wait, or the expired wait's holders (pids, roles, repo roots).
+  "simulator",
+  "simulatorUnavailable",
   "hitBudget",
   "budgetExceeded",
   "endReason",

@@ -1085,3 +1085,15 @@ evaluator to the same model family as the generator silently degrades the advers
   Claude. (See "Holdout wall — residuals" above.)
 - **Evaluator traces** contain the holdout by design (the evaluator may see it); they
   live in a `role-run-evaluator-*` trace dir. Read **verdicts**, not evaluator traces.
+
+## Simulator pool
+
+With `exercise.ios.simulators` set (see [ios.md](ios.md#simulator-pool-parallel-runs)), a
+`generator` or `evaluator` role-run (not `inspect`, not `platform: macos`) reserves one pool
+simulator after the pre-launch checks and before any worktree, baseline, evidence gate or session,
+and releases it after the run returns — one reservation for every attempt, fallback and re-ask.
+The run's session, gates, baselines and exercise tool get `SIMULATOR` (`simulatorEnv`),
+`SIMULATOR_UDID` and `TOUCHSTONE_WAIT_DEVICE`. The envelope carries `simulator: { name, udid,
+waitSeconds }`; a wait that expires returns `ok: false` with `simulatorUnavailable: { waitedSeconds,
+holders }`, no session, no spend and no verdict (an evaluator's `traceDir`/`resultText` are
+withheld). Both fields also reach the parent summary and the loop ledger.

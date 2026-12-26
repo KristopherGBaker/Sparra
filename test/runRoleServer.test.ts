@@ -56,6 +56,24 @@ function baseResult(over: Partial<RoleRunResult>): RoleRunResult {
   };
 }
 
+describe("buildRunRolePayload — sp-pool simulator fields", () => {
+  const base = { roleKind: "evaluator", backend: "claude", model: "opus", sessionId: "", ok: false, costUsd: 0, tokens: 0, errors: ["e"] } as const;
+  it("a held simulator rides both branches; an expired wait withholds the evaluator's trace and text", () => {
+    const sim = { name: "iPhone 16e", udid: "U1", waitSeconds: 2 };
+    const unavailable = { waitedSeconds: 1800, holders: [{ name: "iPhone 16e", udid: "U1", pid: 42 }] };
+    const noVerdict = buildRunRolePayload({ ...base, roleKind: "generator", ok: true, resultText: "r", traceDir: "/t", simulator: sim } as unknown as RoleRunResult, 70);
+    expect(noVerdict.simulator).toEqual(sim);
+    const gone = buildRunRolePayload({ ...base, resultText: "partial", traceDir: "/t", simulatorUnavailable: unavailable } as unknown as RoleRunResult, 70);
+    expect(gone.simulatorUnavailable).toEqual(unavailable);
+    expect(gone.traceDir).toBeUndefined();
+    expect(gone.resultText).toBe("");
+    const verdict = { verdict: "fail", weightedTotal: 10, blocking: [], assertions: [], unrunAssertionIds: [] };
+    const graded = buildRunRolePayload({ ...base, resultText: "", traceDir: "/t", verdict, verdictPath: "/v", simulator: sim } as unknown as RoleRunResult, 70);
+    expect(graded.simulator).toEqual(sim);
+    expect(graded).not.toHaveProperty("simulatorUnavailable");
+  });
+});
+
 describe("buildRunRolePayload — contract agreement is three-state", () => {
   const critique = (text: string) =>
     buildRunRolePayload(baseResult({ roleKind: "contract-evaluator", resultText: text }), 75);
@@ -128,7 +146,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       verifyLint: true, contractAgreement: true, idleTimeout: true,
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
       configPath: true, workspaceConfigPath: true, priorCritiqueHint: true, verifyAllowRefused: true,
-      scratchHome: true, guardedPathChanges: true,
+      scratchHome: true, guardedPathChanges: true, simulator: true, simulatorUnavailable: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -159,6 +177,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       verifyAllowRefused: [{ command: "cargo test", reason: "program not configured" }],
       scratchHome: { session: "isolated", gates: "isolated", backend: "codex" },
       guardedPathChanges: [{ path: "/home/u/.claude", change: "entries-changed", paths: ["/home/u/.claude/skills/x"] }],
+      simulator: { name: "iPhone 16e", udid: "U-16E", waitSeconds: 3 },
     });
     const directWorkerFields = [
       "ok", "roleKind", "backend", "model", "resultText", "outPath", "traceDir", "sessionId",
@@ -169,7 +188,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "reviewPath", "generatorReportPath", "selfAgreementStripped", "verifyLint",
       "reportMissing", "awaitingUser", "contractMarkerWarning", "resumeHint",
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
-      "scratchHome", "guardedPathChanges",
+      "scratchHome", "guardedPathChanges", "simulator",
     ] as const satisfies readonly (keyof RoleRunResult)[];
     const directEvaluatorFields = [
       "configPath", "workspaceConfigPath", "priorCritiqueHint", "verifyAllowRefused",
@@ -177,7 +196,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "tokens", "errors", "limitHit", "hitMaxTurns", "hitBudget", "fallbackFrom", "sameModelGrade",
       "remapCount", "degraded", "deniedInputs", "endReason",
       "authFailure", "sessionCostUsd", "sessionTokens", "budgetExceeded", "evidencePath", "gatesObserved", "evaluatorMode",
-      "reportPathSource", "awaitingUser", "resumeHint", "scratchHome", "guardedPathChanges",
+      "reportPathSource", "awaitingUser", "resumeHint", "scratchHome", "guardedPathChanges", "simulator",
     ] as const satisfies readonly (keyof RoleRunResult)[];
 
     const workerResult = { ...full, roleKind: "generator" as const, verdict: undefined };
@@ -205,6 +224,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "resultText", "noProgress", "emptyCompletion", "filesChanged", "unitWorktree", "verifyGateWarning",
       "contractAgreement", // → contractAgreed / contractStatus / caveats (contract-evaluator only)
       "idleTimeout", // carried as-is; an idle EVALUATOR drops resultText/traceDir (see the rr-procs test)
+      "simulatorUnavailable", // no-verdict branch only; an EVALUATOR then drops resultText/traceDir (sp-pool test above)
     ]);
     expect(Object.keys(resultFields).filter((key) => !accounted.has(key as keyof RoleRunResult))).toEqual([]);
   });

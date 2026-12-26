@@ -13,7 +13,7 @@ The **only** edge that advances toward building is the human-run `freeze`. Nothi
 **Approving a repo's config — `sparra trust [--yes|--revoke]`** (`src/phases/trust.ts`). A
 `.sparra/config.yaml` that sets a command-bearing field (`scriptHooks`, `build.verifyCommands`,
 `build.env`, `format.command`, `measure.command`, `exercise.existingTestCommand`,
-`exercise.web.startCommand`) is refused by every phase, `role run`, `eval`, `measure` and
+`exercise.web.startCommand`, `exercise.ios.simulatorEnv`) is refused by every phase, `role run`, `eval`, `measure` and
 the MCP tools until its sha256 is in your user trust store. `sparra trust` alone is a dry run: it
 prints those fields with their values, the hash, and the trust status, and writes nothing. `--yes`
 records the hash, `--revoke` removes it; any edit to a command-bearing value needs re-trust.

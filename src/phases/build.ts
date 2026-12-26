@@ -4,6 +4,7 @@ import type { Ctx } from "../context.ts";
 import { newRunId } from "../context.ts";
 import type { ItemState, RunCapKnob, RunStop } from "../state.ts";
 import { banner, color, detail, info, ok, step, warn } from "../util/log.ts";
+import { reserveRunSimulator, SimulatorPoolError, type RunSimulator } from "../build/simulatorPool.ts";
 import { appendText, exists, readText } from "../util/io.ts";
 import { prepareWorkspace, changedFiles, pullUpstream } from "../util/git.ts";
 import { provisionWorkspaceDeps, prewarmSwiftPackages } from "../util/provision.ts";
@@ -131,6 +132,9 @@ export interface BuildDeps {
   /** Epoch-ms clock — the ONLY time source for the wall-clock caps' elapsed accounting (injected in
    *  tests so they never sleep). The provider-limit windows keep their own `Date.now()`. */
   now: () => number;
+  /** One simulator-pool reservation per generator/evaluator call (`exercise.ios.simulators`);
+   *  `undefined` when the pool does not apply (src/build/simulatorPool.ts). */
+  reserveSimulator: typeof reserveRunSimulator;
 }
 
 /** Flakiness rerun gate: how many times a PASSING round's contract verify commands are re-run
@@ -164,6 +168,7 @@ const defaultDeps: BuildDeps = {
   pruneSnapshotRefs,
   writeRunStopReport,
   now: Date.now,
+  reserveSimulator: reserveRunSimulator,
 };
 
 /** Provider account a role runs against — the granularity a rate/usage limit applies to.
@@ -224,16 +229,43 @@ type BuildOpts = { fresh?: boolean; only?: string; workspaceOverride?: string; q
 export async function cmdBuild(ctx: Ctx, opts: BuildOpts = {}, depOverrides: Partial<BuildDeps> = {}): Promise<BuildResult> {
   ctx.store.data.build.activeBuild = { pid: process.pid, startedAt: new Date().toISOString() };
   await ctx.store.save();
+  const simReleases = new Set<() => unknown>(); // every pool reservation still held when the run ends or throws
   try {
-    return await runBuild(ctx, opts, depOverrides);
+    return await runBuild(ctx, opts, depOverrides, simReleases);
   } finally {
+    for (const release of simReleases) release();
     delete ctx.store.data.build.activeBuild;
     await ctx.store.save();
   }
 }
 
-async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDeps>): Promise<BuildResult> {
+async function runBuild(
+  ctx: Ctx,
+  opts: BuildOpts,
+  depOverrides: Partial<BuildDeps>,
+  simReleases: Set<() => unknown> = new Set()
+): Promise<BuildResult> {
   const d: BuildDeps = { ...defaultDeps, ...depOverrides };
+  // Simulator pool: one reservation per generateItem/evaluateItem call, taken before the call (so a
+  // wait spends nothing and arms no idle watchdog). Any pool error (an expired wait, a bad entry,
+  // a failed simctl listing) is an ENVIRONMENT stop: the caller gives the round back and stops
+  // resumably, like the idle stop.
+  const reserveFor = async (roleKind: "generator" | "evaluator", itemId: string): Promise<RunSimulator | undefined | "unavailable"> => {
+    try {
+      const sim = await d.reserveSimulator(ctx.config, { roleKind, evaluatorMode: ctx.config.evaluator?.mode, repo: ctx.root });
+      if (sim) simReleases.add(sim.release);
+      return sim;
+    } catch (e) {
+      if (!(e instanceof SimulatorPoolError)) throw e;
+      warn(
+        `the ${roleKind} for ${itemId} got no pool simulator — ${e.message}. An environment stop, not graded and not ` +
+          "counted as a failed round. Re-run `sparra build` to resume."
+      );
+      return "unavailable";
+    }
+  };
+  const simCtx = (sim: RunSimulator | undefined): Ctx => (sim ? { ...ctx, config: sim.config } : ctx);
+  const simArg = (sim: RunSimulator | undefined) => (sim ? { simulator: { name: sim.report.name, udid: sim.report.udid } } : {});
   // Active wall-clock accounting starts at process entry — the idle gap since a prior process is
   // never counted. `foldElapsed` (below) folds each segment into the run + the active item.
   let segStart = d.now();
@@ -1301,7 +1333,9 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       }
     }
 
+    let evalSim: RunSimulator | undefined; // held from the evaluator call through a pass's rerun gate
     while (st.round < ctx.config.build.maxRoundsPerItem) {
+      evalSim?.release();
       if (await checkCaps("pre-round")) break;
       st.round += 1;
       // Attempt-ledger bookkeeping for THIS round: `kind` describes the generation about to run
@@ -1373,8 +1407,17 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         if (rr.reset) detail(`${item.id}: workspace reset to the item-start state for the fresh restart.`);
         else detail(`${item.id}: fresh restart without a workspace reset (${rr.reason}).`);
       }
+      const genSim = await reserveFor("generator", item.id);
+      if (genSim === "unavailable") {
+        st.round = Math.max(0, st.round - 1);
+        fresh = false;
+        await ctx.store.save();
+        stopRun = true;
+        break;
+      }
       const gen = await d.generateItem({
-        ctx,
+        ...simArg(genSim),
+        ctx: simCtx(genSim),
         item,
         contractText: contract.text,
         workspaceDir,
@@ -1387,7 +1430,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         priorLearnings,
         role: genPick.role,
         maxBudgetUsd: remainingBudget(cap, st.costUsd ?? 0),
-      });
+      }).finally(() => genSim?.release());
       const genCost = costUsdOrZero(gen.costUsd);
       totalCost += genCost;
       st.costUsd = (st.costUsd ?? 0) + genCost;
@@ -1479,8 +1522,17 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       // U3: thread any prior-round RETIRED-HOLDOUT records from the durable verdict channel into this
       // round's evaluator (no-whipsaw). Read from disk here so the threading is resume-safe.
       const priorRetirements = await readPriorRetirements(ctx, item.id, st.round, runId);
+      const evSim = await reserveFor("evaluator", item.id);
+      if (evSim === "unavailable") {
+        st.round = Math.max(0, st.round - 1);
+        await ctx.store.save();
+        stopRun = true;
+        break;
+      }
+      evalSim = evSim;
       const ev = await d.evaluateItem({
-        ctx,
+        ...simArg(evSim),
+        ctx: simCtx(evSim),
         item,
         contractText: contract.text,
         workspaceDir,
@@ -1492,7 +1544,12 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
         role: evalPick.role,
         maxBudgetUsd: remainingBudget(cap, st.costUsd ?? 0),
         priorRetirements,
+      }).catch((e: unknown) => {
+        evSim?.release();
+        throw e;
       });
+      // Only a pass keeps the simulator: its rerun gate below runs under the same reservation.
+      if (ev.verdict?.verdict !== "pass") evSim?.release();
       const evCost = costUsdOrZero(ev.costUsd);
       totalCost += evCost;
       st.costUsd = (st.costUsd ?? 0) + evCost;
@@ -1619,7 +1676,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
             FLAKINESS_RERUNS,
             d.execVerifyCommand,
             ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist
-            mergedBuildEnv(ctx.config),
+            mergedBuildEnv(simCtx(evSim).config), // the evaluator's reservation covers its reruns
             // Opt-in concurrent-load pass — surfaces a suite that only times out under machine
             // load. No-op unless build.flakinessLoadRerun is on (default off keeps CI unaffected).
             { enabled: ctx.config.build.flakinessLoadRerun, spawnLoad: d.spawnLoad },
@@ -1627,6 +1684,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
             verifyTimeoutMs(ctx.config.build)
           )
         ).filter((r) => r.status !== "ok");
+        evSim?.release();
         if (await checkCaps("rerun-gate")) break; // the reruns' wall time counts
         if (rerunBad.length) {
           const holdout = await readHoldout(ctx);
@@ -1689,8 +1747,16 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
             );
           } else {
             info(`${item.id}: second-opinion re-grade with ${second.model} (round ${st.round})…`);
+            const ev2Sim = await reserveFor("evaluator", item.id);
+            if (ev2Sim === "unavailable") {
+              st.round = Math.max(0, st.round - 1);
+              await ctx.store.save();
+              stopRun = true;
+              break;
+            }
             const ev2 = await d.evaluateItem({
-              ctx,
+              ...simArg(ev2Sim),
+              ctx: simCtx(ev2Sim),
               item,
               contractText: contract.text,
               workspaceDir,
@@ -1702,7 +1768,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
               role: second,
               maxBudgetUsd: remainingBudget(cap, st.costUsd ?? 0),
               priorRetirements,
-            });
+            }).finally(() => ev2Sim?.release());
             const ev2Cost = costUsdOrZero(ev2.costUsd);
             totalCost += ev2Cost;
             st.costUsd = (st.costUsd ?? 0) + ev2Cost;
@@ -1964,6 +2030,7 @@ async function runBuild(ctx: Ctx, opts: BuildOpts, depOverrides: Partial<BuildDe
       }
       void dev;
     }
+    evalSim?.release();
     if (stopRun || pausedRun) break; // provider limit OR interactive checkpoint — resumable
 
     // (Q7c) The item just completed (terminal either way): one memory note when any evaluated

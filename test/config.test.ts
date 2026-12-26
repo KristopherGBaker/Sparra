@@ -417,3 +417,16 @@ describe("rr-home: evaluator.scratchHome / evaluator.guardPaths are not command-
     expect(configFromParsed(withKnobs, "/c.yaml").evaluator).toMatchObject({ scratchHome: true, guardPaths: ["~/.claude/skills", "/tmp/x"] });
   });
 });
+
+describe("sp-pool — exercise.ios.simulators / simulatorEnv", () => {
+  it("defaults to an empty pool + SIMULATOR; rejects a shell-bearing entry and a denylisted name variable", () => {
+    expect(defaultConfig().exercise.ios).toMatchObject({ simulators: [], simulatorEnv: "SIMULATOR" });
+    expect(() => configFromParsed({ exercise: { ios: { simulators: ["iPhone 17 Pro; rm -rf ~"] } } }, "/c.yaml")).toThrow(/exercise\.ios\.simulators\[0\]/);
+    expect(() => configFromParsed({ exercise: { ios: { simulatorEnv: "PATH" } } }, "/c.yaml")).toThrow(/exercise\.ios\.simulatorEnv PATH is a security-relevant variable/);
+    expect(configFromParsed({ exercise: { ios: { simulators: ["iPad Pro 13-inch (M4)"], simulatorEnv: "MY_SIM" } } }, "/c.yaml").exercise.ios).toMatchObject({
+      simulators: ["iPad Pro 13-inch (M4)"],
+      simulatorEnv: "MY_SIM",
+      cli: "xcodebuildmcp",
+    });
+  });
+});

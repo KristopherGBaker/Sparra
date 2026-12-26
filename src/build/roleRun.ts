@@ -9,6 +9,7 @@ import { authRemediationHint, boundIdleTimeout, PERMISSION_DENIED_INPUT_LEN, typ
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
+import { reserveRunSimulator, SimulatorPoolError, simulatorEnvKey, simulatorTaskBlock, type ReservedSimulator, type SimulatorPoolDeps, type SimulatorReport, type SimulatorUnavailable } from "./simulatorPool.ts";
 import { buildReadDirs } from "./readscope.ts";
 import { gateSandbox, isIsolatedWorkspace } from "./sandbox.ts";
 import {
@@ -662,8 +663,12 @@ export interface RoleRunRequest {
   buildExerciserFn?: (
     config: Ctx["config"],
     workspace: string,
-    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined }
+    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined; simulator?: ReservedSimulator }
   ) => Exerciser;
+  /** Simulator-pool seams (`exercise.ios.simulators`; tests inject the listing, clock, liveness, dir). */
+  simulatorPoolDeps?: SimulatorPoolDeps;
+  /** INTERNAL — set by `runRole` to the pool simulator this run holds; never set by a caller. */
+  simulator?: ReservedSimulator;
   traceDir?: string;
   traceSeq?: number;
   /** The `/sparra-loop` loop and unit this role-run belongs to. When set, both ids must pass
@@ -811,6 +816,10 @@ export interface RoleRunResult {
    *  A read-only role was already retried once; a writer never is. Strings are bounded, and
    *  holdout-redacted for a judge. */
   idleTimeout?: IdleTimeout;
+  /** The pool simulator this run held (`exercise.ios.simulators`) and how long it waited for it. */
+  simulator?: SimulatorReport;
+  /** The wait for a pool simulator expired: an ENVIRONMENT outcome (no session, no verdict). */
+  simulatorUnavailable?: SimulatorUnavailable;
   /**
    * Set when the guard REFUSED one or more of the role's read attempts (`Read`/`Glob`/`Grep`), so
    * the artifact it produced was built without an input it went looking for. A denied role does not
@@ -1494,7 +1503,8 @@ async function runBaselineCommand(req: RoleRunRequest, sourceDir: string): Promi
   const { config } = req.ctx;
   const compute = (env?: Record<string, string>) =>
     computeVerifiedBaseline(req.ctx, sourceDir, req.baselineCommand!, req.evalBaseRef!, req.baselineCommandDeps ?? defaultVerifiedBaselineDeps, env);
-  if (!resolveScratchHome(config, req.scratchHome)) return compute();
+  // A reserved simulator's hand-over rides `build.env`, which this runner does not read on its own.
+  if (!resolveScratchHome(config, req.scratchHome)) return compute(req.simulator ? mergedBuildEnv(config) : undefined);
   const scratch = createScratch(os.tmpdir(), { keep: !!config.scratch?.keep, extraSubdirs: SCRATCH_HOME_SUBDIRS });
   try {
     return await compute(scratchHomeGateEnv(config, scratch, { platform: req.scratchHomePlatform }));
@@ -1976,7 +1986,25 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   const reported = await defaultReportPathFromLoop(req, loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
   // context whose config differs from the loaded one in that one field only.
-  const mechanismRun = withExerciseMechanism({ ...reported.req, extraInputsRead: inputs.extraInputs });
+  const mechanismReq = withExerciseMechanism({ ...reported.req, extraInputsRead: inputs.extraInputs });
+  // Simulator pool: one reservation for the whole run (gates, baselines, exercise tool, session,
+  // fallbacks, re-asks), taken before any route; the run uses a config copy carrying the hand-over.
+  let sim: Awaited<ReturnType<typeof reserveRunSimulator>> = undefined;
+  let unavailable: RoleRunResult | undefined;
+  try {
+    sim = await reserveRunSimulator(mechanismReq.ctx.config, {
+      roleKind: mechanismReq.roleKind,
+      evaluatorMode: mechanismReq.evaluatorMode ?? mechanismReq.ctx.config.evaluator?.mode,
+      repo: mechanismReq.ctx.root,
+      ...(mechanismReq.simulatorPoolDeps ? { deps: mechanismReq.simulatorPoolDeps } : {}),
+    });
+  } catch (e) {
+    if (!(e instanceof SimulatorPoolError && e.unavailable)) throw e;
+    unavailable = simulatorUnavailableResult(mechanismReq, e);
+  }
+  const mechanismRun = sim
+    ? { ...mechanismReq, ctx: { ...mechanismReq.ctx, config: sim.config }, simulator: { name: sim.report.name, udid: sim.report.udid } }
+    : mechanismReq;
   // guardPaths: the before-snapshot is taken HERE, ahead of every route, so a temp worktree, a
   // baseline run and the evidence gates all fall inside the watch; `runRoleInPlace` finishes it.
   const guarded =
@@ -1986,12 +2014,21 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   // A `unitWorktree` request (writer-only) routes through the PERSISTENT per-unit worktree wrapper —
   // checked first (even an empty string routes here, so its name-validation fires) and mutually
   // exclusive with the judge-only `useWorktree` snapshot.
-  const res =
-    run.unitWorktree !== undefined
-      ? await runRoleInUnitWorktree(run)
-      : run.useWorktree
-        ? await runRoleInTempWorktree(run)
-        : await runRoleInPlace(run);
+  let res: RoleRunResult;
+  if (unavailable) res = unavailable;
+  else {
+    try {
+      res =
+        run.unitWorktree !== undefined
+          ? await runRoleInUnitWorktree(run)
+          : run.useWorktree
+            ? await runRoleInTempWorktree(run)
+            : await runRoleInPlace(run);
+    } finally {
+      sim?.release(); // after the route returned: its gate and CLI process groups have ended
+    }
+    if (sim) res.simulator = sim.report;
+  }
   if (reported.source) res.reportPathSource = reported.source;
   res.configPath = provenance.configPath;
   if (provenance.workspaceConfigPath) res.workspaceConfigPath = provenance.workspaceConfigPath;
@@ -2011,6 +2048,27 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
     }
   }
   return res;
+}
+
+/**
+ * The envelope for a run whose wait for a pool simulator expired: an ENVIRONMENT outcome. No route
+ * ran — no session, no gate, no spend, no verdict — and `simulatorUnavailable` names the holders.
+ */
+function simulatorUnavailableResult(req: RoleRunRequest, e: SimulatorPoolError): RoleRunResult {
+  const role = req.ctx.config.roles[SPECS[req.roleKind].configKey] as RoleConfig;
+  return {
+    ok: false,
+    roleKind: req.roleKind,
+    backend: req.backend ?? role.backend ?? "claude",
+    model: String(req.model ?? role.model),
+    resultText: "",
+    traceDir: req.traceDir ?? defaultRoleRunTraceDir(req.ctx, req.roleKind),
+    sessionId: "",
+    costUsd: 0,
+    tokens: 0,
+    errors: [`role-run-${req.roleKind}: ${e.message}`],
+    simulatorUnavailable: e.unavailable,
+  };
 }
 
 /**
@@ -2354,8 +2412,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   const makeExerciser = req.buildExerciserFn ?? buildExerciser;
   const exerciser = !evaluator
     ? undefined
-    : homeOn
-      ? makeExerciser(ctx.config, workspace, { envFn: () => gateEnv })
+    : homeOn || req.simulator
+      ? makeExerciser(ctx.config, workspace, { ...(homeOn ? { envFn: () => gateEnv } : {}), ...(req.simulator ? { simulator: req.simulator } : {}) })
       : makeExerciser(ctx.config, workspace);
   // U-2: pass onLinkedWorktree as the boundary signal so the SELF-VERIFY guidance in the
   // generator's system prompt is enabled deterministically on a worktree boundary — same
@@ -2475,7 +2533,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   };
   if (req.harnessEvidence && evaluator && !inspectRun) evidence = await computeEvidence();
   const contractBlock = contract.trim() ? `\nAGREED CONTRACT (satisfy/grade against THIS):\n---\n${contract.trim()}\n---\n` : "";
-  const environment = roleKind === "generator" ? await environmentNotesSection(ctx.paths) : "";
+  const environment =
+    roleKind === "generator" ? (await environmentNotesSection(ctx.paths)) + simulatorTaskBlock(req.simulator, simulatorEnvKey(ctx.config)) : "";
   // Extra inputs (any role): runner-read, labelled, fenced reference data ahead of the contract. Read
   // and checked by `runRole`; re-read here only for a caller that reached this path another way.
   const extraBlock = renderExtraInputs(req.extraInputsRead ?? readExtraInputs(ctx, roleKind, req.extraInputs, req.holdoutPath));
@@ -2748,7 +2807,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     if (showEvidence && failingGateBase && failingGateBlock === undefined) {
       failingGateBlock = await failingGateBaselineBlock(
         ctx, evidence!.bundle, failingGateBase.sourceDir, failingGateBase.evalBaseRef,
-        req.baselineCommandDeps ?? defaultVerifiedBaselineDeps, gateEnvNow()
+        req.baselineCommandDeps ?? defaultVerifiedBaselineDeps, gateEnvNow() ?? (req.simulator ? mergedBuildEnv(ctx.config) : undefined)
       );
     }
     const attemptEvidence = showEvidence ? `\n${evidence!.block}${failingGateBlock ?? ""}` : "";

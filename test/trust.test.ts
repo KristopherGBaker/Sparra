@@ -170,6 +170,7 @@ describe("A1 — an untrusted command-bearing config is refused before any confi
       "measure.command": "measure:\n  command: 'npm run qa'\n",
       "exercise.existingTestCommand": "exercise:\n  existingTestCommand: 'npm test'\n",
       "exercise.web.startCommand": "exercise:\n  web:\n    startCommand: 'npm start'\n",
+      "exercise.ios.simulatorEnv": "exercise:\n  ios:\n    simulatorEnv: MY_SIM\n",
     };
     expect(Object.keys(samples).sort()).toEqual([...COMMAND_BEARING_FIELDS].sort());
     for (const [field, yaml] of Object.entries(samples)) {

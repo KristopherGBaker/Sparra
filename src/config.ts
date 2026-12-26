@@ -4,6 +4,7 @@ import { readText, writeText, exists } from "./util/io.ts";
 import type { Paths } from "./paths.ts";
 import { warn } from "./util/log.ts";
 import { deniedBuildEnvKeyReason } from "./build/env.ts";
+import { DEFAULT_SIMULATOR_ENV, SIMULATOR_UDID_ENV, simulatorEntryProblem, TOUCHSTONE_WAIT_DEVICE_ENV } from "./build/simulatorPool.ts";
 import { deriveVerifyCommands, detectIosCli, type DerivedVerifyCommand } from "./detect.ts";
 
 /** Model alias accepted by the SDK ('opus' | 'sonnet' | 'haiku' | 'fable') or a full model id. */
@@ -489,9 +490,14 @@ export interface SparraConfig {
      *             simulator — build & run the .app on the host; UI is observed/driven via an
      *             XCUITest target run with `macos test` + xcresult screenshots, plus
      *             screencapture). Default "ios".
+     *   simulators  the simulator POOL (names or UDIDs, default []): each generator/evaluator run
+     *             reserves one for its whole life so parallel runs never share a device
+     *             (src/build/simulatorPool.ts). Empty → no pool, behavior unchanged.
+     *   simulatorEnv the variable the reserved simulator's NAME is handed over in (default
+     *             "SIMULATOR"; the UDID always goes in SIMULATOR_UDID). Command-bearing (trust).
      * iOS (Simulator) guidance always carries the visual-verification recipe (src/sdk/exercise.ts).
      */
-    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos" };
+    ios: { cli: string; scheme: string; simulator: string; platform: "ios" | "macos"; simulators?: string[]; simulatorEnv?: string };
   };
 
   deviation: {
@@ -726,7 +732,8 @@ export function defaultConfig(): SparraConfig {
       existingTestCommand: "",
       customRecipe: "",
       web: { startCommand: "", baseUrl: "http://localhost:3000" },
-      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios" }, // simulator: "" → auto-discover; platform: "macos" for a Mac app
+      // simulator: "" → auto-discover; platform: "macos" for a Mac app; simulators: [] → no pool
+      ios: { cli: "xcodebuildmcp", scheme: "", simulator: "", platform: "ios", simulators: [], simulatorEnv: DEFAULT_SIMULATOR_ENV },
     },
     deviation: { strictness: "moderate" },
     review: { enabled: false, blockOn: "high" },
@@ -799,7 +806,42 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateEvaluatorHomeKnobs(current, configPath);
   validateVerifyTimeoutKnob(current, configPath);
   validateIdleTimeoutKnob(current, configPath);
+  validateSimulatorPoolKnobs(current, configPath);
   return deepMerge(def, current);
+}
+
+/**
+ * `exercise.ios.simulators` / `exercise.ios.simulatorEnv`, checked on the raw value. Pool entries
+ * reach a Makefile's shell, so each must match the conservative entry charset (no quotes, `$`,
+ * backticks, `;`, `,` or newlines). The name variable must be a plain identifier that `build.env`
+ * could set (the one denylist, `deniedBuildEnvKeyReason`) and not one of the two fixed hand-over keys.
+ */
+function validateSimulatorPoolKnobs(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.exercise) || !isMap(parsed.exercise.ios)) return;
+  const ios = parsed.exercise.ios;
+  if ("simulators" in ios) {
+    const v = ios.simulators;
+    if (!Array.isArray(v)) {
+      throw new Error(`${configPath}: exercise.ios.simulators must be a list of simulator names or UDIDs, got ${JSON.stringify(v ?? null)}`);
+    }
+    v.forEach((entry, i) => {
+      const problem = simulatorEntryProblem(entry);
+      if (problem) throw new Error(`${configPath}: exercise.ios.simulators[${i}] ${JSON.stringify(entry)} ${problem}`);
+    });
+  }
+  if ("simulatorEnv" in ios) {
+    const key = ios.simulatorEnv;
+    if (typeof key !== "string" || key === "") {
+      throw new Error(`${configPath}: exercise.ios.simulatorEnv must be a non-empty environment variable name, got ${JSON.stringify(key ?? null)}`);
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new Error(`${configPath}: exercise.ios.simulatorEnv ${JSON.stringify(key)} must be a plain identifier (letters, digits, '_')`);
+    }
+    const denied = deniedBuildEnvKeyReason(key);
+    if (denied) throw new Error(`${configPath}: exercise.ios.simulatorEnv ${key} ${denied} — it cannot carry the simulator name`);
+    const fixed = [SIMULATOR_UDID_ENV, TOUCHSTONE_WAIT_DEVICE_ENV].find((k) => k === key.toUpperCase());
+    if (fixed) throw new Error(`${configPath}: exercise.ios.simulatorEnv must not be ${fixed} — Sparra sets that variable itself`);
+  }
 }
 
 /** `build.idleTimeoutMinutes`, when written, must be a non-negative integer (0 disables). */

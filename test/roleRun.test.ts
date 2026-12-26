@@ -35,6 +35,7 @@ import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
+import type { SimulatorPoolDeps } from "../src/build/simulatorPool.ts";
 
 const HOLDOUT_LINE = "The export must produce a byte-identical copy of the original file.";
 
@@ -6806,4 +6807,207 @@ describe("rr-evidence — runRole", () => {
     expect(line).toContain('rejected verify lines: "- run the whole suite"');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+// ── sp-pool: one simulator reservation per generator/evaluator role-run ──
+describe("runRole — simulator pool (sp-pool)", () => {
+  const U = "CCCCCCCC-0000-4000-8000-000000000003";
+  const LIST = JSON.stringify({ devices: { "iOS-26": [{ name: "iPhone 16e", udid: U, isAvailable: true }] } });
+  function pool(ctx: Ctx, dir: string, over: SimulatorPoolDeps = {}) {
+    ctx.config.exercise.ios.simulators = ["iPhone 16e"];
+    const calls: string[][] = [];
+    const simDir = path.join(dir, "sims");
+    const deps: SimulatorPoolDeps = { dir: simDir, listDevices: (a) => (calls.push([...a]), { code: 0, stdout: LIST }), log: () => {}, ...over };
+    return { calls, deps, simDir, file: path.join(simDir, `${U}.json`) };
+  }
+  const holdBy = (file: string, pid: number) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ v: 1, udid: U, name: "iPhone 16e", pid, host: os.hostname(), token: "other", role: "evaluator", createdAt: "t" }));
+  };
+  const savedTouchstone = process.env.TOUCHSTONE_WAIT_DEVICE;
+  const restore = () => {
+    if (savedTouchstone === undefined) delete process.env.TOUCHSTONE_WAIT_DEVICE;
+    else process.env.TOUCHSTONE_WAIT_DEVICE = savedTouchstone;
+  };
+
+  it("A13/A15/A19: the generator session gets the reserved env over build.env, the task names it, the result reports it", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const p = pool(ctx, dir);
+    ctx.config.build.env = { SIMULATOR: "other" };
+    delete process.env.TOUCHSTONE_WAIT_DEVICE;
+    const rec = recorder("done");
+    const r = await runRole({ ctx, roleKind: "generator", brief: "build it", simulatorPoolDeps: p.deps, runSessionFn: rec.fn }).finally(restore);
+    const env = rec.calls[0]!.env!;
+    expect(env.SIMULATOR).toBe("iPhone 16e");
+    expect(env.SIMULATOR_UDID).toBe(U);
+    expect(env.TOUCHSTONE_WAIT_DEVICE).toBe("10m");
+    expect(rec.calls[0]!.prompt).toContain(`"iPhone 16e" (UDID ${U}) — use no other`);
+    expect(r.simulator).toEqual({ name: "iPhone 16e", udid: U, waitSeconds: 0 });
+    expect(p.calls).toEqual([["xcrun", "simctl", "list", "devices", "available", "--json"]]);
+    expect(fs.existsSync(p.file)).toBe(false);
+    expect(ctx.config.build.env).toEqual({ SIMULATOR: "other" }); // the loaded config is never mutated
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A13: a preset TOUCHSTONE_WAIT_DEVICE wins, and simulatorEnv MY_SIM carries the name", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const p = pool(ctx, dir);
+    ctx.config.build.env = { TOUCHSTONE_WAIT_DEVICE: "3m" };
+    ctx.config.exercise.ios.simulatorEnv = "MY_SIM";
+    const rec = recorder("done");
+    await runRole({ ctx, roleKind: "generator", brief: "build it", simulatorPoolDeps: p.deps, runSessionFn: rec.fn });
+    expect(rec.calls[0]!.env).toMatchObject({ MY_SIM: "iPhone 16e", SIMULATOR_UDID: U, TOUCHSTONE_WAIT_DEVICE: "3m" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A13: the evaluator's evidence gate, exercise tool and both baseline paths see the reserved env (scratchHome off and on)", async () => {
+    for (const scratchHome of [false, true]) {
+      const { ctx, dir } = await makeCtx(false);
+      const p = pool(ctx, dir);
+      ctx.config.build.env = { SIMULATOR: "other" };
+      ctx.config.build.verifyCommands = ["npm test"];
+      const gateEnvs: Array<Record<string, string> | undefined> = [];
+      const baseEnvs: Array<Record<string, string> | undefined> = [];
+      const exConfigs: Ctx["config"][] = [];
+      const exSims: unknown[] = [];
+      const evidenceDeps: Partial<EvidenceDeps> = {
+        runCommandFn: async (_ws, command, o) => (gateEnvs.push(o.env), { ran: true, command, exitCode: 1, stdout: "", stderr: "", timedOut: false }),
+        headFn: () => "headsha",
+        dirtyFn: () => false,
+        nowFn: () => 0,
+      };
+      const baseline: VerifiedBaselineDeps = {
+        resolveRefFn: () => "base000000000000000000000000000000000ba5e",
+        addDetachedWorktreeFn: () => ({ ok: true, out: "" }),
+        provisionFn: () => ({ copied: [], skipped: [], failed: [], pruned: [], unprovisioned: [] }),
+        runCommandFn: async (_c, _cwd, _a, _t, env) => (baseEnvs.push(env), { exitCode: 1, combined: "fails at base" }),
+        removeWorktreeFn: () => ({ ok: true, out: "" }),
+        worktreeDirFn: () => "/tmp/sparra-fake-sim-base-wt",
+      };
+      await runRole({
+        ctx, roleKind: "evaluator", brief: "grade", contract: "# C\n\n## I will verify by\n- `npm test`\n\n## Assertions\n1. x\n",
+        evalBaseRef: "main", baselineCommand: "npm test", baselineFailingGates: true, harnessEvidence: true, scratchHome,
+        provenanceDeps: { headFn: () => "headsha", resolveRefFn: () => "base000000000000000000000000000000000ba5e", diffNamesFn: () => [], wipFn: () => [] },
+        integrityDeps: cleanIntegrityDeps, harnessEvidenceDeps: evidenceDeps, baselineCommandDeps: baseline, simulatorPoolDeps: p.deps,
+        buildExerciserFn: (config, _ws, o) => (exConfigs.push(config), exSims.push(o?.simulator), { mcpServers: {}, allowedTools: [], guidance: "", exerciseStatus: () => "ran" }) as Exerciser,
+        runSessionFn: recorder().fn,
+      });
+      expect(gateEnvs.length, `scratchHome ${scratchHome}`).toBeGreaterThan(0);
+      expect(baseEnvs.length, `scratchHome ${scratchHome}`).toBeGreaterThanOrEqual(2); // baselineCommand + the failing gate
+      for (const env of [...gateEnvs, ...baseEnvs, mergedBuildEnv(exConfigs[0]!)]) {
+        expect(env, `scratchHome ${scratchHome}`).toMatchObject({ SIMULATOR: "iPhone 16e", SIMULATOR_UDID: U });
+      }
+      expect(exSims[0]).toEqual({ name: "iPhone 16e", udid: U });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("A14: one reservation across a limit fallback and the JSON re-ask; present during each attempt, gone after (pass, fail, throw)", async () => {
+    for (const outcome of ["pass", "fail", "throw"] as const) {
+      const { ctx, dir } = await makeCtx(false);
+      const p = pool(ctx, dir);
+      ctx.config.roles.evaluator = { backend: "claude", model: "opus", fallback: { backend: "codex", model: "gpt" } };
+      const seen: Array<{ udid?: string; held: boolean; backend?: string; resume?: string; prompt: string }> = [];
+      const failJson = EVAL_JSON.replace('"verdict":"pass"', '"verdict":"fail"').replace('"pass":true', '"pass":false');
+      const fn = async (q: RunSessionParams): Promise<RunResult> => {
+        seen.push({ udid: q.env?.SIMULATOR_UDID, held: fs.existsSync(p.file), backend: q.backend, resume: q.resume, prompt: q.prompt });
+        const base = { subtype: "success" as const, sessionId: "s", costUsd: 0, tokens: 1, numTurns: 1, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
+        // Attempt 1 (claude): a provider limit → the fallback attempt.
+        if (seen.length === 1) return { ...base, ok: false, resultText: "", limitHit: { kind: "usage", raw: "limited" } };
+        // Attempt 2 (the fallback): dies on OUR turn cap without a verdict → the one JSON verdict re-ask.
+        if (seen.length === 2) {
+          if (outcome === "throw") throw new Error("backend exploded");
+          return { ...base, ok: false, subtype: "error_max_turns", sessionId: "s-fallback", hitMaxTurns: true, resultText: "mid-grade, no json", errors: ["error_max_turns"] };
+        }
+        // Attempt 3: the re-ask's reply.
+        return { ...base, ok: true, sessionId: "s-fallback", resultText: outcome === "pass" ? EVAL_JSON : failJson };
+      };
+      const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", simulatorPoolDeps: p.deps, runSessionFn: fn, integrityDeps: cleanIntegrityDeps }).catch((e: unknown) => e as Error);
+      expect(seen.length, outcome).toBe(outcome === "throw" ? 2 : 3);
+      expect(seen[0]!.backend, outcome).toBe("claude");
+      expect(seen[1]!.backend, outcome).toBe("codex"); // the fallback really ran
+      if (outcome !== "throw") {
+        expect(seen[2]!.resume, outcome).toBe("s-fallback"); // the JSON re-ask resumed the fallback session
+        expect(seen[2]!.prompt, outcome).toContain("Re-emit ONLY the JSON verdict block");
+      }
+      expect(seen.every((s) => s.udid === U && s.held), outcome).toBe(true);
+      expect(fs.existsSync(p.file), outcome).toBe(false);
+      if (outcome !== "throw") {
+        const res = r as Awaited<ReturnType<typeof runRole>>;
+        expect(res.verdict?.verdict).toBe(outcome);
+        const payload = buildRunRolePayload(res, 70);
+        expect(payload.simulator).toEqual({ name: "iPhone 16e", udid: U, waitSeconds: 0 });
+        expect(toParentSummary(payload).simulator).toEqual({ name: "iPhone 16e", udid: U, waitSeconds: 0 });
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("A11/A12: expiry is an environment failure (no session, no verdict, ledger + payload + summary); a long wait then a free sim runs without idleTimeout", async () => {
+    const { ctx, dir } = await makeCtx(false);
+    const p = pool(ctx, dir);
+    holdBy(p.file, process.pid); // a live holder
+    const t = { now: 0 };
+    const deps = { ...p.deps, now: () => t.now, sleep: async (ms: number) => void (t.now += ms), maxWaitMs: 30_000 };
+    const rec = recorder();
+    const traceDir = path.join(dir, "pre-set-trace");
+    const r = await runRole({ ctx, roleKind: "evaluator", brief: "grade", traceDir, loop: { id: "L1", unit: "u1" }, simulatorPoolDeps: deps, runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(0);
+    expect(r.ok).toBe(false);
+    expect(r.verdict).toBeUndefined();
+    expect(r.verdictPath).toBeUndefined();
+    expect(r.costUsd).toBe(0);
+    expect(r.simulatorUnavailable).toMatchObject({ waitedSeconds: 30, holders: [{ udid: U, pid: process.pid }] });
+    expect(r.errors.filter((e) => e.includes("no pool simulator"))).toHaveLength(1);
+    const ledger = parseLoopLedger(fs.readFileSync(loopLedgerPath(ctx.root, "L1"), "utf8"));
+    expect(JSON.stringify(ledger)).toContain('"simulatorUnavailable"');
+    const payload = buildRunRolePayload(r, 70);
+    expect(payload.simulatorUnavailable).toBeDefined();
+    expect(payload.traceDir).toBeUndefined();
+    expect(payload.resultText).toBe("");
+    expect(toParentSummary(payload).simulatorUnavailable).toBeDefined();
+    expect(readTokenOf(p.file)).toBe("other");
+
+    // A12: free the simulator only after a wait longer than build.idleTimeoutMinutes.
+    ctx.config.build.idleTimeoutMinutes = 1;
+    t.now = 0;
+    const later = { ...deps, maxWaitMs: 10 * 60_000, sleep: async (ms: number) => { t.now += ms; if (t.now >= 120_000 && fs.existsSync(p.file)) fs.unlinkSync(p.file); } };
+    const ran = await runRole({ ctx, roleKind: "generator", brief: "build", simulatorPoolDeps: later, runSessionFn: rec.fn });
+    expect(rec.calls).toHaveLength(1);
+    expect(ran.idleTimeout).toBeUndefined();
+    expect(ran.simulator!.waitSeconds).toBe(120);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A16/A17: exempt roles and an empty pool never list, add no env, and leave the dir alone", async () => {
+    const cases: Array<[RoleKind, Partial<RoleRunRequest>, (c: Ctx["config"]) => void]> = [
+      ["contract-generator", {}, () => {}],
+      ["contract-evaluator", {}, () => {}],
+      ["reviewer", {}, () => {}],
+      ["evaluator", { evaluatorMode: "inspect" }, () => {}],
+      ["generator", {}, (c) => (c.exercise.ios.platform = "macos")],
+      ["generator", {}, (c) => (c.exercise.ios.simulators = [])],
+      ["evaluator", {}, (c) => (c.exercise.ios.simulators = [])],
+    ];
+    for (const [roleKind, extra, tweak] of cases) {
+      const { ctx, dir } = await makeCtx(false);
+      const p = pool(ctx, dir);
+      tweak(ctx.config);
+      const rec = recorder(roleKind === "evaluator" ? EVAL_JSON : roleKind === "contract-evaluator" ? "CONTRACT: AGREED" : "done");
+      const r = await runRole({ ctx, roleKind, brief: "do it", contract: "# C\n\n## Assertions\n1. x\n", simulatorPoolDeps: p.deps, runSessionFn: rec.fn, integrityDeps: cleanIntegrityDeps, ...extra });
+      expect(p.calls, roleKind).toHaveLength(0);
+      expect(fs.existsSync(p.simDir), roleKind).toBe(false);
+      const env = rec.calls[0]?.env;
+      for (const k of ["SIMULATOR", "SIMULATOR_UDID", "TOUCHSTONE_WAIT_DEVICE"]) expect(env?.[k] === process.env[k], `${roleKind} ${k}`).toBe(true);
+      expect(rec.calls[0]?.prompt ?? "", roleKind).not.toContain("RESERVED SIMULATOR");
+      expect(r.simulator, roleKind).toBeUndefined();
+      expect(r.simulatorUnavailable, roleKind).toBeUndefined();
+      if (roleKind === "reviewer") expect(env).toEqual(mergedBuildEnv(ctx.config)); // undefined stays undefined
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function readTokenOf(file: string): string {
+    return (JSON.parse(fs.readFileSync(file, "utf8")) as { token: string }).token;
+  }
 });

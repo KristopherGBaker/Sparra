@@ -34,3 +34,9 @@ Reuse the same unit name across generator rounds. On both accept and abandon, ca
 for the default dirty-tree/unmerged-branch/dirty-submodule refusal and the `force` override). A unit merged into an
 integration branch counts as merged when that branch is checked out in the unit's source checkout,
 or name it with `into`. `sparra worktree prune --merged --yes` sweeps every merged unit at once.
+
+**iOS units in parallel:** two runs of one app must not share a simulator. Set
+`exercise.ios.simulators` (a pool of uniquely named simulators) and each generator/evaluator
+role-run reserves one; with more parallel iOS runs than pool simulators the extra runs simply wait
+(bounded, before any spend). Schedule at most as many parallel iOS generator/evaluator runs as
+the pool has simulators.

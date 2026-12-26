@@ -129,3 +129,10 @@ addendum names a `.sparra/` file the role's read wall would deny. Pass it with `
 
 For MCP resume, pass `resumeSessionId` and `resumeBackend` from the prior result. For CLI resume,
 pass `--resume-session <id>` and `--resume-backend <backend>`. Session IDs are backend-specific.
+
+## No pool simulator (`simulatorUnavailable`)
+
+Every `exercise.ios.simulators` simulator stayed held for the whole wait. Nothing ran and nothing
+was spent, so there is nothing to resume: read `simulatorUnavailable.holders` (pid, role, repo),
+let those runs finish (or end a stuck one), then re-run the same role. A holder whose process
+died is taken over automatically on the next attempt.

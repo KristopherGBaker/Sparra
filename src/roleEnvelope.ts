@@ -212,6 +212,11 @@ export interface RunRolePayload {
    *  lastCommand? }`. INFRASTRUCTURE — never a verdict, a limit or a writer fault; a read-only role was
    *  already retried once, a writer never is. Strings ≤200 chars, holdout-redacted for a judge. */
   idleTimeout?: RoleRunResult["idleTimeout"];
+  /** The pool simulator the run held (`exercise.ios.simulators`): `{ name, udid, waitSeconds }`. */
+  simulator?: RoleRunResult["simulator"];
+  /** The wait for a pool simulator expired: `{ waitedSeconds, holders }`. An ENVIRONMENT outcome —
+   *  no session ran, nothing was spent, never a verdict. Re-run once a simulator is free. */
+  simulatorUnavailable?: RoleRunResult["simulatorUnavailable"];
   hitBudget?: boolean;
   /** THIS run's own spend reached the active USD cap (a resumed session's earlier runs never count).
    *  Telemetry; `hitBudget` is the "backend stopped on the cap" signal. */

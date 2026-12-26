@@ -12,6 +12,9 @@ import { afterAll } from "vitest";
  */
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-trust-test-"));
 process.env.SPARRA_TRUST_FILE = path.join(dir, "trust.json");
+// Same rule for the user-level simulator-pool reservation dir (src/build/simulatorPool.ts): no test
+// ever reads or writes the operator's real reservations.
+process.env.SPARRA_SIMULATOR_RESERVATIONS_DIR = path.join(dir, "simulators");
 
 afterAll(() => {
   fs.rmSync(dir, { recursive: true, force: true });

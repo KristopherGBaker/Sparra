@@ -473,3 +473,22 @@ describe("loop ledger — generator reports and addendum (fs-plumbing)", () => {
     expect(none).not.toHaveProperty("addendumSha256");
   });
 });
+
+describe("sp-pool — the ledger record carries the simulator fields, rebuilt from named keys", () => {
+  const base = { ok: true, roleKind: "generator", backend: "claude", model: "opus", sessionId: "s", costUsd: 1 };
+  const hash = () => "sha256:x";
+  it("simulator + simulatorUnavailable ride the record; extra keys are dropped; absent stays absent", () => {
+    const sim = loopLedgerRecord({ id: "L", unit: "u" }, {}, { ...base, simulator: { name: "iPhone 16e", udid: "U1", waitSeconds: 3, extra: "x" } as never }, { hash });
+    expect(sim.simulator).toEqual({ name: "iPhone 16e", udid: "U1", waitSeconds: 3 });
+    const gone = loopLedgerRecord(
+      { id: "L", unit: "u" },
+      {},
+      { ...base, ok: false, simulatorUnavailable: { waitedSeconds: 1800, holders: [{ name: "iPhone 16e", udid: "U1", pid: 42, role: "evaluator", createdAt: "t" } as never] } },
+      { hash }
+    );
+    expect(gone.simulatorUnavailable).toEqual({ waitedSeconds: 1800, holders: [{ name: "iPhone 16e", udid: "U1", pid: 42, role: "evaluator" }] });
+    const none = loopLedgerRecord({ id: "L", unit: "u" }, {}, base, { hash });
+    expect(none).not.toHaveProperty("simulator");
+    expect(none).not.toHaveProperty("simulatorUnavailable");
+  });
+});

@@ -19,7 +19,14 @@ import path from "node:path";
  * (`src/context.ts`); read-only/zero-spend surfaces opt out there with `allowUntrusted`.
  */
 
-/** The config fields whose values Sparra executes (or injects into every spawned process). */
+/**
+ * The config fields whose values Sparra executes (or injects into every spawned process).
+ *
+ * `exercise.ios.simulatorEnv` is here because it picks the NAME of a variable injected into every
+ * gate and session of a reserved run: a key like `XCODE_XCCONFIG_FILE` pointed at a repo file named
+ * like a simulator could change what xcodebuild runs. `exercise.ios.simulators` is NOT: it is inert,
+ * charset-validated data that must match a real simulator on this Mac, and Sparra executes no part of it.
+ */
 export const COMMAND_BEARING_FIELDS = [
   "scriptHooks",
   "build.verifyCommands",
@@ -28,6 +35,7 @@ export const COMMAND_BEARING_FIELDS = [
   "measure.command",
   "exercise.existingTestCommand",
   "exercise.web.startCommand",
+  "exercise.ios.simulatorEnv",
 ] as const;
 
 export type CommandBearingField = (typeof COMMAND_BEARING_FIELDS)[number];

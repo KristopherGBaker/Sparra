@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import os from "node:os";
 import { buildExerciser, iosGuidance, nativeRunnerGuidance, resolveIosCli } from "../src/sdk/exercise.ts";
 import { defaultConfig } from "../src/config.ts";
 
@@ -231,5 +232,28 @@ describe("iosGuidance — visual verification recipe (exercise.ios.visual)", () 
     const cfg = iosVisualOn();
     cfg.exercise.ios = { cli: "xcodebuildmcp", scheme: "DemoApp", simulator: "", platform: "macos" };
     expect(iosGuidance(cfg)).not.toMatch(/recordVideo|VISUAL VERIFICATION/);
+  });
+});
+
+describe("sp-pool — iosGuidance with a reserved simulator", () => {
+  const reserved = { name: "iPhone 16e", udid: "CCCCCCCC-0000-4000-8000-000000000003" };
+  it("names it with its UDID and 'use no other' on both CLI branches; the $SIMULATOR variable follows simulatorEnv", () => {
+    for (const cli of ["xcodebuildmcp", ""]) {
+      const cfg = defaultConfig();
+      cfg.exercise.mechanism = "ios";
+      cfg.exercise.ios.cli = cli;
+      cfg.exercise.ios.simulatorEnv = "MY_SIM";
+      const g = iosGuidance(cfg, undefined, () => true, reserved);
+      expect(g).toContain(`"iPhone 16e" (UDID ${reserved.udid}) — use no other`);
+      expect(g).toContain("$MY_SIM");
+      expect(g).not.toContain("pick an available iPhone simulator");
+    }
+  });
+  it("buildExerciser threads the reservation into the iOS guidance", () => {
+    const cfg = defaultConfig();
+    cfg.exercise.mechanism = "ios";
+    const g = buildExerciser(cfg, os.tmpdir(), { simulator: reserved, onPath: () => true, detectAppleProjectFn: () => undefined }).guidance;
+    expect(g).toContain(reserved.udid);
+    expect(buildExerciser(cfg, os.tmpdir(), { onPath: () => true, detectAppleProjectFn: () => undefined }).guidance).not.toContain(reserved.udid);
   });
 });

@@ -6,6 +6,7 @@ import { boundIdleTimeout, type IdleTimeout, type LimitHit } from "../sdk/backen
 import { evaluatorGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, type Exerciser } from "../sdk/exercise.ts";
+import type { ReservedSimulator } from "./simulatorPool.ts";
 import {
   snapshotArtifact,
   enforceArtifactIntegrity,
@@ -225,8 +226,11 @@ export async function evaluateItem(args: {
   buildExerciserFn?: (
     config: SparraConfig,
     workspaceDir: string,
-    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined }
+    opts?: { inProcessMcp?: boolean; envFn?: () => Record<string, string> | undefined; simulator?: ReservedSimulator }
   ) => Exerciser;
+  /** The pool simulator the build loop reserved for this call (`exercise.ios.simulators`); its
+   *  hand-over env already rides `ctx.config.build.env`. Named in the iOS guidance. */
+  simulator?: ReservedSimulator;
   /** Retirement records from prior rounds to thread into THIS round (RETIRED-HOLDOUT no-whipsaw).
    *  Normally supplied by the build loop from the durable verdict channel; when omitted, evaluateItem
    *  reads them itself from disk (`readPriorRetirements`, resume-safe). */
@@ -299,6 +303,7 @@ export async function evaluateItem(args: {
   const exerciser = (args.buildExerciserFn ?? buildExerciser)(ctx.config, workspaceDir, {
     inProcessMcp,
     ...(gateEnv ? { envFn: () => gateEnv } : {}),
+    ...(args.simulator ? { simulator: args.simulator } : {}),
   });
   const exerciseScratch = exerciseMode !== "read-only";
   const refusal = inspect

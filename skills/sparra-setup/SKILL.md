@@ -30,7 +30,7 @@ judgment for each, not a second reference.
   the user names). If unsure whether an id exists, ask.
 - **Never approve trust on the user's behalf.** Writing a command-bearing field (`build.verifyCommands`,
   `build.env`, `scriptHooks`, `format.command`, `measure.command`, `exercise.existingTestCommand`,
-  `exercise.web.startCommand`) means every `sparra` command refuses until the human runs
+  `exercise.web.startCommand`, `exercise.ios.simulatorEnv`) means every `sparra` command refuses until the human runs
   `sparra trust` (review) and `sparra trust --yes`. Tell them; don't run `--yes`.
 - **Keep the file minimal.** Write only what differs from the defaults or what the user will want to
   see and edit (the full `roles` block always). Don't copy retired or removed keys forward.
@@ -115,7 +115,10 @@ Then, in order:
 
 1. **`exercise.mechanism`** (detected from §1): `cli` for libraries/CLIs/services with tests, `web`
    for a browser app (set `exercise.web.startCommand` + `baseUrl`), `ios` for Apple platforms (set
-   `exercise.ios.scheme`, `simulator`, `platform`; see `docs/ios.md`), `computer-use` for desktop UI,
+   `exercise.ios.scheme`, `simulator`, `platform`; see `docs/ios.md`; when iOS units run in
+   parallel, set a pool of uniquely named simulators in `exercise.ios.simulators` — about 10 GB
+   each, two or so on a 32 GB Mac — and keep `simulatorEnv: SIMULATOR` unless the Makefile uses
+   another variable), `computer-use` for desktop UI,
    `custom` with a `customRecipe`.
 2. **Codex judge on Swift/Xcode:** recommend `evaluator.mode: evidence` (the harness runs the gates
    outside the judge sandbox), or `exercise.sandbox: danger-full-access` in a linked worktree.

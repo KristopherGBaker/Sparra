@@ -117,3 +117,8 @@ handle it per [recovery.md](recovery.md). `remapCount` is informational telemetr
 how many `.sparra` references in the conductor-authored brief the runner neutralized to the
 inlined-contract marker on a worktree remap — fenced/inline code spans are exempt, so a QUOTED
 `.sparra` reference is preserved byte-identical and not counted; present only when > 0.
+
+`simulator: { name, udid, waitSeconds }` — the `exercise.ios.simulators` pool simulator the run held
+and how long it waited for it (absent with an empty pool). `simulatorUnavailable: { waitedSeconds,
+holders }` — no pool simulator came free in time: an ENVIRONMENT outcome (`ok: false`, no session,
+no spend, no verdict). Not a fail to feed back; re-run once a holder finishes.

@@ -161,7 +161,10 @@ export function buildRunRolePayload(
   // Which Sparra CODE answered. A long-lived MCP server keeps the modules it imported at launch, so
   // "is this run stale?" was previously unanswerable from the envelope (see `runnerVersion`).
   const versionField = { runnerVersion: runnerVersion() };
-  const judgeIdle = r.roleKind === "evaluator" && !!r.idleTimeout;
+  // An evaluator stopped before or without a verdict (idle stop, no pool simulator) withholds its
+  // holdout-bearing trace and text.
+  const judgeIdle = r.roleKind === "evaluator" && (!!r.idleTimeout || !!r.simulatorUnavailable);
+  const simulatorField = r.simulator ? { simulator: r.simulator } : {};
   // rr-inputs: which config applied, the re-critique hint and the refused contract verify lines —
   // paths, a count and one fixed note (holdout-safe), on both branches.
   const inputsFields = {
@@ -218,6 +221,7 @@ export function buildRunRolePayload(
         limitHit: r.limitHit, // present → provider limit, NOT a real fail: rate/usage/session may retry/fall back; kind "auth" stops (see authFailure)
         authFailure: r.authFailure, // present → expired/missing login: fix per hint and re-run; never fell back
         idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault
+        ...simulatorField, // the pool simulator the run held + its wait (metadata only)
         hitMaxTurns: r.hitMaxTurns, // present → hit the turn cap unfinished: RESUME the session, NOT a fail
         hitBudget: r.hitBudget, // present → stopped on OUR budget cap: RESUME via sessionId, NOT a fail
         budgetExceeded: r.budgetExceeded, // present → THIS run's spend reached the cap (telemetry)
@@ -255,6 +259,9 @@ export function buildRunRolePayload(
         // holdout-bearing, so neither rides this branch for it.
         resultText: judgeIdle ? "" : r.resultText,
         idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault; re-run
+        ...simulatorField,
+        // present → no pool simulator came free in time: ENVIRONMENT, no session/spend/verdict; re-run
+        ...(r.simulatorUnavailable ? { simulatorUnavailable: r.simulatorUnavailable } : {}),
         // An evaluator without a verdict (idle stop, launch failure) still reports these two.
         ...(r.scratchHome ? { scratchHome: r.scratchHome } : {}),
         ...(r.guardedPathChanges?.length ? { guardedPathChanges: r.guardedPathChanges } : {}),
