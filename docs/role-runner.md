@@ -727,6 +727,11 @@ a Claude subagent can still launch a Codex role via `--backend codex`/`backend`.
   `tools:` must list `mcp__sparra-run__run_role` (or the wildcard `mcp__sparra-run`).
 - **CLI fallback:** when the MCP tool isn't reachable (headless / interactive-auth
   edge cases), the subagent runs `sparra role run …` / `sparra eval …` via Bash.
+- **No hand-back before the run ends:** on the CLI path the worker starts the run in the background,
+  records its exit code and waits for it in the foreground. Without a result it returns
+  `NO RESULT: …` and no decision fields. The conductor matches each hand-back's `sessionId` and
+  `costUsd` to the unit's newest ledger line (and a generator's commits to the worktree's HEAD)
+  before acting on it.
 - **Holdout discipline carries over:** the subagent never reads `HOLDOUT.md` (passes it
   by path), reads the redacted verdict (not raw output or `role-run-evaluator-*`
   traces), and returns no holdout text — so the conductor still never receives holdout.

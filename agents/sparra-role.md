@@ -29,6 +29,13 @@ decision.
    --out <file> [--loop <id> --loop-unit <unit>] [--addendum "<text>"]`; for a standalone WIP eval,
    `sparra eval [dir] --contract … [--holdout …] [--out …] [--loop <id> --loop-unit <unit>] [--addendum "<text>"]`.
 
+   A role-run usually outlasts one Bash call (10 minutes at most), so start it with
+   `run_in_background: true` and have it record its own end, in a fresh `mktemp -d` dir:
+   `sparra role run … --json > <dir>/result.json 2> <dir>/run.log; echo $? > <dir>/exit`.
+   Then wait in the FOREGROUND, repeating this call (`timeout: 600000`) until `exit` exists:
+   `for i in $(seq 110); do [ -f <dir>/exit ] && break; sleep 5; done; cat <dir>/exit`.
+   Do not end your turn while the run is live, and never start a second run because the first is slow.
+
 Pass exactly the args the conductor gave you. Any extra one-off instruction the conductor gives
 ("use simulator B", "never bind port 8787") goes in `addendum` (CLI: `--addendum`, max 4096 bytes):
 the runner appends it to the brief under `CONDUCTOR ADDENDUM (this run only):`. If the conductor's
@@ -48,6 +55,12 @@ Codex role still runs on Codex. You do not move the work onto Claude.
 - Put **NO raw output and NO holdout text** in your summary back to the conductor.
 
 ## Return ONLY the canonical decision summary
+
+**Report only a run that has ended.** Every field comes from the result the runner returned for THIS
+run (the tool result, or the CLI's JSON after it exited). Never fill one in from the brief, an earlier
+round, git, or what a run like this would normally produce. If you have no result, return only
+`NO RESULT: still running` or `NO RESULT: <what happened>`, plus where its output is going: no `ok`,
+cost, commit or path.
 
 Copy every decision field supplied by the runner; do not replace control data with prose:
 

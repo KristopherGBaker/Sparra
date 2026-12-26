@@ -80,6 +80,13 @@ result's `evaluatorMode` `{ requested, effective, reason }` says which mode the 
 
 ## Decide
 
+**Check the hand-back before acting on it.** A worker can report a run that hasn't finished. The
+runner, not the worker, writes `.sparra/loop/<loopId>/ledger.jsonl`, so the newest line for that unit
+and role must match the hand-back's `sessionId` and `costUsd`; for a generator, also check
+`git -C <unit worktree> rev-parse HEAD` and `git status` against the work it claims. No matching line
+means the run is still live or died (unless `errors` names a ledger write failure): treat it as no
+result, and don't grade, merge or relaunch until you know which.
+
 - PASS with an independent grade: accept; optionally review with `roleKind: "reviewer"`.
 - After an accepted unit is MERGED, remove its unit worktree straight away — each one holds a full
   build (10–14 GB with `.build`): `remove_unit_worktree(name=…, into=<branch it merged into>)`, or

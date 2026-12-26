@@ -24,6 +24,9 @@ returns every canonical decision field plus an optional concise `resultDigest`, 
 output. Do not tail evaluator traces. For non-evaluator progress, a small filtered pulse from the
 returned holdout-free `traceDir` is allowed; never dump the transcript.
 
+A worker notice that says `NO RESULT`, or that it is waiting on background work, is not a hand-back:
+wait for the real one, and check that against the ledger ([loop-core.md](loop-core.md), Decide).
+
 The MCP server is persistent and may retain pre-edit Sparra code (every result then carries a
 `staleServer` field — restart the server / start a fresh Claude Code session). When modifying the runner itself,
 exercise current code through the fresh-process CLI path unless the server has restarted. After
