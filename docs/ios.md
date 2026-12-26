@@ -300,14 +300,14 @@ exercise:
 - **Codex sandbox:** a sandboxed Codex session may be unable to reach the `tsd` socket; the runner's
   own gates (evidence mode) can.
 
-### Confirm on the first real run
+### Checked on a real simulator
 
-Built from Touchstone's help text (2026.52.9) without a live `tsd`; check these once:
+With Touchstone 2026.52.9 and a shut-down iOS 27.2 simulator, through Sparra's own reservation code:
 
-- where `device_busy` sits (Sparra accepts a top-level `code`, `error.code`, a string `error`, or stderr
-  text). Checked on 2026.52.9 with an unknown UDID: `boot` and `hold` errors are
-  `{"error":{"code":"device_gone",…}}` on stdout with exit 1, and `--project` works after the command;
-- that `boot` before `hold` is the right order, and what `boot` prints for an already-booted device;
-- whether `hold` honours `TOUCHSTONE_WAIT_DEVICE` (Sparra strips it from its own calls either way);
-- `renew` and `release` exit 0 on a live lease (checked on 2026.52.9: both exit 1 for an unknown one);
-- `tsd` reachability from a gate under `scratchHome` and from a Codex sandbox.
+- `boot` then `hold` works (about 32 s from cold) and the simulator comes up slim; `boot` on an
+  already-booted one exits 0 with `alreadyBooted: true`;
+- `renew` keeps the lease alive, and `release` frees the device and starts Touchstone's idle shutdown;
+- a second `hold` answers `{"error":{"code":"device_busy",…}}` on stdout with exit 1; an unknown UDID
+  gives `device_gone` the same way; `renew`/`release` of an unknown lease exit 1.
+
+Not checked yet: whether a gate under `scratchHome`, or a command in a Codex sandbox, can reach `tsd`.
