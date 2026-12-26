@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -478,6 +478,41 @@ describe("disk-space preflight", () => {
         expect(some.message).toContain("`sparra gc --yes` would reclaim 2.0 GB");
       });
     }
+
+    for (const [level, free] of [["refuse", 5 * GB], ["warn", 30 * GB]] as const) {
+      it(`${level}: names only the BIGGEST temp-dir build folder, as not Sparra's, with no rm`, () => {
+        const limits = { warnFreeGb: 50, minFreeGb: 10 };
+        const temp = [
+          { dir: "/fake/tmp/small-dd", sizeBytes: 2 * GB },
+          { dir: "/fake/tmp/huge-dd", sizeBytes: 9 * GB },
+          { dir: "/fake/tmp/mid/.build", sizeBytes: 4 * GB },
+        ];
+        const r = checkDiskSpace(["/a"], limits, () => free, { tempBuildDirs: () => temp });
+        expect(r.level).toBe(level);
+        expect(r.message).toContain("9.0 GB /fake/tmp/huge-dd");
+        expect(r.message).toMatch(/not Sparra's to delete; check what made it before removing it/);
+        expect(r.message).not.toContain("/fake/tmp/small-dd");
+        expect(r.message).not.toContain("/fake/tmp/mid/.build");
+        expect(r.message).not.toMatch(/\brm\s/);
+        const none = checkDiskSpace(["/a"], limits, () => free, { tempBuildDirs: () => [] });
+        expect(none.level).toBe(level);
+        expect(none.message).not.toMatch(/temp dir|not Sparra's/);
+      });
+    }
+
+    it("temp scan: never called when ok; a throwing one still refuses and names nothing", () => {
+      const limits = { warnFreeGb: 50, minFreeGb: 10 };
+      const spy = vi.fn(() => [{ dir: "/fake/tmp/dd", sizeBytes: GB }]);
+      expect(checkDiskSpace(["/a"], limits, () => 200 * GB, { tempBuildDirs: spy }).level).toBe("ok");
+      expect(spy).toHaveBeenCalledTimes(0);
+      const r = checkDiskSpace(["/a"], limits, () => 5 * GB, {
+        tempBuildDirs: () => {
+          throw new Error("scan failed");
+        },
+      });
+      expect(r.level).toBe("refuse");
+      expect(r.message).not.toMatch(/temp dir|not Sparra's|\/fake\/tmp/);
+    });
 
     it("ok: nothing is measured (a scan that would throw is never called)", () => {
       const boom = () => {

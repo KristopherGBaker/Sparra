@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { verifyUnitWorktreeRecord } from "./unitWorktree.ts";
 import { scanScratch, type DiskHintScans, type ScratchScanOpts } from "../util/scratch.ts";
+import { listTempBuildDirs, type TempBuildDirDeps } from "./tempBuildDirs.ts";
 
 /**
  * Read-only listing of the big build-output folders inside THIS repo's registered unit worktrees.
@@ -121,7 +122,8 @@ function trackedDirsOf(dir: string, deps: BuildDirDeps, timeoutMs: number): Set<
 
 export type UnitWorktreeRegistry = Record<string, { dir: string; branch: string; src: string }> | undefined;
 
-interface Walker {
+/** The no-follow, deadline-bounded fs view every listing walks with (also `tempBuildDirs.ts`). */
+export interface Walker {
   lstat: (p: string) => BuildDirStat;
   readdir: (p: string) => string[];
   expired: () => boolean;
@@ -129,7 +131,7 @@ interface Walker {
   remainingMs: () => number;
 }
 
-function walker(deps: BuildDirDeps, deadline: number): Walker {
+export function walker(deps: Pick<BuildDirDeps, "lstat" | "readdir" | "now">, deadline: number): Walker {
   const now = deps.now ?? Date.now;
   return {
     lstat: deps.lstat ?? ((p) => fs.lstatSync(p)),
@@ -266,10 +268,12 @@ export function orphanScratchBytes(scanOpts: Partial<ScratchScanOpts> = {}, deps
   return total;
 }
 
-/** The low-disk message scans for a repo's unit-worktree registry (see `checkDiskSpace`). */
-export function diskHintScans(registry: UnitWorktreeRegistry, deps: BuildDirDeps = {}): DiskHintScans {
+/** The low-disk message scans for a repo's unit-worktree registry, plus the temp-dir build folders
+ *  (`tempDeps`: their seams; own budget) — see `checkDiskSpace`. */
+export function diskHintScans(registry: UnitWorktreeRegistry, deps: BuildDirDeps = {}, tempDeps: TempBuildDirDeps = {}): DiskHintScans {
   return {
     buildDirs: () => listBuildDirs(registry, { deps }).rows,
     orphanBytes: () => orphanScratchBytes({}, deps),
+    tempBuildDirs: () => listTempBuildDirs(tempDeps).rows,
   };
 }

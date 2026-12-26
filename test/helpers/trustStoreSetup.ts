@@ -18,6 +18,9 @@ process.env.SPARRA_SIMULATOR_RESERVATIONS_DIR = path.join(dir, "simulators");
 // And no test ever finds (or runs) the operator's real Touchstone (src/build/touchstoneLease.ts):
 // the default PATH / app-bundle lookup is off; Touchstone tests inject their own discovery.
 process.env.SPARRA_TOUCHSTONE_DISCOVERY = "off";
+// And no test (nor a spawned CLI) ever walks the real temp dirs for build folders
+// (src/build/tempBuildDirs.ts): the default roots are off; temp-listing tests inject mkdtemp roots.
+process.env.SPARRA_TEMP_BUILD_DIRS_ROOTS = "off";
 
 afterAll(() => {
   fs.rmSync(dir, { recursive: true, force: true });

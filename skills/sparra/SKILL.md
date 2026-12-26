@@ -57,7 +57,7 @@ bins on `PATH`.
   `conductors/http` (Bearer token, path allowlist, holdout wall preserved) — see `docs/http-bridge.md`.
 
 Any role can still run on the Codex backend (`roles.<role>.backend: codex`, `--backend codex`);
-that is independent of the conductor. (The Pi and Codex conductor hosts were removed 2026-11-28.)
+that is independent of the conductor (Pi/Codex conductor hosts: removed 2026-11-28).
 
 ## Driving a run
 
@@ -72,15 +72,15 @@ sparra freeze          # the human gate — locks PLAN.md (+ CODEBASE_MAP/HOLDOU
 sparra build           # the autonomous generator↔evaluator loop
 sparra measure [dir]   # run measure.command → parse JSON metrics → diff vs baseline (compare-only; --set-baseline; --worktree)
 sparra reflect [--traces <glob-or-dir>] # propose prompt edits from build or role-run traces (--apply to accept)
-sparra reflect --upstream [--done <ids>] [--wontdo <ids>] [--reason "…"] [--clear]  # list/triage harness reflections in ~/.sparra/reflections (SPARRA_HOME), ranked by recurrence ×N DESC; --clear archives ALL
+sparra reflect --upstream [--done <ids>] [--wontdo <ids>] [--reason "…"] [--clear]  # list/triage harness reflections (ranked by ×N; see the last gotcha below)
 sparra prompts status  # 3-way drift vs defaults: same/stale(newer default)/local(your edit)/conflict/drifted/missing
 sparra prompts sync    # adopt STALE only (safe); --role <r> or --all force-overwrite (discards edits); --dry-run
-# A `stale` (newer-default) prompt is surfaced once on the build AND `sparra eval`/`role run`/`sparra-loop` paths.
-sparra prompts audit   # concision + readability review of role prompts (cut redundancy, format for fast parsing — not terseness) → prompts/audit/<role>.md; --apply tightens in place behind a coverage guard PLUS an independent prompt-audit-verifier pass (re-derives the original's rules; skips if any are missing)
+# A `stale` (newer-default) prompt is surfaced once on build, `sparra eval`, `role run`, `sparra-loop`.
+sparra prompts audit   # concision + readability review of role prompts (cut redundancy, fast to parse — not terse) → prompts/audit/<role>.md; --apply tightens in place behind a coverage guard + an independent verifier (skips on a missing rule)
 sparra status          # where am I / what's next
 sparra new "<title>"   # next feature, same project: archive this cycle → fresh plan
 sparra clean           # prune stale sparra worktrees/branches + snapshot refs (dry-run; --yes acts, --force unmerged)
-sparra gc              # role scratch (sprj-* in $TMPDIR): state + size; --yes deletes orphans (never a live run's or a foreign one)
+sparra gc              # role scratch (sprj-* in $TMPDIR): state + size; --yes deletes orphans (never live/foreign). LISTS only (never deletes): worktree build folders, ≥256 MB temp-dir ones (Xcode Build/+ModuleCache.noindex|info.plist, SwiftPM .build; --json tempBuildDirs): not Sparra's, check before removing
 sparra worktree prune --merged [--into <ref>]   # remove clean, merged unit worktrees (dry-run; --yes acts; keeps a dirty/unpinned-submodule tree; refuses a tampered registry record)
 sparra resume          # continue whatever phase, from .sparra/state.json
 ```
@@ -185,7 +185,7 @@ roles:
 Two rules of thumb: **keep `decomposer` on Claude** even when Codex builds (Codex tends to
 over-split), and on a **subscription or with Codex, cap with `maxTokensPerItem`** — Codex
 reports tokens and often `costUsd: 0`, so a dollar cap alone can't bind.
-Needs the `codex` CLI (auth from `~/.codex`); the `@openai/codex-sdk` optional dependency installs with `npm install`.
+Needs the `codex` CLI (auth: `~/.codex`) + the optional `@openai/codex-sdk` (`npm install`).
 
 ### iOS / macOS
 `mechanism: ios` drives `xcodebuildmcp` (or `mobilebuildmcp` if only that's on PATH); the

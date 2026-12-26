@@ -408,11 +408,30 @@ isolated `make verify` copy a contract asks for (`cp -R … "$(mktemp -d)"`) lan
   worktree); when git can't answer, that worktree's `build`/`dist`/`target` matches are skipped and
   `node_modules`/`.build`/`DerivedData` kept. Measuring is time-bounded (`partial` when the budget runs out) and never
   follows a symlink; `--json` carries `buildDirs`, `buildDirsPartial` and `removeCommands`.
+  gc then also lists, read-only and biggest first with size and last-modified time, the **temp-dir
+  build folders**: folders directly in `os.tmpdir()` or `/tmp` (realpath'd, scanned once each), or one
+  level below a folder there, of at least **256 MB** (`TEMP_BUILD_DIR_MIN_BYTES`). They are recognised
+  by content — Xcode derived data (a `Build/` dir plus a `ModuleCache.noindex/` dir or an `info.plist`
+  file; kind `xcode-derived-data`), SwiftPM (named `.build`, or a `workspace-state.json` file next to a
+  `checkouts/` or `repositories/` dir; `swiftpm`) — or by the names above (`name`); a matched folder is
+  not searched further. Only real directories owned by your uid count (no symlink is followed, markers
+  included), and `sprj-*` scratch is skipped. **These are not Sparra's to delete**: nothing proves what
+  made them, so gc never deletes them (with or without `--yes`) and prints no command — check what made
+  one before removing it. The scan has its own 5 s budget (after the worktree listing, which keeps
+  its own), the real bound. It looks at the direct entries of every root first (those matches are
+  sized next), then the second level, one folder from each root in turn. Per root it looks at up to
+  50,000 direct entries and 200,000 second-level ones, at most 50,000 in any one folder, so a crowded
+  temp dir is searched in full. Past any bound (time, an entry cap, 50 rows) the listing says
+  `PARTIAL`: some folders may be missing and sizes may be lower bounds. `--json` carries `tempBuildDirs` (`dir`, `kind`, `sizeBytes`,
+  `mtimeMs`, `partial?`) and `tempBuildDirsPartial`. `SPARRA_TEMP_BUILD_DIRS_ROOTS` replaces the roots
+  (a `:`-separated list) or turns the scan off (`off`; the test setup does this).
 - **Disk preflight** — before a session launches, free space on the temp and workspace volumes is
   checked: below `disk.warnFreeGb` it warns, below `disk.minFreeGb` the role is refused. Only then (an
   `ok` check measures nothing) the message names the three biggest unit-worktree build folders with
-  their sizes and the `rm-worktree` command, mentions `sparra gc --yes` only when gc's orphan scan has
-  something to reclaim, and points at `sparra worktree prune --merged --yes`.
+  their sizes and the `rm-worktree` command, names the biggest temp-dir build folder (size + path, as
+  not Sparra's to delete — check before removing it; measured under the temp scan's own budget),
+  mentions `sparra gc --yes` only when gc's orphan scan has something to reclaim, and points at
+  `sparra worktree prune --merged --yes`.
 
 Unit worktrees (`--unit-worktree` / `run_role` `unitWorktree`) are the other large consumer (10–14 GB
 each with `.build`). Remove one after its unit merges with `remove_unit_worktree` /

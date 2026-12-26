@@ -187,8 +187,19 @@ searched further, from one bounded `git ls-files` per worktree. When git can't a
 `build`, `dist` and `target` matches (names often used for source) are skipped and `node_modules`,
 `.build` and `DerivedData` kept. The search and sizing never
 follow a symlink and share a time budget; past it the listing says `PARTIAL` (`buildDirsPartial` in
-`--json`). The low-disk refusal/warning names the top three and mentions `gc --yes` only when gc has
-orphaned scratch to reclaim.
+`--json`). The low-disk refusal/warning names the top three (plus the biggest temp-dir build folder,
+below) and mentions `gc --yes` only when gc has orphaned scratch to reclaim.
+
+It then LISTS, on its own time budget, the big build folders in the temp dirs (`os.tmpdir()` and
+`/tmp`, directly or one level below a folder there, 256 MB or more): Xcode derived data (`Build/`
+plus `ModuleCache.noindex/` or `info.plist`), SwiftPM (`.build`, or `workspace-state.json` with
+`checkouts/`/`repositories/`) and the names above, biggest first with size and last-modified time.
+Only real own-uid directories count, no symlink is followed, and `sprj-*` is skipped. Every root's
+direct entries are searched before the second level, under per-root entry caps sized for a crowded
+temp dir, so one root can't hide another ([bounds](configuration.md#role-scratch--disk-space-scratch-disk)). They are not
+Sparra's to delete — nothing proves what made them — so gc never deletes them and prints no command:
+check what made one before removing it. `--json` carries `tempBuildDirs` and `tempBuildDirsPartial`;
+the low-disk message also names the biggest one.
 
 ```
 sparra gc [--yes] [--older-than <hours>] [--json]

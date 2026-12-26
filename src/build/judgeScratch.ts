@@ -7,6 +7,7 @@ import { ensureSwiftpmCacheDir } from "../util/provision.ts";
 import { checkDiskSpace, createScratch, SCRATCH_DIR_ENV } from "../util/scratch.ts";
 import { warn } from "../util/log.ts";
 import { diskHintScans, type BuildDirDeps, type UnitWorktreeRegistry } from "./buildDirs.ts";
+import type { TempBuildDirDeps } from "./tempBuildDirs.ts";
 import { SCRATCH_HOME_SUBDIRS } from "./scratchHome.ts";
 
 /**
@@ -111,7 +112,9 @@ export function judgeSandboxEnv(
  * `opts.unitWorktrees` (the repo's registry) lets a low-disk message name the biggest build folders
  * in the loop's own unit worktrees; omitted, it names none. `opts.scratchHome` also creates the empty
  * scratch-home subdirs (`src/build/scratchHome.ts`) — the env keys themselves are layered per caller,
- * since what the session may see depends on the backend. `opts.freeFn`/`opts.hintDeps` are test seams.
+ * since what the session may see depends on the backend. The message also names the biggest temp-dir
+ * build folder (`src/build/tempBuildDirs.ts`, not Sparra's to delete). `opts.freeFn`/`opts.hintDeps`/
+ * `opts.tempHintDeps` are test seams.
  */
 export function createSandboxSessionEnv(
   config: SparraConfig,
@@ -121,13 +124,14 @@ export function createSandboxSessionEnv(
     scratchHome?: boolean;
     freeFn?: (p: string) => number | undefined;
     hintDeps?: BuildDirDeps;
+    tempHintDeps?: TempBuildDirDeps;
   } = {}
 ): Record<string, string> {
   const disk = checkDiskSpace(
     [os.tmpdir(), workspaceDir],
     config.disk ?? { warnFreeGb: 0, minFreeGb: 0 },
     opts.freeFn,
-    diskHintScans(opts.unitWorktrees, opts.hintDeps)
+    diskHintScans(opts.unitWorktrees, opts.hintDeps, opts.tempHintDeps)
   );
   if (disk.level === "refuse") throw new Error(disk.message);
   if (disk.level === "warn") warn(disk.message!);

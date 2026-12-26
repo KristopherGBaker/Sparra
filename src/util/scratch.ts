@@ -467,6 +467,13 @@ export interface DiskHintBuildDir {
   sizeBytes: number;
 }
 
+/** One big build folder in a temp dir, as a disk message names it (the full listing is
+ *  `src/build/tempBuildDirs.ts`). Not Sparra's: nothing proves who made it. */
+export interface DiskHintTempBuildDir {
+  dir: string;
+  sizeBytes: number;
+}
+
 /** What a low-disk message can point at. Measured ONLY when the check is not `ok`, so a healthy
  *  launch measures nothing. Absent → no folder is named and gc is not mentioned. */
 export interface DiskHintScans {
@@ -474,6 +481,9 @@ export interface DiskHintScans {
   buildDirs?: () => DiskHintBuildDir[];
   /** Bytes `sparra gc --yes` would reclaim (orphaned role scratch). */
   orphanBytes?: () => number;
+  /** The big build folders in the temp dirs (bounded by the temp listing's own budget); only the
+   *  biggest is named. */
+  tempBuildDirs?: () => DiskHintTempBuildDir[];
 }
 
 /** How many build folders a low-disk message names. */
@@ -483,7 +493,8 @@ export const DISK_HINT_MAX_BUILD_DIRS = 3;
  * The "what to free" part of a low-disk message. Why: the old text always suggested
  * `sparra gc --yes`, which once had 0 KB to reclaim while the loop's own unit worktrees held tens of
  * GB of build output. So gc is named only when it has something to delete, and the biggest build
- * folders are named with the command that removes their worktree. A scan that throws names nothing.
+ * folders are named with the command that removes their worktree. The biggest temp-dir build folder
+ * is named too, as not Sparra's to delete (no command). A scan that throws names nothing.
  */
 function diskHint(scans: DiskHintScans): string {
   const attempt = <T>(fn: (() => T) | undefined, fallback: T): T => {
@@ -503,6 +514,16 @@ function diskHint(scans: DiskHintScans): string {
     parts.push(
       `Largest build folders in this repo's unit worktrees: ${named}. Remove a finished worktree with ` +
         `${commands.join(" or ")} (\`sparra gc\` lists them all).`
+    );
+  }
+  const biggestTemp = attempt(scans.tempBuildDirs, []).reduce<DiskHintTempBuildDir | undefined>(
+    (best, d) => (!best || d.sizeBytes > best.sizeBytes ? d : best),
+    undefined
+  );
+  if (biggestTemp) {
+    parts.push(
+      `Biggest build folder in the temp dir: ${formatBytes(biggestTemp.sizeBytes)} ${biggestTemp.dir} — not Sparra's to delete; ` +
+        `check what made it before removing it (\`sparra gc\` lists them all).`
     );
   }
   parts.push("Merged unit worktrees: `sparra worktree prune --merged --yes`.");

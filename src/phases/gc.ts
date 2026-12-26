@@ -10,6 +10,7 @@ import {
   type ScratchScanOpts,
 } from "../util/scratch.ts";
 import { listBuildDirs, type BuildDirDeps, type BuildDirRow, type UnitWorktreeRegistry } from "../build/buildDirs.ts";
+import { listTempBuildDirs, type TempBuildDirDeps, type TempBuildDirRow } from "../build/tempBuildDirs.ts";
 import fs from "node:fs";
 
 export interface GcOpts {
@@ -42,6 +43,12 @@ export interface GcResult {
   buildDirsPartial: boolean;
   /** Per listed worktree, the command that removes it (`role rm-worktree`, WIP-safe). */
   removeCommands: { worktree: string; command: string }[];
+  /** Big build-output folders in the temp dirs (`os.tmpdir()`, `/tmp`), biggest first. LISTED ONLY —
+   *  not Sparra's to delete; gc never deletes them, with or without `--yes`. */
+  tempBuildDirs: TempBuildDirRow[];
+  /** The temp listing stopped at a bound (its own time budget, an entry cap or the row cap): some
+   *  sizes are lower bounds / some folders unlisted. */
+  tempBuildDirsPartial: boolean;
 }
 
 export interface GcDeps {
@@ -53,6 +60,8 @@ export interface GcDeps {
   scanOpts?: Partial<ScratchScanOpts>;
   /** Build-folder listing seams (clock, fs, ownership proof). */
   buildDirs?: BuildDirDeps;
+  /** Temp-dir build-folder listing seams (roots, clock, fs, uid). */
+  tempBuildDirs?: TempBuildDirDeps;
 }
 
 /**
@@ -66,6 +75,8 @@ export interface GcDeps {
  * It also LISTS (never deletes) the big build-output folders inside this repo's registered unit
  * worktrees, biggest first, with the `sparra role rm-worktree …` command that would remove each
  * worktree — the space gc itself can't reclaim (`src/build/buildDirs.ts`; time-bounded, `partial`).
+ * Then, under its own budget, it LISTS (never deletes) the big build folders in the temp dirs —
+ * not Sparra's to delete, so no command is printed (`src/build/tempBuildDirs.ts`).
  */
 export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps: GcDeps = {}): GcResult {
   const scan = deps.scan ?? scanScratch;
@@ -79,6 +90,8 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
   }));
   const orphanBytes = rows.filter((r) => r.state === "orphan").reduce((n, r) => n + r.sizeBytes, 0);
   const listing = listBuildDirs(opts.unitWorktrees, { root: opts.root, deps: deps.buildDirs });
+  // After the worktree listing, on its own budget: it can never eat into that one's.
+  const temp = listTempBuildDirs(deps.tempBuildDirs);
   const result: GcResult = {
     dryRun: !opts.yes,
     rows,
@@ -88,6 +101,8 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
     buildDirs: listing.rows,
     buildDirsPartial: listing.partial,
     removeCommands: listing.removeCommands,
+    tempBuildDirs: temp.rows,
+    tempBuildDirsPartial: temp.partial,
   };
 
   if (opts.yes) {
@@ -119,7 +134,24 @@ export function cmdGc(config: SparraConfig | undefined, opts: GcOpts = {}, deps:
     else ok(`Deleted ${result.removed.length} orphan(s), ${formatBytes(orphanBytes)}${result.failed.length ? `; ${result.failed.length} could not be deleted` : ""}.`);
   }
   printBuildDirs(result);
+  printTempBuildDirs(result);
   return result;
+}
+
+/** The text form of the temp-dir build-folder listing: no command, and no claim about who made them. */
+function printTempBuildDirs(result: GcResult): void {
+  if (!result.tempBuildDirs.length && !result.tempBuildDirsPartial) return;
+  info(
+    `Big build folders in the temp dir (biggest first; listed only). These are not Sparra's to delete — ` +
+      `check what made each one before removing it` +
+      // True whichever bound stopped it (time, an entry cap or the row cap), so no cause is named.
+      (result.tempBuildDirsPartial ? " — PARTIAL: the search stopped at one of its bounds, so some folders may be missing and sizes may be lower bounds" : "") +
+      (result.tempBuildDirs.length ? ":" : ".")
+  );
+  for (const d of result.tempBuildDirs) {
+    const modified = new Date(d.mtimeMs).toISOString().replace(/:\d\d\.\d+Z$/, "Z");
+    detail(`${formatBytes(d.sizeBytes).padStart(9)}  modified ${modified}  ${d.dir}  (${d.kind})${d.partial ? "  (partial)" : ""}`);
+  }
 }
 
 /** The text form of the build-folder listing (gc never deletes these). */

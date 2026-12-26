@@ -47,8 +47,10 @@ Classify from the canonical summary before changing the artifact:
   permission layer refused that many tool calls and the CLI words each refusal as the user's.
 - A refusal at launch (`disk.minFreeGb`): the message names the biggest build folders in this repo's
   unit worktrees and the `sparra role rm-worktree --name <n>` that removes a finished one; it names
-  `sparra gc --yes` only when gc has orphaned role scratch to reclaim. `sparra gc` lists both, deleting
-  nothing but orphans. Also `sparra worktree prune --merged --yes`, then rerun.
+  `sparra gc --yes` only when gc has orphaned role scratch to reclaim, and the biggest build folder in
+  the temp dir (not Sparra's to delete: check what made it before removing it). `sparra gc` lists the
+  scratch, the worktree build folders and the temp-dir build folders, deleting nothing but orphans.
+  Also `sparra worktree prune --merged --yes`, then rerun.
 - `errors` says "only the commands Sparra runs were isolated" (`scratchHome.session: "gates-only"`,
   Claude/agy): the judge's own Bash saw the real home. Check `guardedPathChanges`; on a write there,
   inspect the named path by hand (nothing is reverted) and prefer a Codex evaluator for that unit.
