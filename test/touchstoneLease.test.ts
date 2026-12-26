@@ -338,6 +338,37 @@ describe("A4 — boot through Touchstone", () => {
     }
   });
 
+  it("a hold that answers after Sparra gave up on it: the late lease is released and redacted, never handed over", async () => {
+    let answerLate: (r: TouchstoneCallResult) => void = () => {};
+    const f = fake((argv) => (argv[0] === "hold" ? new Promise<TouchstoneCallResult>((res) => (answerLate = res)) : (undefined as never)), { callTimeoutMs: 40 });
+    const r = await reserve(config(["Sim A"]), poolDeps(listing({ [A]: "Booted" }), f.deps));
+    expect(r.report.touchstone).toEqual({ lease: false, booted: false, problem: "timeout" });
+    expect(f.calls.find((c) => c.argv[0] === "hold")!.timeoutMs).toBeGreaterThan(40); // the CLI outlives Sparra's own wait
+    expect(f.argvs("release")).toEqual([]);
+    answerLate(ok({ leaseId: "LATE-LEASE-9", session: "s", epoch: 1, expiresAt: "later" }));
+    await vi.waitFor(() => expect(f.argvs("release")).toEqual([["release", "--lease", "LATE-LEASE-9"]]));
+    expect(redactLeaseSecrets("x LATE-LEASE-9 y")).toBe(`x ${LEASE_REDACTED} y`);
+    expect(r.config.build.env).not.toHaveProperty("TOUCHSTONE_LEASE");
+    r.release();
+    expect(f.argvs("release")).toHaveLength(1);
+  });
+
+  it("a late hold failure, and a hold that answers in time, release nothing extra", async () => {
+    let answerLate: (r: TouchstoneCallResult) => void = () => {};
+    const slow = fake((argv) => (argv[0] === "hold" ? new Promise<TouchstoneCallResult>((res) => (answerLate = res)) : (undefined as never)), { callTimeoutMs: 40 });
+    const r1 = await reserve(config(["Sim A"]), poolDeps(listing({ [A]: "Booted" }), slow.deps));
+    answerLate({ code: 1, stdout: JSON.stringify({ error: { code: "device_busy" } }), stderr: "" });
+    await new Promise((res) => setTimeout(res, 20));
+    expect(slow.argvs("release")).toEqual([]);
+    r1.release();
+    const quick = fake();
+    const r2 = await reserve(config(["Sim A"]), poolDeps(listing({ [A]: "Booted" }), quick.deps));
+    await new Promise((res) => setTimeout(res, 20));
+    expect(quick.argvs("release")).toEqual([]);
+    r2.release();
+    expect(quick.argvs("release")).toHaveLength(1);
+  });
+
   it("no simctl call beyond the one listing", async () => {
     const lister = listing({ [A]: "Shutdown" });
     const f = fake();

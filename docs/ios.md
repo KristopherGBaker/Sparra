@@ -267,7 +267,8 @@ exercise:
 - **Lease:** `touchstone hold <UDID> --for 10m --json` after the boot, renewed every 4 minutes on a
   timer that never keeps the process alive, and `touchstone release --lease …` (sync, at most 5 s)
   just before the reservation file is removed — on a normal end, `exit` and SIGINT/SIGTERM/SIGHUP. A
-  lease that is never released ends by itself 10 minutes after its last use.
+  lease that is never released ends by itself 10 minutes after its last use. A `hold` Sparra stopped
+  waiting for (30 s) is still listened to for another 30 s, and a lease it takes late is released.
 - **Hand-over:** `TOUCHSTONE_LEASE` goes everywhere `SIMULATOR` goes (session, gates, baselines,
   reruns, exercise tool), only while a lease is held. `touchstone run` reads it by itself; single
   commands (`tap`, `launch`, …) need `--lease "$TOUCHSTONE_LEASE"` — the generator task and the
@@ -303,10 +304,10 @@ exercise:
 
 Built from Touchstone's help text (2026.52.9) without a live `tsd`; check these once:
 
-- the JSON error envelope's shape, and where `device_busy` sits (top-level `code`, `error.code`, a
-  string `error`, or stderr text — Sparra accepts all four);
+- where `device_busy` sits (Sparra accepts a top-level `code`, `error.code`, a string `error`, or stderr
+  text). Checked on 2026.52.9 with an unknown UDID: `boot` and `hold` errors are
+  `{"error":{"code":"device_gone",…}}` on stdout with exit 1, and `--project` works after the command;
 - that `boot` before `hold` is the right order, and what `boot` prints for an already-booted device;
 - whether `hold` honours `TOUCHSTONE_WAIT_DEVICE` (Sparra strips it from its own calls either way);
-- `renew` exit codes (1 = lease ended) and `release` exit codes (0 released, 1 already gone, 64 none
-  or several named);
+- `renew` and `release` exit 0 on a live lease (checked on 2026.52.9: both exit 1 for an unknown one);
 - `tsd` reachability from a gate under `scratchHome` and from a Codex sandbox.

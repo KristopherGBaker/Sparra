@@ -49,6 +49,8 @@ export const TOUCHSTONE_RENEW_MS = 4 * 60_000;
 export const TOUCHSTONE_BUSY_COOLDOWN_MS = 30_000;
 /** Bound on `--version`, `hold` and `renew`. */
 export const TOUCHSTONE_CALL_TIMEOUT_MS = 30_000;
+/** How long a `hold` Sparra stopped waiting for may still run, so a lease it takes late is released. */
+export const TOUCHSTONE_LATE_HOLD_MS = 30_000;
 /** Bound on `boot` (a cold simulator boot is slow). */
 export const TOUCHSTONE_BOOT_TIMEOUT_MS = 180_000;
 /** Bound on the sync `release` (it may run on a signal exit). */
@@ -370,21 +372,29 @@ export async function prepareTouchstone(opts: {
   return touchstoneSession(bin, callEnv, opts, deps);
 }
 
-/** Race a runner call against the module's own (unref'd) timer: never hangs past `timeoutMs`. */
+/** Race a runner call against the module's own (unref'd) timer: never hangs past `timeoutMs`. With
+ *  `late`, the call itself may run `late.graceMs` longer, and an answer that arrives after the timer
+ *  goes to `late.onResult` instead of being lost. */
 async function boundedCall(
   run: TouchstoneRunner,
   bin: string,
   argv: readonly string[],
-  opts: TouchstoneCallOpts
+  opts: TouchstoneCallOpts,
+  late?: { graceMs: number; onResult: (r: TouchstoneCallResult) => void }
 ): Promise<TouchstoneCallResult> {
+  let gaveUp = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<TouchstoneCallResult>((resolve) => {
-    timer = setTimeout(() => resolve({ code: null, stdout: "", stderr: "", timedOut: true }), opts.timeoutMs);
+    timer = setTimeout(() => {
+      gaveUp = true;
+      resolve({ code: null, stdout: "", stderr: "", timedOut: true });
+    }, opts.timeoutMs);
     (timer as { unref?: () => void }).unref?.();
   });
   const ran = Promise.resolve()
-    .then(() => run(bin, argv, opts))
+    .then(() => run(bin, argv, late ? { ...opts, timeoutMs: opts.timeoutMs + late.graceMs } : opts))
     .catch((e: unknown): TouchstoneCallResult => ({ code: null, stdout: "", stderr: "", error: (e as Error)?.message ?? String(e) }));
+  if (late) void ran.then((r) => (gaveUp ? late.onResult(r) : undefined));
   try {
     return await Promise.race([ran, expired]);
   } finally {
@@ -449,6 +459,15 @@ function touchstoneSession(
     }
   };
 
+  // A `hold` that answers after Sparra gave up on it took a lease nobody would renew or release: it
+  // would block other Touchstone clients, and this run's own gates, until it idles out. Give it back.
+  const releaseLateLease = (r: TouchstoneCallResult): void => {
+    const leaseId = touchstoneFailureCode(r) ? undefined : parseJsonObject(r.stdout)?.leaseId;
+    if (!validLeaseId(leaseId)) return;
+    registerLeaseSecret(leaseId);
+    void call(["release", "--lease", leaseId], releaseTimeoutMs);
+  };
+
   const hooks: ReservationHooks = {
     skip: (sim) => {
       const until = busyUntil.get(sim.udid);
@@ -472,7 +491,10 @@ function touchstoneSession(
         bootedByTsd.set(sim.udid, answer?.bootedByTsd === true);
       }
       const booted = bootedByTsd.get(sim.udid) ?? false;
-      const r = await call(["hold", sim.udid, "--for", TOUCHSTONE_LEASE_FOR, "--json"], callTimeoutMs);
+      const r = await boundedCall(
+        run, bin, ["hold", sim.udid, "--for", TOUCHSTONE_LEASE_FOR, "--json"], { env: callEnv, timeoutMs: callTimeoutMs },
+        { graceMs: TOUCHSTONE_LATE_HOLD_MS, onResult: releaseLateLease }
+      );
       const failed = touchstoneFailureCode(r);
       if (failed === "device_busy") return busy(sim);
       const leaseId = failed ? undefined : parseJsonObject(r.stdout)?.leaseId;
