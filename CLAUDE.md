@@ -16,7 +16,7 @@ npm link              # put `sparra` on PATH (once)
 make mods-check       # validate + test the Claude Code mods in mods/ (claude CLI; not part of npm test)
 make agy-check        # stage + validate the generated Antigravity (agy) plugin (agy CLI; not part of npm test)
 make version          # current + next calendar version (YYYY.WW.N: ISO week-year, ISO week, release in that week)
-make bump-version     # write the next one into package.json + package-lock.json (VERSION=… to override)
+make bump-version     # write the next one into package.json + package-lock.json (VERSION=… to override; a release runs it, see Git)
 ```
 
 No build step — bins run the TypeScript directly via `tsx` (`type: module`, `.ts` imports use explicit extensions). **Always run `npm run typecheck && npm test` before committing.**
@@ -64,7 +64,13 @@ Every suite that spawns the **real CLI / a `--import tsx` subprocess** (Unix-soc
 
 Do feature work on a `sparra/<topic>` branch, then fast-forward merge to `main` (never commit directly to `main`). Use **conventional commits**; end commit messages with the `Claude-Session:` footer. Commit/push only when the user asks.
 
-**Releases** use calendar versions, `YYYY.WW.N` (the scheme Silverpoint uses): `make bump-version`, commit, fast-forward `main`, push, then `gh release create <version> --target <full sha>` (tag = the bare version, no `v`). The plugin's `.claude-plugin/marketplace.json` version is separate (a cachebuster bumped with skill changes).
+**Releases** go through **Shukka** (project `sparra`; its MCP tools `plan_release` / `start_release`, or the `shukka` CLI), only when the user asks; never run the steps by hand. Versions are calendar versions, `YYYY.WW.N` (the scheme Silverpoint uses; `make version` prints the next one); the tag is the bare version, no `v`.
+
+1. Write the release text in `notes/<version>.md` (it becomes the GitHub release's body as is, so no title line), let the user read it, and commit it to `main`. Start from a clean `main` that is level with or ahead of origin.
+2. Plan, then start the release. Shukka runs `make check`, `make bump-version`, commits `chore: release <version>` and tags it, all locally.
+3. Pushing `main` with the tag, and then `gh release create`, each wait for the user's approval in the Shukka dashboard: say so and stop there.
+
+If Shukka is unreachable, say so and ask. The recipe is `Recipes/sparra.json` in the Shukka repo. The plugin's `.claude-plugin/marketplace.json` version is separate (a cachebuster bumped with skill changes); a release doesn't touch it.
 
 ## ⚠️ Keep docs in sync with feature work
 
