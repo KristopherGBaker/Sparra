@@ -29,6 +29,9 @@ import { StateStore } from "../src/state.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
+import type { GateSlotDeps } from "../src/build/gateSlot.ts";
+import { stringProcessEnv } from "../src/build/env.ts";
+import { verifyTimeoutMs } from "../src/build/exec.ts";
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -921,6 +924,89 @@ describe("failingGateBaselineBlock — reruns failing evidence gates at the base
     expect(() => validateBaselineFailingGates({ ctx, roleKind: "evaluator", baselineFailingGates: true })).toThrow(/requires evalBaseRef/);
     expect(() => validateBaselineFailingGates({ ctx, roleKind: "evaluator", baselineFailingGates: true, evalBaseRef: "main" })).not.toThrow();
     expect(() => validateBaselineFailingGates({ ctx, roleKind: "generator" })).not.toThrow();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("build.serialGates — the verified baseline holds the machine-wide gate slot (fk-queue)", () => {
+  const HOST = os.hostname();
+  const slotDeps = (dir: string, over: Partial<GateSlotDeps> = {}): GateSlotDeps => ({
+    dir, pid: 740_001, host: HOST, isAlive: () => true, startIdentity: () => "s", env: {}, log: () => {}, warn: () => {}, ...over,
+  });
+
+  it("A1: off — the runner gets the same args as before (no env when none was given), and nothing is created", async () => {
+    const { ctx, dir } = await makeCtx(["npm test"]);
+    const args: unknown[][] = [];
+    const deps = fakeDeps({ runCommandFn: async (...a) => (args.push(a), { exitCode: 0, combined: "ok" }) });
+    await computeVerifiedBaseline(ctx, dir, "npm test", "HEAD~1", deps);
+    expect(args).toEqual([["npm test", "/tmp/fake-baseline-wt", ["npm test"], 300_000]]);
+    expect(fs.existsSync(process.env.SPARRA_GATE_SLOT_DIR!)).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A2/A4/A10: on — the slot is held while the baseline runs, the full timeout is passed, and the env carries the marker over the inherited env", async () => {
+    process.env.BASESLOT_SENTINEL = "kept";
+    try {
+      for (const buildEnv of [undefined, { CI: "1" }]) {
+        const { ctx, dir } = await makeCtx(["npm test"]);
+        ctx.config.build.serialGates = true;
+        if (buildEnv) ctx.config.build.env = buildEnv;
+        const slot = fs.mkdtempSync(path.join(os.tmpdir(), "gate-slot-base-"));
+        let seen: { pid: number; timeoutMs?: number; env?: Record<string, string> } | undefined;
+        const deps = fakeDeps({
+          runCommandFn: async (_cmd, _cwd, _allow, timeoutMs, env) => {
+            seen = { pid: JSON.parse(fs.readFileSync(path.join(slot, "slot.json"), "utf8")).pid, timeoutMs, env };
+            return { exitCode: 0, combined: "ok" };
+          },
+          gateSlotDeps: slotDeps(slot),
+        });
+        const manifest = await computeVerifiedBaseline(ctx, dir, "npm test", "HEAD~1", deps, buildEnv ? { ...stringProcessEnv(), ...buildEnv } : undefined);
+        expect(manifest).toContain("exit code: 0");
+        expect(seen!.pid).toBe(740_001);
+        expect(seen!.timeoutMs).toBe(verifyTimeoutMs(ctx.config.build));
+        expect(seen!.env!.SPARRA_GATE_SLOT_HELD).toBe("1");
+        expect(seen!.env!.PATH).toBe(process.env.PATH);
+        expect(seen!.env!.BASESLOT_SENTINEL).toBe("kept");
+        if (buildEnv) expect(seen!.env!.CI).toBe("1");
+        expect(fs.existsSync(path.join(slot, "slot.json"))).toBe(false);
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      delete process.env.BASESLOT_SENTINEL;
+    }
+  });
+
+  it("A7: in a runRole evaluator run the gate-slot wait ends before the session starts (no session open while waiting)", async () => {
+    const { ctx, dir } = await makeCtx(["npm test"]);
+    ctx.config.build.serialGates = true;
+    const slot = fs.mkdtempSync(path.join(os.tmpdir(), "gate-slot-base-"));
+    fs.writeFileSync(path.join(slot, "slot.json"), JSON.stringify({ v: 1, kind: "gate-slot", pid: 999_994, host: HOST, startId: "s", token: "held", createdAt: "t" }));
+    const events: string[] = [];
+    let t = 0;
+    const gateSlotDeps = slotDeps(slot, {
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+        events.push("waiting");
+        if (t >= 9_000) fs.rmSync(path.join(slot, "slot.json"), { force: true });
+      },
+    });
+    const rec = recorder();
+    const provDeps: EvalProvenanceDeps = { headFn: () => "aaaa", resolveRefFn: () => BASE_SHA, diffNamesFn: () => [], wipFn: () => [] };
+    await runRole({
+      ctx,
+      roleKind: "evaluator",
+      brief: "grade",
+      evalBaseRef: "HEAD~1",
+      baselineCommand: "npm test",
+      provenanceDeps: provDeps,
+      baselineCommandDeps: fakeDeps({ runCommandFn: async () => (events.push("gate"), { exitCode: 0, combined: "ok" }), gateSlotDeps }),
+      runSessionFn: async (p) => (events.push("session"), rec.fn(p)),
+    });
+    expect(events.filter((e) => e === "waiting").length).toBeGreaterThanOrEqual(9);
+    const firstSession = events.indexOf("session");
+    expect(firstSession).toBeGreaterThan(events.lastIndexOf("waiting"));
+    expect(events.indexOf("gate")).toBeLessThan(firstSession);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

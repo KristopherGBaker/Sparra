@@ -1149,3 +1149,70 @@ describe("runVerifyCommand — Touchstone lease redaction (sp-touchstone A12)", 
     }
   }, 30_000);
 });
+
+describe("rerunVerifyCommands — withSlot (build.serialGates): no load and no timeout while waiting (fk-queue A19)", () => {
+  const ran = (command: string): ExecOutcome => ({ ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false });
+
+  /** The pre-knob call: no `withSlot`. Every exec/load call is logged with its arguments. */
+  const drivePlain = async () => {
+    const events: string[] = [];
+    const execArgs: unknown[] = [];
+    const loadArgs: unknown[] = [];
+    const exec = async (ws: string, command: string, opts?: { allowPrefixes?: string[]; env?: Record<string, string>; timeoutMs?: number }) => {
+      execArgs.push([ws, command, opts]);
+      events.push("exec");
+      return ran(command);
+    };
+    const spawnLoad = (o?: { maxMs?: number }): LoadHandle => {
+      loadArgs.push(o);
+      events.push("load");
+      return { stop: () => void events.push("stop") };
+    };
+    await rerunVerifyCommands("/ws", ["npm test"], 2, exec, ["npm test"], { CI: "1" }, { enabled: true, spawnLoad }, 900_000);
+    return { events, execArgs, loadArgs };
+  };
+
+  it("the slot is taken first, then the load starts, then the run — maxMs and timeoutMs are the full timeout; absent → the same calls as before", async () => {
+    const WAIT_MS = 42_000; // N fake-clock seconds of waiting per slot, during which nothing may start
+    const clock = { t: 0, held: false };
+    const events: string[] = [];
+    const loadArgs: unknown[] = [];
+    const timeouts: unknown[] = [];
+    const exec = async (_ws: string, command: string, opts?: { timeoutMs?: number }) => {
+      timeouts.push(opts?.timeoutMs);
+      events.push(`exec@${clock.t}:${clock.held ? "held" : "NOT-HELD"}`);
+      return ran(command);
+    };
+    const spawnLoad = (o?: { maxMs?: number }): LoadHandle => {
+      loadArgs.push(o);
+      events.push(`load@${clock.t}:${clock.held ? "held" : "NOT-HELD"}`);
+      return { stop: () => void events.push(`stop:${clock.held ? "held" : "NOT-HELD"}`) };
+    };
+    const wrap = async <T>(run: () => Promise<T>): Promise<T> => {
+      events.push(`wait-from@${clock.t}`);
+      clock.t += WAIT_MS;
+      clock.held = true;
+      try {
+        return await run();
+      } finally {
+        clock.held = false;
+      }
+    };
+    const res = await rerunVerifyCommands("/ws", ["npm test"], 2, exec, ["npm test"], undefined, { enabled: true, spawnLoad }, 900_000, wrap);
+    expect(res[0]!.status).toBe("ok");
+    expect(events).toEqual([
+      "wait-from@0", "exec@42000:held",
+      "wait-from@42000", "exec@84000:held",
+      "wait-from@84000", "load@126000:held", "exec@126000:held", "stop:held",
+    ]);
+    expect(loadArgs).toEqual([{ maxMs: 900_000 }]);
+    expect(timeouts).toEqual([900_000, 900_000, 900_000]);
+
+    // withSlot absent: the same call order and arguments as before the knob.
+    const plain = await drivePlain();
+    expect(plain.events).toEqual(["exec", "exec", "load", "exec", "stop"]);
+    expect(plain.loadArgs).toEqual([{ maxMs: 900_000 }]);
+    const opts = { allowPrefixes: ["npm test"], env: { CI: "1" }, timeoutMs: 900_000 };
+    expect(plain.execArgs).toEqual([["/ws", "npm test", opts], ["/ws", "npm test", opts], ["/ws", "npm test", opts]]);
+  });
+});

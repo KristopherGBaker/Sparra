@@ -1045,6 +1045,84 @@ describe("cmdBuild — flakiness RERUN gate (Q3)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("fk-queue A1: build.serialGates off — the rerun env is unchanged (no marker) and no slot dir is created", async () => {
+    const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+    expect(ctx.config.build.serialGates).toBe(false);
+    const envs: (Record<string, string> | undefined)[] = [];
+    const deps: Partial<BuildDeps> = {
+      ...baseDeps(),
+      negotiateContract: contractWithVerify,
+      decompose: async () => one,
+      generateItem: async () => genOut(),
+      evaluateItem: async () => evalOut(true),
+      execVerifyCommand: async (_ws, command, o) => (envs.push(o?.env), { ran: true as const, command, exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+    };
+    await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+    expect(envs.length).toBeGreaterThanOrEqual(2);
+    expect(envs.every((e) => e === undefined)).toBe(true); // empty build.env → the executor default, as before
+    expect(fs.existsSync(process.env.SPARRA_GATE_SLOT_DIR!)).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("fk-queue A2/A10: build.serialGates on — every rerun (and the load pass) holds the slot with the marker env; the contract probe holds none", async () => {
+    process.env.BUILDSLOT_SENTINEL = "kept";
+    try {
+      for (const buildEnv of [undefined, { CI: "1" }]) {
+        const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
+        ctx.config.build.serialGates = true;
+        ctx.config.build.flakinessLoadRerun = true;
+        if (buildEnv) ctx.config.build.env = buildEnv;
+        const slotDir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-slot-build-"));
+        const slotFile = path.join(slotDir, "slot.json");
+        const held = () => (fs.existsSync(slotFile) ? (JSON.parse(fs.readFileSync(slotFile, "utf8")) as { pid: number; token: string }) : undefined);
+        let phase = "probe";
+        const runs: { phase: string; holder?: { pid: number; token: string }; env?: Record<string, string> }[] = [];
+        const loads: (number | undefined)[] = [];
+        const deps: Partial<BuildDeps> = {
+          ...baseDeps(),
+          negotiateContract: async (...args: unknown[]) => {
+            const probe = args[7] as BuildDeps["execVerifyCommand"];
+            await probe(dir, "npm test", { allowPrefixes: [], timeoutMs: 1_000 });
+            phase = "rerun";
+            return contractWithVerify();
+          },
+          decompose: async () => one,
+          generateItem: async () => genOut(),
+          evaluateItem: async () => evalOut(true),
+          execVerifyCommand: async (_ws, command, o) => {
+            runs.push({ phase, holder: held(), env: o?.env });
+            return { ran: true as const, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          spawnLoad: () => {
+            loads.push(held()?.pid);
+            return { stop() {} };
+          },
+          gateSlotDeps: { dir: slotDir, pid: 750_001, isAlive: () => true, startIdentity: () => "s", env: {}, log: () => {}, warn: () => {} },
+        };
+        await cmdBuild(ctx, { workspaceOverride: dir }, deps);
+        const probe = runs.filter((r) => r.phase === "probe");
+        const reruns = runs.filter((r) => r.phase === "rerun");
+        expect(probe).toHaveLength(1);
+        expect(probe[0]!.holder).toBeUndefined(); // the contract-agreement probe is not a grade gate
+        expect(reruns).toHaveLength(3); // 2 quiet reruns + the load pass
+        expect(reruns.every((r) => r.holder?.pid === 750_001)).toBe(true);
+        expect(new Set(reruns.map((r) => r.holder!.token)).size).toBe(3); // per command
+        expect(loads).toEqual([750_001]); // the load started inside the slot
+        for (const r of reruns) {
+          expect(r.env!.SPARRA_GATE_SLOT_HELD).toBe("1");
+          expect(r.env!.PATH).toBe(process.env.PATH);
+          expect(r.env!.BUILDSLOT_SENTINEL).toBe("kept");
+          if (buildEnv) expect(r.env!.CI).toBe("1");
+        }
+        expect(fs.existsSync(slotFile)).toBe(false);
+        expect(ctx.store.data.build.items["item-001"]!.status).toBe("passed");
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      delete process.env.BUILDSLOT_SENTINEL;
+    }
+  });
+
   it("(b) deterministic nonzero across ALL reruns → demoted as failing-as-shipped", async () => {
     const { ctx, dir } = await makeCtx({ maxBudgetUsdPerItem: 0, maxRoundsPerItem: 1 });
     const exec = scriptedExec([1, 1]);

@@ -394,6 +394,14 @@ export interface SparraConfig {
      */
     flakinessLoadRerun: boolean;
     /**
+     * Run gates one at a time on this machine. When on, every gate the RUNNER runs for a grade (the
+     * evidence bundle's commands + reruns, the verified baseline, the flakiness rerun gate) holds one
+     * user-level, machine-wide slot while that one command runs (src/build/gateSlot.ts). The wait is
+     * bounded and never counts toward the gate's timeout. Commands a model runs in its own session are
+     * not covered. Off by default → nothing is created, read or waited for. See docs/configuration.md.
+     */
+    serialGates: boolean;
+    /**
      * On item terminal (pass or fail) distill ONE transferable TECHNIQUE — what FIXED (or was tried
      * on) the item — from the item's durable round history and append it to memory.md as a marked,
      * holdout-redacted `note` learning, within the existing memory caps. Deterministic (no model
@@ -722,6 +730,8 @@ export function defaultConfig(): SparraConfig {
       // Off by default so Sparra's own CI is unaffected; opting in adds a concurrent-CPU-load
       // rerun so a suite that only times out under machine load is caught deterministically.
       flakinessLoadRerun: false,
+      // Off by default: opting in serializes the runner's gates across role-runs on this machine.
+      serialGates: false,
       // Off by default: opting in appends one distilled, transferable technique note per item terminal.
       distillTechnique: false,
       // On by default: a failed/over-budget item ends holding its BEST round's code, not its last.
@@ -809,6 +819,7 @@ export function configFromParsed(parsed: unknown, configPath: string): SparraCon
   validateEvaluatorModeKnob(current);
   validateMaxUnrunFractionKnob(current, configPath);
   validateEvaluatorHomeKnobs(current, configPath);
+  validateSerialGatesKnob(current, configPath);
   validateVerifyTimeoutKnob(current, configPath);
   validateIdleTimeoutKnob(current, configPath);
   validateSimulatorPoolKnobs(current, configPath);
@@ -922,6 +933,14 @@ function validateEvaluatorHomeKnobs(parsed: unknown, configPath: string): void {
       throw new Error(`${configPath}: evaluator.guardPaths must be a list of non-empty paths, got ${JSON.stringify(v)}`);
     }
   }
+}
+
+/** `build.serialGates` must be a real boolean, like `evaluator.scratchHome`: a string `"false"`, `1`
+ *  or `null` must never read as on — checked on the raw value, before the merge. */
+function validateSerialGatesKnob(parsed: unknown, configPath: string): void {
+  if (!isMap(parsed) || !isMap(parsed.build) || !("serialGates" in parsed.build)) return;
+  const v = parsed.build.serialGates;
+  if (typeof v !== "boolean") throw new Error(`${configPath}: build.serialGates must be true or false, got ${JSON.stringify(v)}`);
 }
 
 /** A removed key, addressed by a dotted path of any depth (`build.refute`). */

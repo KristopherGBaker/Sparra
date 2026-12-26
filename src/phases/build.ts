@@ -55,6 +55,7 @@ import {
   type LoadSpawner,
 } from "../build/exec.ts";
 import { mergedBuildEnv } from "../build/env.ts";
+import { gateSlotApplies, gateSlotEnv, withGateSlot, type GateSlotDeps } from "../build/gateSlot.ts";
 import {
   writeContractPause,
   writeRoundPause,
@@ -117,6 +118,8 @@ export interface BuildDeps {
   /** Concurrent-load spawner for the rerun gate's opt-in load pass (absent → `spawnCpuLoad`);
    *  injectable so a test can observe the `maxMs` the gate hands it without spawning workers. */
   spawnLoad?: LoadSpawner;
+  /** Gate-slot seams for the rerun gate (`build.serialGates` on only; absent → defaults). */
+  gateSlotDeps?: GateSlotDeps;
   /** Config-gated post-accept measure step (injectable so build.test.ts can fake the whole run). */
   measureAccepted: typeof measureAcceptedItem;
   /** Best-effort structured stop-report writer for terminal non-pass outcomes. Injectable so a test
@@ -1699,12 +1702,15 @@ async function runBuild(
             FLAKINESS_RERUNS,
             d.execVerifyCommand,
             ctx.config.build.verifyCommands, // explicit opt-in past the executor's argv[0] allowlist
-            mergedBuildEnv(simCtx(evSim).config), // the evaluator's reservation covers its reruns
+            // The evaluator's reservation covers its reruns; `build.serialGates` adds the nesting marker.
+            gateSlotEnv(ctx.config, mergedBuildEnv(simCtx(evSim).config)),
             // Opt-in concurrent-load pass — surfaces a suite that only times out under machine
             // load. No-op unless build.flakinessLoadRerun is on (default off keeps CI unaffected).
             { enabled: ctx.config.build.flakinessLoadRerun, spawnLoad: d.spawnLoad },
             // build.verifyTimeoutSeconds bounds every rerun (and the load workers' lifetime).
-            verifyTimeoutMs(ctx.config.build)
+            verifyTimeoutMs(ctx.config.build),
+            // `build.serialGates`: each rerun (a load pass as one unit) holds the machine-wide gate slot.
+            gateSlotApplies(ctx.config) ? async (run) => (await withGateSlot(ctx.config, run, d.gateSlotDeps)).value : undefined
           )
         ).filter((r) => r.status !== "ok");
         evSim?.release();

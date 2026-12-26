@@ -1,14 +1,25 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { SparraConfig } from "../config.ts";
-import { addExitSignalCleanup, pidIsAlive, type ProcessLike } from "../util/scratch.ts";
-import { installGroupExitCleanup } from "../util/procGroup.ts";
+import type { ProcessLike } from "../util/scratch.ts";
 import { info } from "../util/log.ts";
 import { sleep as defaultSleep } from "../util/sleep.ts";
 import { prepareTouchstone, TOUCHSTONE_LEASE_ENV, touchstoneLeaseText, type TouchstoneDeps, type TouchstoneReport } from "./touchstoneLease.ts";
+import {
+  installReservationReleaseOnExit,
+  prepareReservationDir,
+  releaseReservation,
+  resetReservationCoreForTests,
+  resolveReservation,
+  tryReserveKey,
+  type ReservationRead,
+  type ReservationStat,
+  type ResolvedReservation,
+} from "./reservation.ts";
+
+export { processStartIdentity, type ReservationStat } from "./reservation.ts";
 
 /**
  * The iOS simulator pool (`exercise.ios.simulators`): each generator/evaluator role-run that can
@@ -25,7 +36,8 @@ import { prepareTouchstone, TOUCHSTONE_LEASE_ENV, touchstoneLeaseText, type Touc
  *     -destination "platform=iOS Simulator,name=…"` matches names only (a UDID needs `id=`), so the
  *     handed-over `SIMULATOR` is always the name and a shared name would be ambiguous there.
  *   - Reservations are USER-LEVEL (one dir shared by every repo, worktree and Sparra process on the
- *     Mac), one file per UDID. A file is created atomically: written in full under a temp name, then
+ *     Mac), one file per UDID, through the exclusive-reservation core shared with the gate slot
+ *     (src/build/reservation.ts). A file is created atomically: written in full under a temp name, then
  *     hard-linked into place (`link` fails if the name exists), so no reader ever sees half a record.
  *   - A record carries pid + host + the process's start identity (defeats pid reuse) + a random
  *     token. A dead owner — or a live pid whose start identity differs — is taken over. Exactly one
@@ -56,8 +68,6 @@ export const DEFAULT_SIMULATOR_ENV = "SIMULATOR";
 export const SIMULATOR_WAIT_MAX_MS = 30 * 60_000;
 /** How often a waiting run re-checks the pool. */
 export const SIMULATOR_POLL_MS = 2_000;
-/** Stale temp/marker files older than this are swept from the reservation dir. */
-const LITTER_MAX_AGE_MS = 24 * 3_600_000;
 /** The one simctl argv this unit runs. */
 export const SIMCTL_LIST_ARGV = ["xcrun", "simctl", "list", "devices", "available", "--json"] as const;
 /** Pool entries and resolved names: letters, digits, space, `.`, `_`, `(`, `)`, `-`; no leading or
@@ -130,13 +140,6 @@ export interface SimctlResult {
 }
 
 export type SimctlLister = (argv: readonly string[]) => SimctlResult | Promise<SimctlResult>;
-
-/** The slice of `fs.Stats` the ownership checks read. */
-export interface ReservationStat {
-  uid: number;
-  isFile(): boolean;
-  isSymbolicLink(): boolean;
-}
 
 /** Injectable seams. Tests inject the listing, clock, liveness and dir; none ever runs real simctl. */
 export interface SimulatorPoolDeps {
@@ -365,117 +368,12 @@ interface ReservationRecord {
   createdAt: string;
 }
 
-type ReadResult = { kind: "missing" } | { kind: "foreign"; reason: string } | { kind: "record"; rec: ReservationRecord };
+type ReadResult = ReservationRead<ReservationRecord>;
+type Resolved = ResolvedReservation;
 
-let ownStartId: string | undefined | null = null;
-
-/** A process's start identity: `/proc/<pid>/stat` starttime on Linux, else `ps -o lstart=`. */
-export function processStartIdentity(pid: number): string | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (fields[19]) return `linux:${fields[19]}`;
-  } catch {
-    // not Linux (or no procfs) — fall through to ps
-  }
-  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } });
-  const out = (r.stdout ?? "").trim();
-  return r.status === 0 && out ? `ps:${out}` : undefined;
-}
-
-interface Resolved {
-  dir: string;
-  host: string;
-  pid: number;
-  uid?: number;
-  isAlive: (pid: number) => boolean;
-  startIdentity: (pid: number) => string | undefined;
-  lstat: (p: string) => ReservationStat;
-  selfStart: string | undefined;
-}
-
+/** The core's seams (src/build/reservation.ts) for this pool's dir: one `<udid>.json` per simulator. */
 function resolveDeps(deps: SimulatorPoolDeps): Resolved {
-  const startIdentity = deps.startIdentity ?? processStartIdentity;
-  const pid = deps.pid ?? process.pid;
-  let selfStart: string | undefined;
-  if (deps.startIdentity || deps.pid !== undefined) selfStart = startIdentity(pid);
-  else {
-    if (ownStartId === null) ownStartId = startIdentity(pid);
-    selfStart = ownStartId;
-  }
-  return {
-    dir: deps.dir ?? defaultReservationsDir(deps.env),
-    host: deps.host ?? os.hostname(),
-    pid,
-    uid: "uid" in deps ? deps.uid : process.getuid?.(),
-    isAlive: deps.isAlive ?? pidIsAlive,
-    startIdentity,
-    lstat: deps.lstat ?? ((p: string) => fs.lstatSync(p)),
-    selfStart,
-  };
-}
-
-const recordFile = (dir: string, udid: string): string => path.join(dir, `${udid}.json`);
-const markerFile = (dir: string, udid: string, token: string): string => path.join(dir, `${udid}.reap-${token}`);
-
-function readRecord(file: string, r: Resolved): ReadResult {
-  let st: ReservationStat;
-  try {
-    st = r.lstat(file);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
-    return { kind: "foreign", reason: "cannot be stat'ed" };
-  }
-  if (st.isSymbolicLink()) return { kind: "foreign", reason: "the reservation file is a symlink" };
-  if (!st.isFile()) return { kind: "foreign", reason: "the reservation file is not a regular file" };
-  if (r.uid !== undefined && st.uid !== r.uid) return { kind: "foreign", reason: `the reservation file is owned by uid ${st.uid}` };
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
-    return { kind: "foreign", reason: "the reservation file cannot be read" };
-  }
-  try {
-    const o = JSON.parse(raw) as Partial<ReservationRecord>;
-    if (typeof o.pid === "number" && Number.isInteger(o.pid) && typeof o.host === "string" && typeof o.token === "string" && o.token) {
-      return { kind: "record", rec: o as ReservationRecord };
-    }
-  } catch {
-    // fall through
-  }
-  return { kind: "foreign", reason: "the reservation file is not a Sparra record" };
-}
-
-/** True when the record's owner is provably gone: same host and the pid is dead, or the pid is live
- *  but belongs to a different process (start identity mismatch). Another host is never judged. */
-function isStale(rec: ReservationRecord, r: Resolved): boolean {
-  if (rec.host !== r.host) return false;
-  if (rec.pid === r.pid) return rec.startId !== undefined && r.selfStart !== undefined && rec.startId !== r.selfStart;
-  if (!r.isAlive(rec.pid)) return true;
-  if (rec.startId === undefined) return false;
-  const now = r.startIdentity(rec.pid);
-  return now !== undefined && now !== rec.startId;
-}
-
-/** Write `rec` in full under a temp name, then hard-link it to `file`. False when `file` exists. */
-function linkExclusive(dir: string, file: string, rec: object): boolean {
-  const tmp = path.join(dir, `.tmp-${randomUUID()}`);
-  fs.writeFileSync(tmp, `${JSON.stringify(rec)}\n`, { flag: "wx", mode: 0o600 });
-  try {
-    fs.linkSync(tmp, file);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw e;
-  } finally {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // already gone
-    }
-  }
+  return resolveReservation(deps, deps.dir ?? defaultReservationsDir(deps.env));
 }
 
 function newRecord(sim: ReservedSimulator, meta: ReservationMeta, r: Resolved): ReservationRecord {
@@ -491,31 +389,6 @@ function newRecord(sim: ReservedSimulator, meta: ReservationMeta, r: Resolved): 
     ...(meta.role ? { role: meta.role } : {}),
     createdAt: new Date().toISOString(),
   };
-}
-
-/**
- * Remove the stale record `stale` from `<udid>.json` — only as the ONE taker that wins the marker
- * chain `reap-<stale token>` → `reap-<dead reaper's token>` → … Returns `removed` (we removed it),
- * `gone` (we won, but the file had already changed — retry the acquire), or `lost` (a live taker is on it).
- */
-function reap(sim: ReservedSimulator, stale: ReservationRecord, meta: ReservationMeta, r: Resolved): "removed" | "gone" | "lost" {
-  const file = recordFile(r.dir, sim.udid);
-  let gen = stale.token;
-  for (let depth = 0; depth < 8; depth++) {
-    const marker = markerFile(r.dir, sim.udid, gen);
-    if (linkExclusive(r.dir, marker, newRecord(sim, meta, r))) {
-      const cur = readRecord(file, r);
-      if (cur.kind === "record" && cur.rec.token === stale.token) {
-        fs.unlinkSync(file);
-        return "removed";
-      }
-      return "gone";
-    }
-    const m = readRecord(marker, r);
-    if (m.kind !== "record" || !isStale(m.rec, r)) return "lost";
-    gen = m.rec.token;
-  }
-  return "lost";
 }
 
 export interface ReservationMeta {
@@ -561,46 +434,14 @@ function tryReserveResolved(
   meta: ReservationMeta,
   r: Resolved
 ): { ok: true; token: string; file: string } | { ok: false; holder: SimulatorHolder } {
-  const file = recordFile(r.dir, sim.udid);
-  let last: ReadResult = { kind: "missing" };
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const rec = newRecord(sim, meta, r);
-    if (linkExclusive(r.dir, file, rec)) return { ok: true, token: rec.token, file };
-    last = readRecord(file, r);
-    if (last.kind === "missing") continue;
-    if (last.kind === "foreign" || !isStale(last.rec, r)) return { ok: false, holder: holderOf(sim, last) };
-    if (reap(sim, last.rec, meta, r) === "lost") return { ok: false, holder: holderOf(sim, last) };
-  }
-  return { ok: false, holder: holderOf(sim, last) };
+  // `<udid>.json`, taken over through `<udid>.reap-<token>` when its owner is provably gone.
+  const got = tryReserveKey<ReservationRecord>(sim.udid, () => newRecord(sim, meta, r), r);
+  return got.ok ? got : { ok: false, holder: holderOf(sim, got.read) };
 }
 
 /** Make (0700) and check the reservation dir, and sweep day-old temp/marker litter it owns. */
 function prepareDir(r: Resolved): void {
-  fs.mkdirSync(r.dir, { recursive: true, mode: 0o700 });
-  const st = fs.lstatSync(r.dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new SimulatorPoolError("config", `simulator reservation dir ${r.dir} is not a real directory`);
-  }
-  if (r.uid !== undefined && st.uid !== r.uid) {
-    throw new SimulatorPoolError("config", `simulator reservation dir ${r.dir} is owned by uid ${st.uid}, not this user`);
-  }
-  let names: string[] = [];
-  try {
-    names = fs.readdirSync(r.dir);
-  } catch {
-    return;
-  }
-  const cutoff = Date.now() - LITTER_MAX_AGE_MS;
-  for (const n of names) {
-    if (!n.startsWith(".tmp-") && !n.includes(".reap-")) continue;
-    const p = path.join(r.dir, n);
-    try {
-      const s = fs.lstatSync(p);
-      if (s.isFile() && (r.uid === undefined || s.uid === r.uid) && s.mtimeMs < cutoff) fs.unlinkSync(p);
-    } catch {
-      // raced with another sweeper
-    }
-  }
+  prepareReservationDir(r, "simulator reservation dir", (msg) => new SimulatorPoolError("config", msg));
 }
 
 // ── Held reservations + release ──────────────────────────────────────────────────────────────
@@ -633,14 +474,7 @@ function releaseHeld(h: Held): boolean {
   } catch {
     // a lease hook must never keep the reservation
   }
-  const cur = readRecord(h.file, h.r);
-  if (cur.kind !== "record" || cur.rec.token !== h.token) return false;
-  try {
-    fs.unlinkSync(h.file);
-    return true;
-  } catch {
-    return false;
-  }
+  return releaseReservation(h.file, h.token, h.r);
 }
 
 /** Synchronously release every reservation this process holds and end every wait. Safe on `exit`. */
@@ -662,20 +496,14 @@ export function installSimulatorReleaseOnExit(
   proc: ProcessLike = process as unknown as ProcessLike,
   release: () => unknown = releaseAllSimulatorsSync
 ): void {
-  if (exitInstalledOn.has(proc)) return;
-  exitInstalledOn.add(proc);
-  installGroupExitCleanup(proc);
-  proc.on("exit", () => {
-    release();
-  });
-  addExitSignalCleanup(proc, release);
+  installReservationReleaseOnExit(proc, release, exitInstalledOn);
 }
 
 /** Test seam: forget every held reservation and wait (does not touch disk). */
 export function resetSimulatorPoolForTests(): void {
   held.clear();
   activeWaits.clear();
-  ownStartId = null;
+  resetReservationCoreForTests();
 }
 
 // ── Acquire (with the bounded wait) ──────────────────────────────────────────────────────────

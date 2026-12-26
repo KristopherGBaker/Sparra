@@ -418,6 +418,27 @@ describe("rr-home: evaluator.scratchHome / evaluator.guardPaths are not command-
   });
 });
 
+describe("fk-queue: build.serialGates", () => {
+  it("A18: defaults to false; true/false load; a string, a number or null throws naming the knob (raw YAML)", () => {
+    expect(defaultConfig().build.serialGates).toBe(false);
+    expect(configFromParsed(YAML.parse("build:\n  serialGates: true\n"), "/c.yaml").build.serialGates).toBe(true);
+    expect(configFromParsed(YAML.parse("build:\n  serialGates: false\n"), "/c.yaml").build.serialGates).toBe(false);
+    expect(configFromParsed(YAML.parse("build:\n  maxRoundsPerItem: 2\n"), "/c.yaml").build.serialGates).toBe(false);
+    for (const raw of ['"false"', "1", "null", "~", "yes-please"]) {
+      expect(() => configFromParsed(YAML.parse(`build:\n  serialGates: ${raw}\n`), "/c.yaml"), raw).toThrow(/build\.serialGates must be true or false/);
+    }
+  });
+
+  it("A18: not command-bearing — absent from the subset, and the trust hash is unchanged by it", () => {
+    expect(COMMAND_BEARING_FIELDS as readonly string[]).not.toContain("build.serialGates");
+    const base = { build: { verifyCommands: ["npm test"] } };
+    const withKnob = { build: { verifyCommands: ["npm test"], serialGates: true } };
+    const subset = commandBearingSubset(withKnob);
+    expect(JSON.stringify(subset)).not.toContain("serialGates");
+    expect(configTrustHash(subset)).toBe(configTrustHash(commandBearingSubset(base)));
+  });
+});
+
 describe("sp-pool — exercise.ios.simulators / simulatorEnv", () => {
   it("defaults to an empty pool + SIMULATOR; rejects a shell-bearing entry and a denylisted name variable", () => {
     expect(defaultConfig().exercise.ios).toMatchObject({ simulators: [], simulatorEnv: "SIMULATOR" });

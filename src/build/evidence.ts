@@ -14,6 +14,7 @@ import {
   type VerifySkip,
 } from "./exec.ts";
 import { mergedBuildEnv } from "./env.ts";
+import { gateSlotApplies, gateSlotEnv, gateSlotExpiredNote, withGateSlot, type GateSlotDeps, type GateSlotResult } from "./gateSlot.ts";
 import { hasUnsafeAncestor, realIntegrityDeps, submoduleChange, type IntegrityGitRunner, type SubmoduleState } from "./integrity.ts";
 import { isDirty, isLinkedWorktree, revParse } from "../util/git.ts";
 import { writeText } from "../util/io.ts";
@@ -79,6 +80,8 @@ export interface EvidenceRerun {
   logPath?: string;
   /** The runner threw: the rerun observed nothing. */
   error?: string;
+  /** Seconds this rerun waited for the machine-wide gate slot (`build.serialGates` on only). */
+  slotWaitSeconds?: number;
 }
 
 /** One command's record. `ran: false` ⇒ never spawned (unsafe) or the runner itself failed (`error`). */
@@ -104,6 +107,9 @@ export interface EvidenceCommand {
   rerun?: EvidenceRerun;
   /** Failed, then passed on the rerun: flaky — never a pass. */
   flaky?: boolean;
+  /** Seconds the first run waited for the machine-wide gate slot (`build.serialGates` on only); never
+   *  part of `durationMs` or the command's timeout. */
+  slotWaitSeconds?: number;
 }
 
 /** What happened to a {@link GateDirtied} entry's files after the gates:
@@ -196,6 +202,8 @@ export interface EvidenceDeps {
    *  back; anywhere else (the person's own checkout) they are left as they are. Throwing ⇒ not
    *  isolated. Default: `isLinkedWorktree`. */
   isolatedFn: (dir: string) => boolean;
+  /** Gate-slot seams (src/build/gateSlot.ts), used only with `build.serialGates` on. Absent → defaults. */
+  gateSlotDeps?: GateSlotDeps;
 }
 
 function realGit(dir: string, args: string[]): Buffer {
@@ -836,7 +844,12 @@ interface RunRecord {
   excerpt: ExcerptSource;
   full: string;
   logPath?: string;
+  /** The gate-slot acquire (`build.serialGates` on only). */
+  slot?: GateSlotResult;
 }
+
+/** `slotWaitSeconds` for an entry or rerun — present only when the run took (or waited for) the slot. */
+const slotField = (rec: RunRecord): { slotWaitSeconds?: number } => (rec.slot ? { slotWaitSeconds: rec.slot.waitSeconds } : {});
 
 /**
  * Run the bundle in `workspaceDir` — the exact tree the evaluator grades. Each safe command runs via
@@ -881,9 +894,12 @@ export async function computeHarnessEvidence(
     plan.contract.includes(c) ? "contract" : ctx.config.build.verifyCommands.some((g) => g.trim() === c) ? "config" : "suite";
 
   const allowPrefixes = ctx.config.build.verifyCommands;
+  // `build.serialGates`: each run holds the machine-wide gate slot (src/build/gateSlot.ts), and its
+  // env carries the nesting marker. Off → the env and the run path are exactly as before.
+  const serial = gateSlotApplies(ctx.config);
   const baseOpts: EvidenceRunOpts = {
     allowPrefixes,
-    env: opts.env ?? mergedBuildEnv(ctx.config),
+    env: gateSlotEnv(ctx.config, opts.env ?? mergedBuildEnv(ctx.config)),
     capFrom: "tail",
     outputCap: EVIDENCE_OUTPUT_CAP,
     timeoutMs: verifyTimeoutMs(ctx.config.build),
@@ -895,21 +911,33 @@ export async function computeHarnessEvidence(
   // to the returned output), the excerpt is cut from it, and the tree is checked afterwards.
   const runOnce = async (command: string, index: number, rerun: boolean): Promise<RunRecord> => {
     const log = logCollector();
-    const started = d.nowFn();
+    let started = d.nowFn();
     let outcome: ExecOutcome | undefined;
     let error: string | undefined;
+    let slot: GateSlotResult | undefined;
+    const runGate = () => d.runCommandFn(workspaceDir, command, { ...baseOpts, sink: (chunk) => log.push(chunk) });
     try {
-      outcome = await d.runCommandFn(workspaceDir, command, { ...baseOpts, sink: (chunk) => log.push(chunk) });
+      if (!serial) outcome = await runGate();
+      else {
+        // The clock (and the runner's timeout) start once the slot is ours: the wait is not the gate's.
+        const held = await withGateSlot(ctx.config, (s) => {
+          slot = s;
+          started = d.nowFn();
+          return runGate();
+        }, d.gateSlotDeps);
+        outcome = held.value;
+      }
     } catch (e) {
       error = errText(e);
     }
+    if (slot?.expired) notes.push(gateSlotExpiredNote(`gate ${index}${rerun ? " rerun" : ""}`, slot));
     const durationMs = Math.max(0, d.nowFn() - started);
     // Lease handles are redacted again here (defense in depth: `runVerifyCommand` already did, a
     // fake runner may not).
     const combined = outcome?.ran ? redactLeaseSecrets([outcome.stdout, outcome.stderr].filter(Boolean).join("\n")) : "";
     if (outcome?.ran && log.received === 0 && combined) log.push(combined);
     const full = redactLeaseSecrets(log.text());
-    const rec: RunRecord = { outcome, error, durationMs, excerpt: { key: keyLines(full), tail: combined }, full };
+    const rec: RunRecord = { outcome, error, durationMs, excerpt: { key: keyLines(full), tail: combined }, full, ...(slot ? { slot } : {}) };
     if (outcome?.ran && opts.logFor) {
       try {
         const file = opts.logFor(index, rerun);
@@ -943,11 +971,11 @@ export async function computeHarnessEvidence(
     const rec = await runOnce(command, i + 1, false);
     const out = rec.outcome;
     if (!out) {
-      commands.push({ ...base, durationMs: rec.durationMs, error: rec.error ?? "unknown" });
+      commands.push({ ...base, durationMs: rec.durationMs, error: rec.error ?? "unknown", ...slotField(rec) });
       continue;
     }
     if (!out.ran) {
-      commands.push({ ...base, durationMs: rec.durationMs, unsafeReason: clip(out.unsafeReason) });
+      commands.push({ ...base, durationMs: rec.durationMs, unsafeReason: clip(out.unsafeReason), ...slotField(rec) });
       continue;
     }
     sources[i]!.main = rec.excerpt;
@@ -962,6 +990,7 @@ export async function computeHarnessEvidence(
       durationMs: rec.durationMs,
       outputTail: renderExcerpt(rec.excerpt, EVIDENCE_OUTPUT_CAP),
       ...(rec.logPath ? { logPath: rec.logPath } : {}),
+      ...slotField(rec),
     });
   }
 
@@ -987,6 +1016,7 @@ export async function computeHarnessEvidence(
       excerpt: ran ? renderExcerpt(rec.excerpt, EVIDENCE_OUTPUT_CAP) : "",
       ...(rec.logPath ? { logPath: rec.logPath } : {}),
       ...(ran ? {} : { error: rec.error ?? (out && !out.ran ? `refused: ${clip(out.unsafeReason, 120)}` : "unknown") }),
+      ...slotField(rec),
     };
     if (ran) sources[i]!.rerun = rec.excerpt;
     if (ran && ran.exitCode === 0 && !ran.timedOut) c.flaky = true;

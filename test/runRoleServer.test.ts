@@ -34,6 +34,8 @@ import type { PromptState } from "../src/prompts.ts";
 import { createStalenessCheck, STALENESS_TTL_MS } from "../src/runnerVersion.ts";
 import type { Ctx } from "../src/context.ts";
 import type { RoleRunResult } from "../src/build/roleRun.ts";
+import { GATE_SLOT_POLL_MS, withGateSlot } from "../src/build/gateSlot.ts";
+import { HEARTBEAT_INTERVAL_MS } from "../src/mcp/heartbeat.ts";
 import { LEASE_REDACTED, registerLeaseSecret, resetTouchstoneForTests } from "../src/build/touchstoneLease.ts";
 
 
@@ -1231,6 +1233,50 @@ describe("handleRunRole — Touchstone lease redaction (sp-touchstone A12)", () 
     } finally {
       resetTouchstoneForTests();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fk-queue A7: the run_role heartbeat keeps beating while a gate waits for the machine-wide slot", () => {
+  it("≥2 progress notifications arrive while runRoleFn sits in a withGateSlot wait, before it resolves", async () => {
+    vi.useFakeTimers();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-slotbeat-"));
+    const slotDir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-slot-beat-"));
+    try {
+      const slotFile = path.join(slotDir, "slot.json");
+      fs.writeFileSync(slotFile, JSON.stringify({ v: 1, kind: "gate-slot", pid: 999_995, host: os.hostname(), startId: "s", token: "held", createdAt: "t" }));
+      const ctx = { root: dir, paths: new Paths(dir), config: defaultConfig() } as unknown as Ctx;
+      const cfg = defaultConfig();
+      cfg.build.serialGates = true;
+      let waiting = false;
+      let resolved = false;
+      let gateRan = false;
+      const runRoleFn = vi.fn(async () => {
+        await withGateSlot(cfg, async () => void (gateRan = true), {
+          dir: slotDir, pid: 760_001, isAlive: () => true, startIdentity: () => "s", env: {}, log: () => {}, warn: () => {}, onWaiting: () => void (waiting = true),
+        });
+        resolved = true;
+        return baseResult({ roleKind: "evaluator", verdict: { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [] } as any });
+      });
+      const notes: { method: string }[] = [];
+      const deps = { loadCtxFn: (async () => ctx) as never, autoProbeFn: (async () => {}) as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never };
+      const extra = { sendNotification: async (n: { method: string }) => void notes.push(n), _meta: { progressToken: "tok" } };
+      const p = handleRunRole(dir, { roleKind: "evaluator" }, extra, deps);
+      await vi.advanceTimersByTimeAsync(2 * HEARTBEAT_INTERVAL_MS + 5_000);
+      expect(waiting).toBe(true);
+      expect(resolved).toBe(false);
+      expect(gateRan).toBe(false);
+      expect(notes.filter((n) => n.method === "notifications/progress").length).toBeGreaterThanOrEqual(2);
+      fs.rmSync(slotFile); // the other grade's gate finishes
+      await vi.advanceTimersByTimeAsync(2 * GATE_SLOT_POLL_MS);
+      const res = await p;
+      expect(res.isError).toBeUndefined();
+      expect(gateRan).toBe(true);
+      expect(resolved).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(slotDir, { recursive: true, force: true });
     }
   });
 });

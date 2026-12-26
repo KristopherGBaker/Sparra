@@ -15,6 +15,11 @@ process.env.SPARRA_TRUST_FILE = path.join(dir, "trust.json");
 // Same rule for the user-level simulator-pool reservation dir (src/build/simulatorPool.ts): no test
 // ever reads or writes the operator's real reservations.
 process.env.SPARRA_SIMULATOR_RESERVATIONS_DIR = path.join(dir, "simulators");
+// Same rule for the user-level gate slot (src/build/gateSlot.ts, `build.serialGates`). The nesting
+// marker a gated parent puts on this suite's env is dropped too: every slot a test takes lives in the
+// temp dir above, so it can never wait on the parent's real slot, and the "marker absent" checks hold.
+process.env.SPARRA_GATE_SLOT_DIR = path.join(dir, "gate-slot");
+delete process.env.SPARRA_GATE_SLOT_HELD;
 // And no test ever finds (or runs) the operator's real Touchstone (src/build/touchstoneLease.ts):
 // the default PATH / app-bundle lookup is off; Touchstone tests inject their own discovery.
 process.env.SPARRA_TOUCHSTONE_DISCOVERY = "off";

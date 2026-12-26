@@ -819,10 +819,15 @@ export async function rerunVerifyCommands(
   env?: Record<string, string>,
   loadRerun?: LoadRerunOptions,
   /** Per-run timeout (ms) — the project's `build.verifyTimeoutSeconds`; absent → EXEC_TIMEOUT_MS. */
-  timeoutMs?: number
+  timeoutMs?: number,
+  /** `build.serialGates`: wraps each run in the machine-wide gate slot (src/build/gateSlot.ts) — a
+   *  plain run alone, a load pass as one unit (slot first, THEN the load starts, then the run), so no
+   *  load runs and no `maxMs` passes while waiting. Absent → runs exactly as before. */
+  withSlot?: <T>(run: () => Promise<T>) => Promise<T>
 ): Promise<RerunResult[]> {
   const results: RerunResult[] = [];
   const effectiveTimeoutMs = timeoutMs ?? EXEC_TIMEOUT_MS;
+  const slotted = <T>(run: () => Promise<T>): Promise<T> => (withSlot ? withSlot(run) : run());
   for (const command of commands) {
     const exitCodes: (number | null)[] = [];
     let detail = "";
@@ -836,7 +841,7 @@ export async function rerunVerifyCommands(
       else if (o.exitCode !== 0) detail = renderExecOutcome(o);
     };
     for (let i = 0; i < reruns; i++) {
-      const o = await exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs });
+      const o = await slotted(() => exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs }));
       if (!o.ran) {
         unsafe = true;
         detail = renderExecOutcome(o);
@@ -848,18 +853,20 @@ export async function rerunVerifyCommands(
     // was not already rejected as unsafe (unsafe is deterministic — load can't change it). ADDS to
     // the quiet reruns above; the load process is torn down on every exit path via finally.
     if (loadRerun?.enabled && reruns >= 1 && !unsafe) {
-      const handle = (loadRerun.spawnLoad ?? spawnCpuLoad)({ maxMs: effectiveTimeoutMs });
-      try {
-        const o = await exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs });
-        if (!o.ran) {
-          unsafe = true;
-          detail = renderExecOutcome(o);
-        } else {
-          record(o);
+      await slotted(async () => {
+        const handle = (loadRerun.spawnLoad ?? spawnCpuLoad)({ maxMs: effectiveTimeoutMs });
+        try {
+          const o = await exec(workspace, command, { allowPrefixes, env, timeoutMs: effectiveTimeoutMs });
+          if (!o.ran) {
+            unsafe = true;
+            detail = renderExecOutcome(o);
+          } else {
+            record(o);
+          }
+        } finally {
+          handle.stop();
         }
-      } finally {
-        handle.stop();
-      }
+      });
     }
     const status: RerunResult["status"] = unsafe
       ? "unsafe"

@@ -9,6 +9,7 @@ import { authRemediationHint, boundIdleTimeout, PERMISSION_DENIED_INPUT_LEN, typ
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
+import { gateSlotApplies, gateSlotEnv, withGateSlot, type GateSlotDeps } from "./gateSlot.ts";
 import { reserveRunSimulator, SimulatorPoolError, simulatorEnvKey, simulatorTaskBlock, type ReservedSimulator, type SimulatorPoolDeps, type SimulatorReport, type SimulatorUnavailable } from "./simulatorPool.ts";
 import { redactLeaseSecrets, redactLeaseSecretsDeep } from "./touchstoneLease.ts";
 import { buildReadDirs } from "./readscope.ts";
@@ -182,6 +183,8 @@ export interface VerifiedBaselineDeps {
   removeWorktreeFn: (srcDir: string, wtDir: string) => { ok: boolean; out: string };
   /** Where to create the baseline worktree (defaults to a uniquely-stamped sibling of the source). */
   worktreeDirFn?: (src: string) => string;
+  /** Gate-slot seams (src/build/gateSlot.ts), used only with `build.serialGates` on. Absent → defaults. */
+  gateSlotDeps?: GateSlotDeps;
 }
 
 function defaultBaselineWorktreeDir(src: string): string {
@@ -274,9 +277,18 @@ export async function computeVerifiedBaseline(
     let result: BaselineRunResult;
     const timeoutMs = verifyTimeoutMs(ctx.config.build);
     try {
-      result = env
-        ? await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs, env)
-        : await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs);
+      if (gateSlotApplies(ctx.config)) {
+        // `build.serialGates`: the run holds the machine-wide gate slot (its timeout starts once the
+        // slot is ours), and its env carries the nesting marker over the inherited env.
+        const slotEnv = gateSlotEnv(ctx.config, env)!;
+        result = (
+          await withGateSlot(ctx.config, () => deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs, slotEnv), deps.gateSlotDeps)
+        ).value;
+      } else {
+        result = env
+          ? await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs, env)
+          : await deps.runCommandFn(baselineCommand, wtDir, ctx.config.build.verifyCommands, timeoutMs);
+      }
     } catch (e) {
       return `UNAVAILABLE: command spawn error: ${(e as Error).message?.slice(0, 200) ?? String(e).slice(0, 200)}`;
     }

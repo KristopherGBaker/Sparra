@@ -126,6 +126,14 @@ Seeded on `init`; edit and re-run (picked up live). Full knob list: `docs/config
   the core is re-validated by the full safety rules; **(b)** a trailing output-shaping filter pipe
   (e.g. `npm test 2>&1 | tail -20`). Both compose freely. The harness executor (`build.verifyCommands`
   as config entries) still runs each entry as a single shell-less argv — no pipe/chain/env-prefix.
+- **`build.serialGates`** — off by default (`true`/`false` only; anything else is a load error). When
+  on, every gate the RUNNER runs for a grade (evidence-bundle commands + rerun, verified baselines,
+  the flakiness rerun gate) holds one machine-wide slot (`SPARRA_GATE_SLOT_DIR`, else
+  `~/.local/state/sparra/gate-slot/`) per command, across repos and processes — turn it on when
+  parallel units on one Mac fail each other's suites under load. The wait is outside the gate's
+  timeout, logs once after 30 s, and is bounded at 10 min (then the gate runs anyway, with a
+  warning + bundle note); entries record `slotWaitSeconds`. Commands a model runs in its own
+  session are not covered. Not command-bearing (no trust re-prompt).
 - **`build.distillTechnique`** — off by default. When on, at each item terminal (pass **or** fail)
   the harness distills **one** 1–2 line transferable **technique** (what FIXED / was tried on the
   item) from the item's durable round history (last report + attempt ledger) and appends it to

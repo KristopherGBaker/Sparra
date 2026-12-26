@@ -219,6 +219,15 @@ describe("A2 — `sparra trust --yes` approves; command edits need re-trust; kno
     expect(configTrustHash(commandBearingSubset(a))).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
 
+  it("fk-queue A18: build.serialGates is not command-bearing — the subset has no serialGates key and the hash is unchanged", () => {
+    const plain = YAML.parse("build:\n  verifyCommands: ['npm test']\n  env: { A: '1' }\n");
+    const serial = YAML.parse("build:\n  verifyCommands: ['npm test']\n  env: { A: '1' }\n  serialGates: true\n");
+    const subset = commandBearingSubset(serial);
+    expect(Object.keys(subset).some((k) => k.includes("serialGates"))).toBe(false);
+    expect(JSON.stringify(subset)).not.toContain("serialGates");
+    expect(configTrustHash(subset)).toBe(configTrustHash(commandBearingSubset(plain)));
+  });
+
   it("a corrupt trust store trusts nothing (fail closed) and is never overwritten by --yes", async () => {
     const { dir } = await project(hookYaml(path.join(tmp(), "m")));
     fs.mkdirSync(path.dirname(store), { recursive: true });

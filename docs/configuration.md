@@ -189,6 +189,21 @@ build:
                               #   instead of by luck of ambient load. NO-OP when
                               #   this knob is off (no load process spawned). Off keeps Sparra's own CI
                               #   unaffected; opt in for load-sensitive gates
+  serialGates: false          # run gates one at a time on this machine. When on, every gate the
+                              #   RUNNER runs for a grade (evidence-bundle commands + their rerun,
+                              #   verified baselines, the flakiness rerun gate incl. its load pass)
+                              #   holds ONE user-level, machine-wide slot while that one command runs
+                              #   — across repos and processes, per command (two grades interleave).
+                              #   The wait never counts toward the gate's timeout and is bounded at
+                              #   10 min: then the gate runs anyway with a warning and a bundle note
+                              #   (a stuck slot never fails a grade). Evidence entries record
+                              #   `slotWaitSeconds`. Slot dir: SPARRA_GATE_SLOT_DIR, else
+                              #   $XDG_STATE_HOME or ~/.local/state, then sparra/gate-slot/. A dead
+                              #   holder is taken over; a gated command gets SPARRA_GATE_SLOT_HELD=1 so
+                              #   a nested Sparra never waits on its parent. NOT covered: commands a
+                              #   model runs in its own session (generator/evaluator Bash), the
+                              #   exercise tool, the contract probe and measure. Must be true/false.
+                              #   Off → nothing is created, read or waited for. Not command-bearing
   distillTechnique: false     # on item terminal (pass OR fail) distill ONE transferable TECHNIQUE —
                               #   what FIXED (or was tried on) the item — from the item's durable round
                               #   history (last report + attempt ledger) and append it to memory.md (and memory.jsonl) as a

@@ -33,7 +33,9 @@ import {
   type EvidenceDeps,
   type EvidenceRunOpts,
 } from "../src/build/evidence.ts";
-import { lintVerifyCommands, runVerifyCommand, unsafeExecReason, type ExecOutcome } from "../src/build/exec.ts";
+import { lintVerifyCommands, runVerifyCommand, unsafeExecReason, verifyTimeoutMs, type ExecOutcome } from "../src/build/exec.ts";
+import type { GateSlotDeps } from "../src/build/gateSlot.ts";
+import { stringProcessEnv } from "../src/build/env.ts";
 import { autoReasonNoCommands } from "../src/build/evaluatorMode.ts";
 import { contractVerifyAllowList } from "../src/build/roleInputs.ts";
 import { makeHoldoutReadDecider } from "../src/build/holdout.ts";
@@ -1167,4 +1169,189 @@ describe("rr-fix — the gate tree watcher restores only in an isolated worktree
     expect(spawns).toBe(0);
     repo.cleanup();
   }, 30_000);
+});
+
+describe("build.serialGates — the evidence bundle's gates hold the machine-wide slot (fk-queue)", () => {
+  const HOST = os.hostname();
+  const FOREIGN = 999_993;
+  const slotCtx = (serial: boolean) => {
+    const ctx = makeCtx();
+    ctx.config.build.serialGates = serial;
+    return ctx;
+  };
+  const slotDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "gate-slot-ev-"));
+  const slotDeps = (dir: string, over: Partial<GateSlotDeps> = {}): GateSlotDeps => ({
+    dir,
+    pid: 720_001,
+    host: HOST,
+    isAlive: () => true,
+    startIdentity: () => "s",
+    env: {},
+    log: () => {},
+    warn: () => {},
+    ...over,
+  });
+  const plant = (dir: string, token = "foreign") => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const body = JSON.stringify({ v: 1, kind: "gate-slot", pid: FOREIGN, host: HOST, startId: "s", token, createdAt: "t" });
+    fs.writeFileSync(path.join(dir, "slot.json"), body);
+    return body;
+  };
+  const readSlot = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, "slot.json"), "utf8")) as { pid: number; token: string };
+
+  it("A1: off (the default) — nothing is created under SPARRA_GATE_SLOT_DIR, no slotWaitSeconds, the runner's env is unchanged", async () => {
+    const envDir = process.env.SPARRA_GATE_SLOT_DIR!;
+    const ctx = makeCtx();
+    expect(ctx.config.build.serialGates).toBe(false);
+    const r = fakeRunner({ "npm test": { exitCode: 1 } });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({ runCommandFn: r.fn }));
+    expect(r.calls).toHaveLength(2); // main + rerun
+    expect(r.calls.every((c) => c.opts.env === undefined)).toBe(true); // empty build.env → the executor default, as before
+    expect(b.commands[0]!.slotWaitSeconds).toBeUndefined();
+    expect(b.commands[0]!.rerun?.slotWaitSeconds).toBeUndefined();
+    expect(JSON.stringify(b)).not.toContain("slotWait");
+    ctx.config.build.env = { CI: "1" };
+    const r2 = fakeRunner();
+    await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({ runCommandFn: r2.fn }));
+    expect(r2.calls[0]!.opts.env).toEqual({ ...stringProcessEnv(), CI: "1" });
+    expect(r2.calls[0]!.opts.env!.SPARRA_GATE_SLOT_HELD).toBeUndefined();
+    expect(fs.existsSync(envDir)).toBe(false);
+  });
+
+  it("A2/A10: on — the slot is held (fresh token) while the main run and the rerun run, and their env carries the marker over the inherited env", async () => {
+    const dir = slotDir();
+    process.env.EVSLOT_SENTINEL = "kept";
+    try {
+      for (const buildEnv of [undefined, { CI: "1" }]) {
+        const ctx = slotCtx(true);
+        if (buildEnv) ctx.config.build.env = buildEnv;
+        const seen: { token: string; pid: number; env?: Record<string, string> }[] = [];
+        const runCommandFn: EvidenceDeps["runCommandFn"] = async (_ws, command, opts) => {
+          const rec = readSlot(dir);
+          seen.push({ token: rec.token, pid: rec.pid, env: opts.env });
+          return { ran: true, command, exitCode: seen.length === 1 ? 1 : 0, stdout: "", stderr: "", timedOut: false };
+        };
+        const b = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), fixed({ runCommandFn, gateSlotDeps: slotDeps(dir) }));
+        expect(seen).toHaveLength(2); // main run + its rerun
+        expect(seen.every((s) => s.pid === 720_001)).toBe(true);
+        expect(seen[0]!.token).not.toBe(seen[1]!.token); // per command, not per bundle
+        for (const s of seen) {
+          expect(s.env!.SPARRA_GATE_SLOT_HELD).toBe("1");
+          expect(s.env!.PATH).toBe(process.env.PATH);
+          expect(s.env!.EVSLOT_SENTINEL).toBe("kept");
+          if (buildEnv) expect(s.env!.CI).toBe("1");
+        }
+        expect(fs.existsSync(path.join(dir, "slot.json"))).toBe(false);
+        expect(b.commands[0]!.slotWaitSeconds).toBe(0);
+        expect(b.commands[0]!.rerun?.slotWaitSeconds).toBe(0);
+        expect(b.commands[0]!.flaky).toBe(true);
+      }
+    } finally {
+      delete process.env.EVSLOT_SENTINEL;
+    }
+  });
+
+  it("A4: the slot wait is not the gate's — the runner gets the full timeout and durationMs leaves the wait out; slotWaitSeconds on entry and rerun", async () => {
+    const dir = slotDir();
+    const ctx = slotCtx(true);
+    ctx.config.build.verifyTimeoutSeconds = 120;
+    const WAIT_S = 42;
+    let t = 1_700_000_000_000;
+    let plantedAt = t;
+    plant(dir, "f0");
+    const timeouts: number[] = [];
+    let n = 0;
+    const runCommandFn: EvidenceDeps["runCommandFn"] = async (_ws, command, opts) => {
+      timeouts.push(opts.timeoutMs);
+      t += 5_000; // the command itself takes 5 s
+      n++;
+      plantedAt = t;
+      plant(dir, `f${n}`); // another grade takes the slot again before our rerun
+      return { ran: true, command, exitCode: n === 1 ? 1 : 0, stdout: "", stderr: "", timedOut: false };
+    };
+    const gateSlotDeps = slotDeps(dir, {
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+        if (t - plantedAt >= WAIT_S * 1000) fs.rmSync(path.join(dir, "slot.json"), { force: true });
+      },
+    });
+    const b = await computeHarnessEvidence(ctx, "/ws", contract("npm test"), { ...fixed({ runCommandFn, gateSlotDeps }), nowFn: () => t });
+    expect(timeouts).toEqual([verifyTimeoutMs(ctx.config.build), verifyTimeoutMs(ctx.config.build)]);
+    expect(timeouts[0]).toBe(120_000);
+    const c = b.commands[0]!;
+    expect(c.durationMs).toBe(5_000);
+    expect(c.slotWaitSeconds).toBe(WAIT_S);
+    expect(c.rerun?.durationMs).toBe(5_000);
+    expect(c.rerun?.slotWaitSeconds).toBe(WAIT_S);
+    expect(b.notes ?? []).toEqual([]); // no expiry
+  });
+
+  it("A5: a held slot (live foreign record or an unknown file) — after the bound the gate still runs to an exit code, a note names the expiry, the file stays", async () => {
+    for (const kind of ["record", "garbage"] as const) {
+      const dir = slotDir();
+      let body: string;
+      if (kind === "record") body = plant(dir);
+      else {
+        body = "{oops";
+        fs.writeFileSync(path.join(dir, "slot.json"), body);
+      }
+      let t = 0;
+      const warns: string[] = [];
+      const r = fakeRunner();
+      const gateSlotDeps = slotDeps(dir, { now: () => t, sleep: async (ms) => void (t += ms), maxWaitMs: 4_000, warn: (m) => warns.push(m) });
+      const b = await computeHarnessEvidence(slotCtx(true), "/ws", contract("npm test"), fixed({ runCommandFn: r.fn, gateSlotDeps }));
+      expect(r.calls).toHaveLength(1);
+      expect(b.gatesObserved).toBe(1);
+      expect(b.commands[0]!.exitCode).toBe(0);
+      expect(b.commands[0]!.slotWaitSeconds).toBe(4);
+      const note = (b.notes ?? []).find((x) => x.includes("gate slot"));
+      expect(note).toBeDefined();
+      expect(note).toContain("not free after 4s");
+      expect(note).toContain(kind === "record" ? `pid ${FOREIGN} on ${HOST}` : "held by unknown");
+      expect(note).toContain("gate 1 ran without it");
+      expect(warns).toHaveLength(1);
+      expect(fs.readFileSync(path.join(dir, "slot.json"), "utf8")).toBe(body);
+    }
+  });
+
+  it("A3: two concurrent grades interleave command by command — no overlap, deterministic over 5 runs", async () => {
+    for (let run = 0; run < 5; run++) {
+      const dir = slotDir();
+      let seq = 0;
+      let active = 0;
+      let overlap = false;
+      const intervals: Record<"A" | "B", { start: number; end: number }[]> = { A: [], B: [] };
+      let bWaiting!: () => void;
+      const bIsWaiting = new Promise<void>((res) => (bWaiting = res));
+      let aStarted!: () => void;
+      const aHasStarted = new Promise<void>((res) => (aStarted = res));
+      const runner = (who: "A" | "B"): EvidenceDeps["runCommandFn"] => async (_ws, command) => {
+        if (active++ > 0) overlap = true;
+        const iv = { start: ++seq, end: 0 };
+        intervals[who].push(iv);
+        if (who === "A" && intervals.A.length === 1) {
+          aStarted();
+          await bIsWaiting; // A's first command blocks until B is queued for the slot
+        } else await new Promise((res) => setTimeout(res, 1));
+        iv.end = ++seq;
+        active--;
+        return { ran: true, command, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      };
+      const real = { pollMs: 2, sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, Math.min(ms, 2))) };
+      const cmds = contract("npm test -- a", "npm test -- b", "npm test -- c");
+      const A = computeHarnessEvidence(slotCtx(true), "/wsA", cmds, fixed({ runCommandFn: runner("A"), gateSlotDeps: slotDeps(dir, { ...real, pid: 730_001 }) }));
+      await aHasStarted;
+      const B = computeHarnessEvidence(slotCtx(true), "/wsB", cmds, fixed({ runCommandFn: runner("B"), gateSlotDeps: slotDeps(dir, { ...real, pid: 730_002, onWaiting: () => bWaiting() }) }));
+      const [a, b] = await Promise.all([A, B]);
+      expect(a.gatesObserved, `run ${run}`).toBe(3);
+      expect(b.gatesObserved, `run ${run}`).toBe(3);
+      expect(overlap, `run ${run}`).toBe(false);
+      const all = [...intervals.A, ...intervals.B].sort((x, y) => x.start - y.start);
+      for (let i = 1; i < all.length; i++) expect(all[i - 1]!.end, `run ${run}`).toBeLessThan(all[i]!.start);
+      expect(intervals.A[0]!.start).toBeLessThan(intervals.B[2]!.start);
+      expect(intervals.B[0]!.start).toBeLessThan(intervals.A[2]!.start);
+      expect(fs.readdirSync(dir)).toEqual([]);
+    }
+  }, 60_000);
 });
