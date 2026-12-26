@@ -44,6 +44,10 @@ export interface Verdict {
   /** Assertion ids the evaluator could not execute for an environment/tooling reason. These are
    *  no-signal, distinct from failed assertions, and excluded from assertion-anchored caps. */
   unrunAssertionIds?: AssertionId[];
+  /** Role-run evaluator only, set whenever the conductor supplied evidence logs: the assertion ids
+   *  (in this verdict) the judge graded from them — run, not un-run, for the un-run share and the
+   *  functionality cap. Absent when no evidence was supplied. */
+  conductorEvidenceAssertionIds?: AssertionId[];
   scores: { design: number; originality: number; craft: number; functionality: number };
   weightedTotal: number;
   verdict: "pass" | "fail";

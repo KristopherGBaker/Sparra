@@ -1,6 +1,7 @@
 import { autoProbeCtx, type Ctx } from "../context.ts";
 import { parseEvaluatorMode, parseExerciseMechanism } from "../config.ts";
 import { runRole, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, validateExistingTestCommand, validateRoleInputs, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
+import { validateConductorEvidenceFlags } from "../build/roleInputs.ts";
 import { removeUnitWorktree } from "../build/unitWorktree.ts";
 import { validateEvaluatorHomeOptions } from "../build/scratchHome.ts";
 import { contractDriftLine, validateLoopRef } from "../loopLedger.ts";
@@ -115,6 +116,8 @@ async function runRoleCommand(
   if (res.reviewPath) detail(`review persisted: ${res.reviewPath}`);
   if (res.generatorReportPath) detail(`generator report persisted: ${res.generatorReportPath}`);
   if (res.reportPathSource) detail(`generator report source: ${res.reportPathSource}`);
+  const lifted = res.verdict?.conductorEvidenceAssertionIds;
+  if (lifted) detail(`conductor evidence: ${lifted.length ? lifted.map((id) => `#${id}`).join(", ") : "none"} graded from the conductor's logs`);
   if (res.configPath) detail(`config: ${res.configPath}`);
   if (res.workspaceConfigPath) warn(`workspace config NOT applied: ${res.workspaceConfigPath}`);
   if (res.priorCritiqueHint)
@@ -219,6 +222,9 @@ export function validateRoleRunFlags(
   // `--existing-test-command` is evaluator-only (the `eval` alias included), and its value must pass
   // the contract-verify-line rule. `""` is a real override (run no existing suite).
   validateExistingTestCommand(req);
+  // `--conductor-evidence` is evaluator-only and `--conductor-evidence-commit` needs it and a sha
+  // (flags only; the files are read by `validateRoleInputs`, before the probe).
+  validateConductorEvidenceFlags(req);
   return req;
 }
 
@@ -229,6 +235,27 @@ export function extraInputsFromFlag(flag: string | boolean | string[] | undefine
   const values = Array.isArray(flag) ? flag : [flag];
   if (values.some((v) => typeof v !== "string" || !v)) throw new Error("--extra-input needs a file path: --extra-input <path> (repeatable)");
   return values as string[];
+}
+
+/** `--conductor-evidence <log>` (repeatable) → `conductorEvidence`, given order; absent → undefined. A
+ *  bare `--conductor-evidence` THROWS — a dropped log would silently leave its assertions un-run. */
+export function conductorEvidenceFromFlag(flag: string | boolean | string[] | undefined): string[] | undefined {
+  if (flag === undefined) return undefined;
+  const values = Array.isArray(flag) ? flag : [flag];
+  if (values.some((v) => typeof v !== "string" || !v)) {
+    throw new Error("--conductor-evidence needs a log file path: --conductor-evidence <file> (repeatable, evaluator only)");
+  }
+  return values as string[];
+}
+
+/** `--conductor-evidence-commit <sha>` → the commit; a bare or repeated flag THROWS (its shape is
+ *  `validateConductorEvidenceFlags`'s). */
+export function conductorEvidenceCommitFromFlag(flag: string | boolean | string[] | undefined): string | undefined {
+  if (flag === undefined) return undefined;
+  if (typeof flag !== "string" || !flag) {
+    throw new Error("--conductor-evidence-commit needs one value: --conductor-evidence-commit <sha>");
+  }
+  return flag;
 }
 
 /** `--existing-test-command <cmd>` → the override; `""` is kept. A bare flag (no value) THROWS. */
@@ -282,6 +309,8 @@ export function roleRequestFromFlags(
   const loop = loopFromFlags(flags);
   const extraInputs = extraInputsFromFlag(flags["extra-input"]);
   const existingTestCommand = existingTestCommandFromFlag(flags["existing-test-command"]);
+  const conductorEvidence = conductorEvidenceFromFlag(flags["conductor-evidence"]);
+  const conductorEvidenceCommit = conductorEvidenceCommitFromFlag(flags["conductor-evidence-commit"]);
   return {
     ctx,
     roleKind: kind,
@@ -352,6 +381,10 @@ export function roleRequestFromFlags(
     ...(extraInputs ? { extraInputs } : {}),
     // `--existing-test-command <cmd>` (evaluator only): this run's existing-suite command; "" = none.
     ...(existingTestCommand !== undefined ? { existingTestCommand } : {}),
+    // `--conductor-evidence <log>` (repeatable, evaluator only) + `--conductor-evidence-commit <sha>`:
+    // the conductor's own command logs, inlined for the judge — not `--report` (the generator's claim).
+    ...(conductorEvidence ? { conductorEvidence } : {}),
+    ...(conductorEvidenceCommit !== undefined ? { conductorEvidenceCommit } : {}),
     // `--scratch-home` (bare, evaluator only): turn scratchHome ON for this run. The CLI can only turn
     // it on; `scratchHome: false` over a config `true` is an MCP/API-only override.
     ...scratchHomeFromFlag(flags["scratch-home"]),

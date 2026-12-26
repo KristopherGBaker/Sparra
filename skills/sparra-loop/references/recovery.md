@@ -105,6 +105,8 @@ Classify from the canonical summary before changing the artifact:
   generator. Re-grade the same tree with `evaluatorMode: "evidence"` (the harness runs the gates
   outside the judge sandbox — the usual fix for a Codex judge on Swift/Xcode, where `errors` also
   carries the sandbox warning), or with `exercise.sandbox: danger-full-access` on a linked worktree.
+  If you ran the listed suites yourself, re-grade with their logs as `conductorEvidence`
+  (`--conductor-evidence <log>`, not `--report`): ids the judge grades from them count as run.
 - `sameModelGrade: true`: reject the grade as cross-model evidence and choose a distinct grader.
 - `verifyGateWarning`: enable the named configured gates with `allowVerify`/`--verify` before
   trusting verification claims.

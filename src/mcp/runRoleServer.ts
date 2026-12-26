@@ -7,7 +7,7 @@ import { z } from "zod";
 import { loadCtxForRole, autoProbeCtx, type Ctx } from "../context.ts";
 import { EVALUATOR_MODES, EXERCISE_MECHANISMS, parseEvaluatorMode, parseExerciseMechanism, type EvaluatorMode, type ExerciseMechanism } from "../config.ts";
 import { runRole, defaultRoleRunTraceDir, validateEvalProvenance, validateBaselineCommand, validateBaselineFailingGates, validateEvaluatorMode, validateReportPath, validateAddendum, validateExistingTestCommand, validateRoleInputs, ADDENDUM_MAX_BYTES, type RoleKind, type RoleRunRequest, type RoleRunResult } from "../build/roleRun.ts";
-import { EXTRA_INPUT_MAX_BYTES, EXTRA_INPUTS_TOTAL_MAX_BYTES } from "../build/roleInputs.ts";
+import { EXTRA_INPUT_MAX_BYTES, EXTRA_INPUTS_TOTAL_MAX_BYTES, validateConductorEvidenceFlags } from "../build/roleInputs.ts";
 import { assertionKey, assertionKeySet } from "../build/assertionId.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { sessionsPath } from "../sdk/session.ts";
@@ -79,6 +79,10 @@ export interface RunRoleToolArgs {
   evaluatorMode?: EvaluatorMode;
   /** Any role: text files the runner inlines into the task as labelled reference data (capped). */
   extraInputs?: string[];
+  /** Evaluator only: text logs of commands the conductor ran itself (never `reportPath`). */
+  conductorEvidence?: string[];
+  /** With `conductorEvidence`: the commit sha the conductor says those logs ran at. */
+  conductorEvidenceCommit?: string;
   /** Evaluator only: replaces `exercise.existingTestCommand` for this run; `""` = no existing suite. */
   existingTestCommand?: string;
   /** Evaluator only: run with a scratch home (overrides `evaluator.scratchHome`, `false` included). */
@@ -135,6 +139,8 @@ export function toRunRoleRequest(ctx: Ctx, args: RunRoleToolArgs): RoleRunReques
     ...(args.exerciseMechanism !== undefined ? { exerciseMechanism: parseExerciseMechanism(args.exerciseMechanism) } : {}),
     ...(args.evaluatorMode !== undefined ? { evaluatorMode: parseEvaluatorMode(args.evaluatorMode) } : {}),
     ...(args.extraInputs !== undefined ? { extraInputs: args.extraInputs } : {}),
+    ...(args.conductorEvidence !== undefined ? { conductorEvidence: args.conductorEvidence } : {}),
+    ...(args.conductorEvidenceCommit !== undefined ? { conductorEvidenceCommit: args.conductorEvidenceCommit } : {}),
     // `""` is a real override (no existing suite) — kept, never dropped as falsy.
     ...(args.existingTestCommand !== undefined ? { existingTestCommand: args.existingTestCommand } : {}),
     ...(args.scratchHome !== undefined ? { scratchHome: args.scratchHome } : {}),
@@ -202,6 +208,8 @@ export function buildRunRolePayload(
           const unrun = assertionKeySet(r.verdict.unrunAssertionIds);
           return r.verdict.assertions.filter((a) => !a.pass && !unrun.has(assertionKey(a.id)));
         })(),
+        // fk-unrun: the ids graded from the conductor's own logs (present only when it supplied some).
+        ...(r.verdict.conductorEvidenceAssertionIds ? { conductorEvidenceAssertionIds: r.verdict.conductorEvidenceAssertionIds } : {}),
         // The auto-persisted redacted verdict (always written for the evaluator) — surfaced so the
         // conductor/reflect can find it. Distinct from the caller-chosen `outPath`. Holdout-safe:
         // a PATH under .sparra/verdicts/, never verdict/holdout contents.
@@ -490,8 +498,10 @@ export async function handleRunRole(
     validateLoopRef(req.loop);
     validateAddendum(req);
     validateEvaluatorHomeOptions(req);
-    // The suite override, the extra inputs and the unreadable-.sparra-mention scan — before the probe.
+    // The suite override, the extra inputs, the conductor evidence and the unreadable-.sparra-mention
+    // scan — before the probe.
     validateExistingTestCommand(req);
+    validateConductorEvidenceFlags(req);
     await validateRoleInputs(req);
     // Pin the trace dir HERE (rather than letting runRole default it) so the heartbeat can name
     // the session-id sidecar up front: on an abort the envelope never arrives, and that file is
@@ -597,6 +607,18 @@ export async function startRunRoleServer(root: string): Promise<void> {
         .optional()
         .describe(
           `Any role: paths to TEXT files the runner reads itself and inlines into the task, in order, each as a labelled, fenced "Extra input N" block marked as reference data (not instructions) — the way to hand a role a draft or note under .sparra/ its read wall would refuse. At most ${EXTRA_INPUT_MAX_BYTES} bytes per file and ${EXTRA_INPUTS_TOTAL_MAX_BYTES} in total; a missing file, a directory, a binary file or one over a cap is refused before any backend call, naming it. A non-evaluator role is refused the holdout, verdicts, traces, evidence and other runner-owned .sparra/ files (symlinks resolved). Also: a brief/contract/addendum that names an existing .sparra/ file this role can't read is refused before launch — pass that file here.`
+        ),
+      conductorEvidence: z
+        .array(z.string())
+        .optional()
+        .describe(
+          `Evaluator ONLY: paths to TEXT logs of commands the CONDUCTOR ran itself (e.g. a test suite run) — conductor evidence, NOT reportPath (that channel is the generator's own report, and a generator's claim never counts as a run). The runner reads them before launch (≤${EXTRA_INPUT_MAX_BYTES} bytes each, ≤${EXTRA_INPUTS_TOTAL_MAX_BYTES} in total — a budget apart from extraInputs; missing / directory / binary / over-cap / the holdout are refused, naming the file), holdout-scrubs them and inlines them under "CONDUCTOR EVIDENCE (produced by the conductor, not the harness)". The judge lists the assertion ids it graded from them in conductorEvidenceAssertionIds; those count as run, not un-run, for the ungraded rule and the functionality cap, and come back on the result (ids only, never log text). It never passes an unfinished harness test gate, a blocked exercise, or a verdict where nothing else backs an assertion (each one rests on it or is un-run). Rejected before any backend call for another role.`
+        ),
+      conductorEvidenceCommit: z
+        .string()
+        .optional()
+        .describe(
+          "Evaluator ONLY, with conductorEvidence: the commit sha (7–40 hex) the conductor says its logs ran at — inlined as `conductor says: at commit <sha>`. Without conductorEvidence, or not a sha, it is rejected before any backend call."
         ),
       existingTestCommand: z
         .string()

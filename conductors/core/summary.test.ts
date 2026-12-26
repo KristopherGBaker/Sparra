@@ -175,6 +175,19 @@ describe("toParentSummary — rr-inputs fields", () => {
   });
 });
 
+describe("toParentSummary — conductorEvidenceAssertionIds (fk-unrun)", () => {
+  it("is allowlisted and kept unchanged ([] too); a payload without it has no such key", () => {
+    expect(PARENT_SAFE_FIELDS).toContain("conductorEvidenceAssertionIds");
+    expect(HOLDOUT_BEARING_FIELDS as readonly string[]).not.toContain("conductorEvidenceAssertionIds");
+    for (const ids of [[2, 3, 4], [] as number[], ["6b", "redacted-0a1b2c3d"]]) {
+      const s = toParentSummary({ ...fullEnvelope(), conductorEvidenceAssertionIds: ids });
+      expect(s.conductorEvidenceAssertionIds).toEqual(ids);
+      expect(JSON.stringify(s)).not.toContain(CANARY);
+    }
+    expect(toParentSummary(fullEnvelope())).not.toHaveProperty("conductorEvidenceAssertionIds");
+  });
+});
+
 describe("toParentSummary — idleTimeout (rr-procs)", () => {
   it("is parent-safe and survives the summary unchanged; absent when the envelope lacks it", () => {
     expect(PARENT_SAFE_FIELDS).toContain("idleTimeout");

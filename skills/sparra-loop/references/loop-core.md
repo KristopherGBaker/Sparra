@@ -65,7 +65,9 @@ path) is the override (`reportPathSource: "explicit"`). Either way the runner ap
 verdict-persistence holdout scrub and inlines it under a generator-report label — the channel that
 lets a *"X ran, or a deviation note explains why"* clause be satisfied. It is evaluator-only; a
 non-evaluator `reportPath` or a missing explicit path is rejected before any backend call, and its
-contents are never returned.
+contents are never returned. Logs of commands YOU ran (a suite the bundle didn't show) go via
+`conductorEvidence` (CLI `--conductor-evidence <log>`, + `conductorEvidenceCommit`), never
+`reportPath`: the judge may grade an assertion from them, listed in `conductorEvidenceAssertionIds`.
 
 Give a one-off per-run note ("use simulator B", "never bind port 8787") as `addendum` (CLI
 `--addendum`, max 4096 bytes) — the runner appends it to the brief under

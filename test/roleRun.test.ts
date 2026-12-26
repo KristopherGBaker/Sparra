@@ -7206,3 +7206,281 @@ describe("runRole — simulator pool (sp-pool)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+// ── fk-unrun: conductor evidence lifts an assertion out of "un-run" ──
+describe("runRole — conductor evidence (fk-unrun)", () => {
+  const SENTINEL = "CONDUCTOR-LOG-SENTINEL-7f3a";
+  const A = "make test FILTER=A";
+  const CONTRACT = `## Item\nx\n\n## I will verify by\n- \`${A}\`\n- \`npm run typecheck\`\n\n## Assertions\n1. y\n`;
+  /** A model verdict: `ids` assertions (all pass unless in `failing`), the un-run and conductor lists. */
+  const verdictJson = (o: { ids?: (number | string)[]; unrun?: unknown[]; conductor?: unknown[]; failing?: unknown[]; verdict?: string } = {}) => {
+    const ids = o.ids ?? [1, 2, 3, 4, 5];
+    return (
+      "```json\n" +
+      JSON.stringify({
+        assertions: ids.map((id) => ({ id, pass: !(o.failing ?? []).includes(id), evidence: "ok" })),
+        unrunAssertionIds: o.unrun ?? [2, 3, 4, 5],
+        ...(o.conductor !== undefined ? { conductorEvidenceAssertionIds: o.conductor } : {}),
+        scores: { design: 90, originality: 90, craft: 90, functionality: 90 },
+        verdict: o.verdict ?? "pass",
+        blocking: [],
+        notes: "n",
+      }) +
+      "\n```"
+    );
+  };
+  const LIFTING = verdictJson({ conductor: [2, 3, 4] });
+  /** A conductor log file under the project root (its label is the root-relative path). */
+  const log = (dir: string, name = "suite.log", text = `$ make test\n${SENTINEL}\nTests 42 passed\n`) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, text);
+    return f;
+  };
+  const evaluate = (ctx: Ctx, over: Partial<RoleRunRequest>, resultText = LIFTING) => {
+    const rec = recorder(resultText);
+    return runRole({ ctx, roleKind: "evaluator", brief: "grade", runSessionFn: rec.fn, integrityDeps: cleanIntegrityDeps, ...over }).then((r) => ({ r, rec }));
+  };
+
+  it("A1: with evidence the lifted ids leave un-run and the pass stands; the same output without evidence is ungraded", async () => {
+    const { ctx, dir } = await makeCtx();
+    const { r } = await evaluate(ctx, { conductorEvidence: [log(dir)] });
+    expect(r.verdict!.unrunAssertionIds).toEqual([5]);
+    expect(r.verdict!.conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    expect(r.verdict!.verdict).toBe("pass");
+    expect(r.verdict!.failReason).toBeUndefined();
+    const bare = (await evaluate(ctx, {})).r;
+    expect(bare.verdict!.verdict).toBe("fail");
+    expect(bare.verdict!.failReason!.startsWith("overridden to fail: ungraded: 4/5 assertions un-run (> 50%)")).toBe(true);
+    expect(bare.verdict!.failReason).toContain("(model said pass,");
+    expect("conductorEvidenceAssertionIds" in bare.verdict!).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A2: only ids in the verdict count; a string id matches by key; a holdout-bearing id is lifted redacted", async () => {
+    const { ctx, dir } = await makeCtx();
+    fs.writeFileSync(ctx.paths.holdout, "# Holdout\n\n- H-secret-export-check\n");
+    const stray = (await evaluate(ctx, { conductorEvidence: [log(dir)] }, verdictJson({ conductor: [2, 3, 4, 99] }))).r;
+    expect(stray.verdict!.conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    expect(stray.verdict!.unrunAssertionIds).toEqual([5]);
+    const ids = [1, 2, "6b", "H-secret-export-check"];
+    const text = verdictJson({ ids, unrun: ["6b", "H-secret-export-check", 2], conductor: ["6b", "H-secret-export-check", "unsafe id: x"] });
+    const { r } = await evaluate(ctx, { conductorEvidence: [log(dir)] }, text);
+    const lifted = r.verdict!.conductorEvidenceAssertionIds!;
+    expect(lifted).toHaveLength(2);
+    expect(lifted[0]).toBe("6b");
+    expect(String(lifted[1])).toMatch(/^redacted-[0-9a-f]{8}$/);
+    // The same keys the assertions carry; the redacted id is the form the assertion list uses.
+    expect(r.verdict!.assertions.map((a) => assertionKey(a.id))).toEqual(expect.arrayContaining(lifted.map(assertionKey)));
+    expect(r.verdict!.unrunAssertionIds).toEqual([2]);
+    const md = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(md).toContain(`- conductor evidence: #6b, #${lifted[1]} (files: suite.log)`);
+    expect(md).not.toContain("H-secret-export-check");
+    const payload = buildRunRolePayload(r, ctx.config.rubric.passThreshold);
+    expect(payload.conductorEvidenceAssertionIds).toEqual(lifted);
+    expect(JSON.stringify(payload)).not.toContain("H-secret-export-check");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A3: a lifted failing assertion is runnable for the functionality cap; the note does not count it un-run", async () => {
+    const { ctx, dir } = await makeCtx();
+    const text = verdictJson({ unrun: [4, 5], conductor: [2, 3, 4], failing: [2] });
+    const { r } = await evaluate(ctx, { conductorEvidence: [log(dir)] }, text);
+    // Runnable = 1, 2, 3, 4 (5 un-run); 3 of 4 passed → cap 75.
+    expect(r.verdict!.scores.functionality).toBe(75);
+    expect(r.verdict!.notes).toContain("functionality capped at 75 (model scored 90; 3/4 assertions passed; 1 un-run excluded");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A4: the evaluator task carries the labelled, holdout-scrubbed block, the commit and the instructions", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = log(dir, "suite.log", `$ make test\n${HOLDOUT_LINE}\n${SENTINEL}\n`);
+    const { rec } = await evaluate(ctx, { conductorEvidence: [f], conductorEvidenceCommit: "abc1234" });
+    const prompt = rec.calls[0]!.prompt;
+    expect(prompt).toContain("CONDUCTOR EVIDENCE (produced by the conductor, not the harness)");
+    expect(prompt).toContain("conductor says: at commit abc1234");
+    expect(prompt).toContain("--- Conductor evidence 1: suite.log ---");
+    expect(prompt).toContain(SENTINEL);
+    expect(prompt).toContain('"conductorEvidenceAssertionIds"');
+    expect(prompt).toMatch(/harness evidence .* shows failing is graded FAILED, whatever these logs say/i);
+    const block = prompt.slice(prompt.indexOf("--- Conductor evidence 1:"), prompt.indexOf(SENTINEL));
+    expect(block).toContain("[redacted: holdout]");
+    expect(block).not.toContain(HOLDOUT_LINE);
+    const noCommit = (await evaluate(ctx, { conductorEvidence: [f] })).rec.calls[0]!.prompt;
+    expect(noCommit).not.toContain("conductor says: at commit");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A5: without evidence (or with []) the task, verdict file, envelope and ledger carry nothing new — even when the model lists ids", async () => {
+    const { ctx, dir } = await makeCtx();
+    for (const over of [{}, { conductorEvidence: [] as string[] }]) {
+      const lines: string[] = [];
+      const { r, rec } = await evaluate(ctx, { ...over, loop: { id: "L1", unit: "u1" }, loopLedgerAppendFn: (_f, l) => void lines.push(l) }, verdictJson({ unrun: [5], conductor: [2, 3, 4] }));
+      expect(rec.calls[0]!.prompt).not.toContain("CONDUCTOR EVIDENCE");
+      expect(r.verdict!.unrunAssertionIds).toEqual([5]);
+      expect("conductorEvidenceAssertionIds" in r.verdict!).toBe(false);
+      expect(fs.readFileSync(r.verdictPath!, "utf8")).not.toMatch(/^- conductor evidence/m);
+      expect("conductorEvidenceAssertionIds" in buildRunRolePayload(r, 75)).toBe(false);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("conductorEvidence");
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["a missing file", (d: string) => ({ conductorEvidence: [path.join(d, "nope.log")] }), /conductor evidence not found: .*nope\.log/],
+    ["a directory", (d: string) => ({ conductorEvidence: [d] }), /conductor evidence is a directory/],
+    ["a NUL byte", (d: string) => ({ conductorEvidence: [log(d, "bin.log", "a\0b")] }), /conductor evidence .*bin\.log looks binary/],
+    ["invalid UTF-8", (d: string) => (fs.writeFileSync(path.join(d, "bad.log"), Buffer.from([0xc3, 0x28])), { conductorEvidence: [path.join(d, "bad.log")] }), /bad\.log is not valid UTF-8/],
+    ["a 64 KiB + 1 file", (d: string) => ({ conductorEvidence: [log(d, "big.log", "x".repeat(65537))] }), /conductor evidence .*big\.log is 65537 bytes/],
+    [
+      "files over 256 KiB in total",
+      (d: string) => ({ conductorEvidence: [0, 1, 2, 3, 4].map((i) => log(d, `p${i}.log`, "y".repeat(60000))) }),
+      /conductor evidence files exceed the 262144-byte total cap at .*p4\.log/,
+    ],
+    ["the holdout file", (_d: string, ctx: Ctx) => ({ conductorEvidence: [ctx.paths.holdout] }), /conductor evidence refused .*it is the holdout/],
+    [
+      "a symlink to the holdout",
+      (d: string, ctx: Ctx) => (fs.symlinkSync(ctx.paths.holdout, path.join(d, "notes.log")), { conductorEvidence: [path.join(d, "notes.log")] }),
+      /conductor evidence refused .*notes\.log — it is the holdout/,
+    ],
+    ["a generator", (d: string) => ({ roleKind: "generator" as RoleKind, conductorEvidence: [log(d)] }), /conductorEvidence \(--conductor-evidence\) is evaluator-only; rejected for "generator"/],
+    ["a commit without evidence", () => ({ conductorEvidenceCommit: "abc1234" }), /conductorEvidenceCommit .* needs conductorEvidence/],
+    ["[] plus a commit", () => ({ conductorEvidence: [] as string[], conductorEvidenceCommit: "abc1234" }), /conductorEvidenceCommit .* needs conductorEvidence/],
+    ["commit not-a-sha", (d: string) => ({ conductorEvidence: [log(d)], conductorEvidenceCommit: "not-a-sha" }), /--conductor-evidence-commit\) must be a commit sha/],
+  ] as const)("A6: %s is refused pre-launch in core runRole, naming it; no session starts", async (_name, over, error) => {
+    const { ctx, dir } = await makeCtx();
+    const rec = recorder(LIFTING);
+    const req = { ctx, roleKind: "evaluator" as RoleKind, brief: "grade", runSessionFn: rec.fn, integrityDeps: cleanIntegrityDeps, ...over(dir, ctx) };
+    const e = await runRole(req).then(() => null, (x: Error) => x);
+    expect(e?.message).toMatch(error);
+    expect(e!.message).not.toContain(HOLDOUT_LINE);
+    expect(rec.calls).toHaveLength(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A7: an unfinished contract test gate still blocks the pass in evidence mode", async () => {
+    const { ctx, dir } = await makeCtx();
+    const ev = evidenceRunner({ [A]: { exitCode: null, timedOut: true, timeoutMs: 300_000 } });
+    const { r } = await evaluate(ctx, { contract: CONTRACT, evaluatorMode: "evidence", harnessEvidenceDeps: { ...ev.deps, treeFn: NO_TREE }, conductorEvidence: [log(dir)] });
+    expect(r.verdict!.unrunAssertionIds).toEqual([5]);
+    expect(r.verdict!.verdict).toBe("fail");
+    expect(r.verdict!.blocking.some((b) => b.startsWith("Unfinished test gate:"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A8: a failed or flaky harness gate is named beside the lift, not a veto; a timed-out / 127 / never-ran gate is not named", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = log(dir);
+    const run = (deps: Partial<EvidenceDeps>, text = LIFTING) =>
+      evaluate(ctx, { contract: CONTRACT, evaluatorMode: "evidence", harnessEvidenceDeps: { ...deps, treeFn: NO_TREE }, conductorEvidence: [f] }, text);
+    const line = (p: string) => fs.readFileSync(p, "utf8").split("\n").find((l) => l.startsWith("- conductor evidence:"))!;
+    const failed = (await run(evidenceRunner({ "npm run typecheck": { exitCode: 1 } }).deps)).r;
+    expect(failed.verdict!.unrunAssertionIds).toEqual([5]);
+    expect(failed.verdict!.verdict).toBe("pass");
+    expect(line(failed.verdictPath!)).toBe("- conductor evidence: #2, #3, #4 (files: suite.log) — harness gate(s) failed or flaky: `npm run typecheck`");
+    // Flaky: exit 1, then 0 on the rerun.
+    const base = evidenceRunner().deps;
+    let tc = 0;
+    const flakyDeps: Partial<EvidenceDeps> = {
+      ...base,
+      runCommandFn: async (w, command, ...rest) =>
+        command === "npm run typecheck" && tc++ === 0
+          ? { ran: true, command, exitCode: 1, stdout: "", stderr: "", timedOut: false }
+          : base.runCommandFn!(w, command, ...rest),
+    };
+    const flaky = (await run(flakyDeps)).r;
+    expect(flaky.verdict!.verdict).toBe("pass");
+    expect(line(flaky.verdictPath!)).toContain("— harness gate(s) failed or flaky: `npm run typecheck`");
+    // Timed out, exit 127 and never ran: not observed failures, so not named.
+    const neverRan: Partial<EvidenceDeps> = {
+      ...base,
+      runCommandFn: async (w, command, ...rest) =>
+        command === "npm run typecheck" ? { ran: false, command, unsafeReason: "refused" } : base.runCommandFn!(w, command, ...rest),
+    };
+    for (const deps of [
+      evidenceRunner({ "npm run typecheck": { exitCode: null, timedOut: true } }).deps,
+      evidenceRunner({ "npm run typecheck": { exitCode: 127 } }).deps,
+      neverRan,
+    ]) {
+      const r = (await run(deps)).r;
+      expect(line(r.verdictPath!)).toBe("- conductor evidence: #2, #3, #4 (files: suite.log)");
+    }
+    // Listed AND marked failed: it stays failed and caps functionality (runnable 1–4, 3 passed).
+    const stays = (await run(evidenceRunner({ "npm run typecheck": { exitCode: 1 } }).deps, verdictJson({ conductor: [2, 3, 4], failing: [3] }))).r;
+    expect(stays.verdict!.assertions.find((a) => a.id === 3)!.pass).toBe(false);
+    expect(stays.verdict!.scores.functionality).toBe(75);
+    expect(buildRunRolePayload(stays, 75).failedAssertions!.map((a) => a.id)).toEqual([3]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A9: a blocked exercise stays blocked and fails", async () => {
+    const { ctx, dir } = await makeCtx();
+    const blocked = (): Exerciser => ({ mcpServers: { exercise: {} as never }, allowedTools: ["mcp__exercise__run_command"], guidance: "", exerciseStatus: () => "blocked" });
+    const { r } = await evaluate(ctx, { conductorEvidence: [log(dir)], buildExerciserFn: blocked });
+    expect(r.verdict!.exerciseStatus).toBe("blocked");
+    expect(r.verdict!.verdict).toBe("fail");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A10: every assertion resting on conductor evidence fails with the conductor-evidence-only reason", async () => {
+    const { ctx, dir } = await makeCtx();
+    const t = ctx.config.rubric.passThreshold;
+    const { r } = await evaluate(ctx, { conductorEvidence: [log(dir)] }, verdictJson({ unrun: [], conductor: [1, 2, 3, 4, 5] }));
+    expect(r.verdict!.verdict).toBe("fail");
+    expect(r.verdict!.failReason).toBe(`overridden to fail: conductor evidence only: 5/5 assertions rest on conductor evidence (model said pass, 90 ≥ ${t})`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A10: un-run assertions open no way round it — 4 lifted + 1 un-run fails; 3 lifted + 1 un-run + 1 judge-graded passes", async () => {
+    const { ctx, dir } = await makeCtx();
+    const t = ctx.config.rubric.passThreshold;
+    const only = (await evaluate(ctx, { conductorEvidence: [log(dir)] }, verdictJson({ unrun: [5], conductor: [1, 2, 3, 4] }))).r;
+    expect(only.verdict!.unrunAssertionIds).toEqual([5]);
+    expect(only.verdict!.verdict).toBe("fail");
+    expect(only.verdict!.failReason).toBe(
+      `overridden to fail: conductor evidence only: 4/5 assertions rest on conductor evidence, 1 un-run (model said pass, 90 ≥ ${t})`
+    );
+    const backed = (await evaluate(ctx, { conductorEvidence: [log(dir)] }, verdictJson({ unrun: [5], conductor: [2, 3, 4] }))).r;
+    expect(backed.verdict!.unrunAssertionIds).toEqual([5]);
+    expect(backed.verdict!.conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    expect(backed.verdict!.verdict).toBe("pass");
+    expect(backed.verdict!.failReason).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A11: the verdict file, MCP and --json envelopes and the ledger carry ids / a count only, never log text", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = log(dir);
+    const lines: string[] = [];
+    const loop = { id: "L1", unit: "u1" };
+    const { r } = await evaluate(ctx, { conductorEvidence: [f], loop, loopLedgerAppendFn: (_p, l) => void lines.push(l) });
+    const md = fs.readFileSync(r.verdictPath!, "utf8");
+    expect(md).toContain("- conductor evidence: #2, #3, #4 (files: suite.log)\n");
+    const mcp = buildRunRolePayload(r, ctx.config.rubric.passThreshold);
+    expect(mcp.conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    expect(toParentSummary(mcp).conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    expect(JSON.parse(lines[0]!).conductorEvidenceCount).toBe(3);
+    let stdout = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
+      return true;
+    });
+    try {
+      await cmdRoleRun(ctx, { kind: "evaluator", json: true, "conductor-evidence": f }, (req) => runRole({ ...req, runSessionFn: recorder(LIFTING).fn, integrityDeps: cleanIntegrityDeps }), async () => {});
+    } finally {
+      spy.mockRestore();
+    }
+    const json = JSON.parse(stdout.trim().split("\n").pop()!);
+    expect(json.conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    for (const text of [md, JSON.stringify(mcp), lines[0]!, JSON.stringify(json)]) expect(text).not.toContain(SENTINEL);
+    // Evidence supplied, nothing lifted (an empty list or no field): `_none_`, [] and 0.
+    for (const text of [verdictJson({ unrun: [], conductor: [] }), verdictJson({ unrun: [] })]) {
+      const none: string[] = [];
+      const z = (await evaluate(ctx, { conductorEvidence: [f], loop, loopLedgerAppendFn: (_p, l) => void none.push(l) }, text)).r;
+      expect(fs.readFileSync(z.verdictPath!, "utf8")).toContain("- conductor evidence: _none_ (files: suite.log)\n");
+      expect(buildRunRolePayload(z, 75).conductorEvidenceAssertionIds).toEqual([]);
+      expect(JSON.parse(none[0]!).conductorEvidenceCount).toBe(0);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

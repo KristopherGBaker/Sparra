@@ -14,6 +14,7 @@ weightedTotal: number?
 passThreshold: number?
 blocking: string[]?
 failedAssertions: object[]?
+conductorEvidenceAssertionIds: (number|string)[]? # evaluator only, whenever conductorEvidence was supplied: ids graded from the conductor's own logs — run, not un-run ([] = none); absent otherwise
 resultText: string?
 resultDigest: string?
 verdictPath: string?
@@ -75,7 +76,9 @@ every assertion un-run, `ungraded: N/M assertions un-run (> P%)` (more than
 the verdict can't pass; fix the evaluator mode, see recovery; an `inspect` run is exempt from this
 mostly-un-run part and its verdict carries a `- inspect:` line saying it judged by reading or from
 conductor-supplied evidence — not runtime proof), `unfinished test gate: \`<cmd>\` (timed out after Ns)`
-(evidence mode: a contract test command never ran to an exit code), an integrity violation (artifact files reverted and/or submodules
+(evidence mode: a contract test command never ran to an exit code), `conductor evidence only: N/N
+assertions rest on conductor evidence` (every assertion graded from `conductorEvidence`, or — with
+`, K un-run` — the rest un-run: nothing the harness or judge ran backs it), an integrity violation (artifact files reverted and/or submodules
 changed — a submodule is judged by commit + dirty state). `overridden to fail: …` means the model said pass
 and the harness forced fail — usually an environment cause (re-grade on a `worktree`, fix the
 sandbox/simulator), not a bounce for the generator. It holds only normalized, holdout-redacted

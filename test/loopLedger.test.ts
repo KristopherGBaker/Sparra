@@ -472,6 +472,18 @@ describe("loop ledger — generator reports and addendum (fs-plumbing)", () => {
     expect(none).not.toHaveProperty("addendum");
     expect(none).not.toHaveProperty("addendumSha256");
   });
+
+  it("fk-unrun: records conductorEvidenceCount (a count, 0 included) only when the verdict carries the list", () => {
+    const res = (ids?: unknown[]) => ({
+      ok: true, roleKind: "evaluator", backend: "b", model: "m", sessionId: "s", costUsd: 0,
+      verdict: { verdict: "pass" as const, weightedTotal: 90, ...(ids ? { conductorEvidenceAssertionIds: ids } : {}) },
+    });
+    const lifted = loopLedgerRecord({ id: "L", unit: "U" }, {}, res([2, 3, "redacted-0a1b2c3d"]), { hash: () => "h" });
+    expect(lifted.conductorEvidenceCount).toBe(3);
+    expect(JSON.stringify(lifted)).not.toContain("redacted-0a1b2c3d"); // the count, never the ids
+    expect(loopLedgerRecord({ id: "L", unit: "U" }, {}, res([]), { hash: () => "h" }).conductorEvidenceCount).toBe(0);
+    expect(loopLedgerRecord({ id: "L", unit: "U" }, {}, res(), { hash: () => "h" })).not.toHaveProperty("conductorEvidenceCount");
+  });
 });
 
 describe("sp-pool — the ledger record carries the simulator fields, rebuilt from named keys", () => {

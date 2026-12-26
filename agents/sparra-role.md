@@ -65,7 +65,8 @@ cost, commit or path.
 Copy every decision field supplied by the runner; do not replace control data with prose:
 
 - identity/status: `roleKind`, `ok`, `sessionId`, `backend`, `model`;
-- grade: `verdict`, `weightedTotal`, `passThreshold`, `blocking`, `failedAssertions`, `evaluatorMode`;
+- grade: `verdict`, `weightedTotal`, `passThreshold`, `blocking`, `failedAssertions`, `evaluatorMode`,
+  `conductorEvidenceAssertionIds` (ids graded from the conductor's `conductorEvidence` logs);
 - safe role output: `resultText`, with optional worker-written `resultDigest`;
 - recovery: `limitHit`, `hitMaxTurns`, `hitBudget`, `emptyCompletion`, `noProgress`,
   `sameModelGrade`, `fallbackFrom`, `verifyGateWarning`, `contractDrift`;

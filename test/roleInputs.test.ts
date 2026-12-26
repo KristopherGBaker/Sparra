@@ -6,8 +6,13 @@ import { spawnSync } from "node:child_process";
 import { runRole, sessionEndReason, type RoleKind } from "../src/build/roleRun.ts";
 import {
   contractVerifyAllowList,
+  CONDUCTOR_EVIDENCE_HEADING,
   EXTRA_INPUT_MAX_BYTES,
+  readConductorEvidence,
+  readExtraInputs,
+  renderConductorEvidence,
   unclassifiedSparraGetters,
+  validateConductorEvidenceFlags,
   PRIOR_CRITIQUE_HINT_NOTE,
 } from "../src/build/roleInputs.ts";
 import { namePermissionDenials, PERMISSION_DENIED_FULL_LEN } from "../src/sdk/backends/claude.ts";
@@ -560,5 +565,66 @@ describe("rr-inputs 11/12 — existingTestCommand override", () => {
     await expect(runRole({ ctx, roleKind: "generator", brief: "b", existingTestCommand: "npm test", runSessionFn: rec.fn })).rejects.toThrow(/existingTestCommand is evaluator-only/);
     expect(rec.calls).toHaveLength(1);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("fk-unrun — conductor evidence: flag shape, file reads, the inlined block", () => {
+  it("validateConductorEvidenceFlags: evaluator-only, a commit needs evidence and a 7–40 hex sha; [] is none", () => {
+    const ok = (o: object) => expect(() => validateConductorEvidenceFlags({ roleKind: "evaluator", ...o })).not.toThrow();
+    const bad = (o: object, re: RegExp) => expect(() => validateConductorEvidenceFlags({ roleKind: "evaluator", ...o })).toThrow(re);
+    ok({});
+    ok({ conductorEvidence: [] });
+    ok({ conductorEvidence: ["a.log"], conductorEvidenceCommit: "ABC1234" });
+    ok({ conductorEvidence: ["a.log"], conductorEvidenceCommit: "a".repeat(40) });
+    expect(() => validateConductorEvidenceFlags({ roleKind: "generator", conductorEvidence: [] })).not.toThrow();
+    for (const roleKind of ["generator", "reviewer", "contract-evaluator", "contract-generator"]) {
+      expect(() => validateConductorEvidenceFlags({ roleKind, conductorEvidence: ["a.log"] })).toThrow(/is evaluator-only/);
+    }
+    bad({ conductorEvidence: "a.log" }, /expected an array/);
+    bad({ conductorEvidence: ["a.log", ""] }, /non-empty file path/);
+    bad({ conductorEvidence: [7] }, /non-empty file path/);
+    bad({ conductorEvidenceCommit: "abc1234" }, /needs conductorEvidence/);
+    bad({ conductorEvidence: [], conductorEvidenceCommit: "abc1234" }, /needs conductorEvidence/);
+    for (const c of ["abc12", "a".repeat(41), "not-a-sha", "abc1234 ", 1234567]) bad({ conductorEvidence: ["a.log"], conductorEvidenceCommit: c }, /must be a commit sha/);
+  });
+
+  it("readConductorEvidence: the extra-input checks on a budget of its own; the holdout (and a symlink to it) refused unopened", async () => {
+    const { ctx, dir } = await makeCtx();
+    const big = [0, 1, 2, 3].map((i) => write(path.join(dir, `x${i}.log`), "x".repeat(60000)));
+    // 240 KB of extra inputs and 240 KB of conductor evidence: each under its own 256 KiB total.
+    expect(readExtraInputs(ctx, "evaluator", big)).toHaveLength(4);
+    expect(readConductorEvidence(ctx, big).map((e) => e.label)).toEqual(["x0.log", "x1.log", "x2.log", "x3.log"]);
+    expect(readConductorEvidence(ctx, undefined)).toEqual([]);
+    expect(readConductorEvidence(ctx, [])).toEqual([]);
+    const link = path.join(dir, "notes.log");
+    fs.symlinkSync(ctx.paths.holdout, link);
+    const read = vi.spyOn(fs, "readFileSync");
+    for (const f of [ctx.paths.holdout, link]) {
+      let msg = "";
+      try {
+        readConductorEvidence(ctx, [f]);
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toMatch(/conductor evidence refused .*it is the holdout/);
+      expect(msg).not.toContain(HOLDOUT_LINE);
+    }
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    // An explicit holdoutPath elsewhere is refused too.
+    const alt = write(path.join(dir, "elsewhere", "secret.md"), `- ${HOLDOUT_LINE}\n`);
+    expect(() => readConductorEvidence(ctx, [alt], alt)).toThrow(/it is the holdout/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("renderConductorEvidence: heading, optional commit, instructions, scrubbed fenced logs; '' with none", () => {
+    expect(renderConductorEvidence([], "abc1234", (t) => t)).toBe("");
+    const out = renderConductorEvidence([{ label: "a.log", text: "```\nPASS\n" }, { label: "b.log", text: "SECRET" }], undefined, (t) => t.replace("SECRET", "[x]"));
+    expect(out).toContain(CONDUCTOR_EVIDENCE_HEADING);
+    expect(out).not.toContain("conductor says:");
+    expect(out).toContain("--- Conductor evidence 1: a.log ---\n````\n```\nPASS\n````");
+    expect(out).toContain("--- Conductor evidence 2: b.log ---\n```\n[x]\n```");
+    expect(out).not.toContain("SECRET");
+    expect(renderConductorEvidence([{ label: "a.log", text: "x" }], "abc1234", (t) => t)).toContain(`${CONDUCTOR_EVIDENCE_HEADING}\nconductor says: at commit abc1234\n`);
   });
 });

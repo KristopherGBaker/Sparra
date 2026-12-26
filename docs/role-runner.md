@@ -238,6 +238,31 @@ prompts, …); `briefs/`, `contracts/`, `critiques/`, `reviews/`, `gen-reports/`
 classify. Each file is also checked for holdout lines (`assertNoHoldoutLeak`), and so is the whole prompt.
 `Paths.roleInputDirs` is unchanged: the runner reads the file, the role still can't.
 
+**Conductor evidence (`conductorEvidence`, evaluator only).** MCP `conductorEvidence: string[]` +
+`conductorEvidenceCommit`, CLI repeatable `--conductor-evidence <log>` + `--conductor-evidence-commit <sha>` (`role
+run` and `eval`): text logs of commands the CONDUCTOR ran itself (a suite run, a `FILTER=` line). It is not
+`reportPath` — that channel defaults to the generator's own report, and a generator's claim never lifts an
+assertion. Checked before any backend call: another role, a commit without evidence (`[]` is none) or one that is
+not 7–40 hex characters throws; each file gets the `extraInputs` checks (missing / directory / binary / over
+65,536 bytes; 262,144 in total, a budget apart from `extraInputs`), and the holdout — also through a symlink — is
+refused before it is opened. The runner holdout-scrubs each log exactly as the report and inlines it under
+`CONDUCTOR EVIDENCE (produced by the conductor, not the harness)` (plus `conductor says: at commit <sha>` when
+given), as `--- Conductor evidence N: <path> ---` fences, with the judge's instructions inside that block only
+(`DEFAULT_PROMPTS` is unchanged): grade from a log only when it shows the assertion, list those ids in
+`conductorEvidenceAssertionIds`, and an assertion the harness shows failing is failed whatever the log says.
+**Verdict rule:** with evidence supplied, the listed ids that are in the verdict (normalized like every id,
+holdout-redacted) leave `unrunAssertionIds` before the functionality cap and the un-run share — run, not un-run.
+Without evidence a listed id is ignored and the verdict is as before. It never passes a verdict whose contract
+test gate didn't finish (`unfinishedTestGates`), a blocked exercise, or one where at least one assertion rests on it and every other one is un-run
+(`fail reason: overridden to fail: conductor evidence only: 5/5 assertions rest on conductor evidence (model said
+pass, 90 ≥ 75)`; with un-run ones, `conductor evidence only: 4/5 assertions rest on conductor evidence, 1 un-run`;
+`fail: model said fail; conductor evidence only: …` when the model said fail). A harness gate that
+ran and failed or was flaky does not cancel the lift and changes nothing about the gate; the verdict file's line
+names it: `- conductor evidence: #2, #3, #4 (files: suite.log) — harness gate(s) failed or flaky: \`make test\``
+(`_none_` when nothing was lifted; timed-out, exit-127 and never-ran gates are not named). The envelope carries
+`conductorEvidenceAssertionIds` (`[]` when none; kept by the conductor-host parent summary) and the loop ledger
+`conductorEvidenceCount` — ids and a count, never log text. `sparra build` has no conductor and doesn't take it.
+
 **Unreadable `.sparra/` paths refuse before launch.** Before any backend call the runner scans the brief, contract
 and addendum *as supplied* (before a worktree remap) for `.sparra/…` paths. An existing regular file this role's read
 wall would deny refuses the run, naming the path and the remedy — `extraInputs` / `--extra-input`, and for a
@@ -878,7 +903,9 @@ threshold, a blocked exercise, every assertion un-run, most assertions un-run
 verdict can't pass: it was ungraded for environment reasons; an `inspect` run is exempt from this
 mostly-un-run part, and its verdict carries a `- inspect:` line saying its runtime assertions were judged
 by reading or from conductor-supplied evidence), an unfinished contract test gate in `evidence` mode
-(`unfinished test gate: \`make test FILTER=A\` (timed out after 300s)`), an integrity violation
+(`unfinished test gate: \`make test FILTER=A\` (timed out after 300s)`), every assertion resting on
+`conductorEvidence` or un-run, at least one on the evidence (`conductor evidence only: 5/5 assertions rest on
+conductor evidence`, or `4/5 …, 1 un-run`), an integrity violation
 (`integrity violation (N artifact file(s) reverted)`, `(N submodule(s) changed)`, or both — a git
 submodule is judged by commit + dirty state and never counted as a file). When the model said
 `pass` and the harness forced `fail` it reads as an override, e.g.

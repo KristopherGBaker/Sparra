@@ -31,10 +31,14 @@ import {
   configProvenance,
   contractVerifyAllowList,
   existingTestCommandReason,
+  hasConductorEvidence,
   HOLDOUT_MENTION_WARNING,
   priorCritiqueHint,
+  readConductorEvidence,
   readExtraInputs,
+  renderConductorEvidence,
   renderExtraInputs,
+  validateConductorEvidenceFlags,
   unreadableMentionsError,
   unreadableSparraMentions,
   workspaceConfigNote,
@@ -74,7 +78,7 @@ import {
 } from "./contract.ts";
 import { appleConventions, isApplePlatform } from "./swiftConventions.ts";
 import { detectAppleProject } from "../detect.ts";
-import { failReason, failReasonLine } from "./failReason.ts";
+import { conductorEvidenceOnly, failReason, failReasonLine } from "./failReason.ts";
 import { DEFAULT_MAX_UNRUN_FRACTION, unrunShare } from "./unrunShare.ts";
 import { readMemory, readRecords, selectLearnings, renderLearnings, memorySection, RELEVANT_TOKEN_BUDGET } from "../memory.ts";
 import { assertionKey, assertionKeySet, normalizeUnrunIds, verdictAssertionIds } from "./assertionId.ts";
@@ -485,6 +489,16 @@ export interface RoleRunRequest {
   extraInputs?: string[];
   /** INTERNAL: the extra inputs `runRole` already read and checked (so the delegate doesn't re-read). */
   extraInputsRead?: ExtraInput[];
+  /** Evaluator only: text logs of commands the CONDUCTOR ran itself. The runner reads them pre-launch
+   *  (the `extraInputs` checks, a total budget of their own; the holdout refused), holdout-scrubs them
+   *  like the report and inlines them under `CONDUCTOR EVIDENCE (produced by the conductor, not the
+   *  harness)`. The judge lists the ids it graded from them (`conductorEvidenceAssertionIds`); those
+   *  count as run, not un-run. Never `reportPath` (the generator's claim). `[]` = none. */
+  conductorEvidence?: string[];
+  /** With `conductorEvidence`: the commit (7–40 hex) the conductor says its logs ran at. */
+  conductorEvidenceCommit?: string;
+  /** INTERNAL: the conductor evidence `runRole` already read and checked (like `extraInputsRead`). */
+  conductorEvidenceRead?: ExtraInput[];
   /** Evaluator-only: replaces `exercise.existingTestCommand` for THIS run (evidence bundle + the
    *  judge's EXISTING TEST SUITE line); `""` = no existing-suite command. A non-empty value runs
    *  whatever the store mode / `runExistingTests`, and must pass the contract-verify-line rule
@@ -1329,6 +1343,9 @@ function redactVerdict(v: Verdict, holdoutText: string): Verdict {
     assertions: v.assertions.map((a) => redactAssertion(a, holdoutText)),
     // The un-run list references assertion ids — redact it identically so the keys still match.
     ...(v.unrunAssertionIds ? { unrunAssertionIds: v.unrunAssertionIds.map((id) => redactAssertionId(id, holdoutText)) } : {}),
+    ...(v.conductorEvidenceAssertionIds
+      ? { conductorEvidenceAssertionIds: v.conductorEvidenceAssertionIds.map((id) => redactAssertionId(id, holdoutText)) }
+      : {}),
     // U3: the CONTRACT-CONTRADICTED entries' `holdout` field IS holdout text; redact every field
     // (contractClause/reason too, defensively) so nothing reaches the conductor unredacted.
     ...(v.holdoutContradictions
@@ -1341,6 +1358,24 @@ function redactVerdict(v: Verdict, holdoutText: string): Verdict {
         }
       : {}),
   };
+}
+
+/** The verdict-file line for conductor evidence: the lifted ids (or `_none_`), the files, and — when
+ *  the harness saw a gate fail or flake — those gates, so the lift is never read without them. */
+function conductorEvidenceLine(ids: readonly AssertionId[], ev: { files: string[]; failedGates: string[] }): string {
+  const lifted = ids.length ? ids.map((id) => `#${id}`).join(", ") : "_none_";
+  const gates = ev.failedGates.length ? ` — harness gate(s) failed or flaky: ${ev.failedGates.join(", ")}` : "";
+  return `- conductor evidence: ${lifted} (files: ${ev.files.join(", ")})${gates}\n`;
+}
+
+/** The bundle gates the harness OBSERVED fail or flake (ran to a real exit code — not timed out, not
+ *  127 — and exited non-zero or was flaky), commands holdout-redacted. Timed-out, refused, skipped and
+ *  never-ran entries are not named here. */
+function failedOrFlakyGates(bundle: EvidenceBundle | undefined, holdoutText: string): string[] {
+  const scrub = (c: string) => (holdoutLines(holdoutText).length ? redactHoldout(c, holdoutText) : c);
+  return (bundle?.commands ?? [])
+    .filter((c) => c.ran && !c.timedOut && c.exitCode !== null && c.exitCode !== 127 && (c.exitCode !== 0 || c.flaky === true))
+    .map((c) => `\`${scrub(c.command)}\``);
 }
 
 /** Render the interactive verdict markdown — the EXACT bytes written to `--out` today (extracted so
@@ -1360,9 +1395,13 @@ function renderInteractiveVerdict(
   /** The bundle's warnings (timeouts naming build.verifyTimeoutSeconds, gate-dirtied files). */
   evidenceLines: readonly string[] = [],
   /** fk-contract: the grade-time {@link ContractDrift}, rendered as ONE warning line (hashes only). */
-  contractDrift?: ContractDrift
+  contractDrift?: ContractDrift,
+  /** fk-unrun: the conductor-evidence file labels and the harness gates that failed or were flaky
+   *  (commands holdout-redacted) — set only when evidence was supplied. */
+  conductorEvidence?: { files: string[]; failedGates: string[] }
 ): string {
   const unrun = assertionKeySet(verdict.unrunAssertionIds);
+  const conductorLine = conductorEvidence ? conductorEvidenceLine(verdict.conductorEvidenceAssertionIds ?? [], conductorEvidence) : "";
   const inspectLine = inspectReadingLine(evaluatorMode?.effective, verdict.unrunAssertionIds?.length ?? 0, verdict.assertions.length);
   const evidenceWarn = evidenceLines.map((w) => `- warning: ${w}\n`).join("");
   const driftWarn = contractDrift ? `- warning: ${contractDriftLine(contractDrift)}\n` : "";
@@ -1371,7 +1410,7 @@ function renderInteractiveVerdict(
   // U3: surface the durable, holdout-SAFE retirement section (keyed by holdoutId) — "" when nothing
   // was retired, keeping the `--out` file byte-identical to today's for the no-retirement case.
   const retirementSection = retired.length ? `\n${renderRetiredHoldouts(retired)}` : "";
-  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${inspectLine}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidenceWarn}${driftWarn}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
+  return `# Verdict — ${roleKind} (${actualRole.backend ?? "claude"}/${actualRole.model}${fallbackNote})\n\n- verdict: **${verdict.verdict}**\n${failReasonLine(verdict.failReason)}- weighted total: **${verdict.weightedTotal}** (threshold ${threshold})\n- scores: design ${verdict.scores.design}, originality ${verdict.scores.originality}, craft ${verdict.scores.craft}, functionality ${verdict.scores.functionality}\n- exercise status: **${verdict.exerciseStatus ?? "ran"}**\n- un-run assertions: ${verdict.unrunAssertionIds?.length ? verdict.unrunAssertionIds.map((id) => `#${id}`).join(", ") : "_none_"}\n${conductorLine}${evaluatorMode ? evaluatorModeLine(evaluatorMode) : ""}${inspectLine}${sandboxWarning ? `- warning: ${sandboxWarning}\n` : ""}${evidenceWarn}${driftWarn}${evidencePath ? `- evidence: ${evidencePath}\n` : ""}\n## Failed assertions (${failed.length}/${verdict.assertions.length - (verdict.unrunAssertionIds?.length ?? 0)} runnable)\n${failed.map(assertionBullet).join("\n") || "_none_"}\n\n## Un-run assertions (no signal)\n${verdict.assertions.filter((a) => unrun.has(assertionKey(a.id))).map(assertionBullet).join("\n") || "_none_"}\n\n## Blocking\n${verdict.blocking.map((b) => `- ${b}`).join("\n") || "_none_"}${retirementSection}\n\n## Notes\n${verdict.notes}\n`;
 }
 
 /** Parse + normalize an evaluator verdict the same way the build loop does.
@@ -1390,7 +1429,10 @@ function parseVerdictDecision(
   resultText: string,
   harnessStatus: ExerciseStatus | "none" = "none",
   /** The final attempt's EFFECTIVE mode — `inspect` is exempt from the mostly-un-run rule. */
-  mode?: EffectiveEvaluatorMode
+  mode?: EffectiveEvaluatorMode,
+  /** The conductor supplied evidence logs: the judge's `conductorEvidenceAssertionIds` are read (else
+   *  ignored, and the verdict is exactly as without this). */
+  conductorEvidence = false
 ): { verdict: Verdict; modelVerdict?: "pass" | "fail" } {
   const decide = (modelStatus: ExerciseStatus): ExerciseStatus => (harnessStatus !== "none" ? harnessStatus : modelStatus);
   const parsed = extractJsonWhere<Verdict>(
@@ -1408,6 +1450,7 @@ function parseVerdictDecision(
         // exercise (then it's inconclusive, not a behavioral fail to feed back).
         exerciseStatus: decide("ran"),
         unrunAssertionIds: [],
+        ...(conductorEvidence ? { conductorEvidenceAssertionIds: [] } : {}),
         blocking: ["Evaluator did not produce a parseable JSON verdict; re-run."],
         notes: "no verdict parsed",
       },
@@ -1435,7 +1478,14 @@ function parseVerdictDecision(
         ...structuredEvidenceFrom(a),
       }))
     : [];
-  const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => assertions.some((a) => assertionKey(a.id) === assertionKey(id)));
+  const inVerdict = (id: AssertionId) => assertions.some((a) => assertionKey(a.id) === assertionKey(id));
+  // fk-unrun: with conductor evidence, the ids the judge graded from it (in this verdict only) are run,
+  // not un-run — for the functionality cap below and the un-run share.
+  const conductorIds = conductorEvidence
+    ? normalizeUnrunIds((parsed as { conductorEvidenceAssertionIds?: unknown }).conductorEvidenceAssertionIds, idsOf.resolve).filter(inVerdict)
+    : undefined;
+  const lifted = assertionKeySet(conductorIds);
+  const unrunAssertionIds = unrunIdsFrom(parsed, idsOf.resolve).filter((id) => inVerdict(id) && !lifted.has(assertionKey(id)));
   const runnable = runnableAssertions(assertions, unrunAssertionIds);
   const passed = runnable.filter((a) => a.pass).length;
   if (runnable.length > 0 && passed < runnable.length) {
@@ -1454,7 +1504,16 @@ function parseVerdictDecision(
   // environment reasons — the SAME rule (`unrunShare`) the autonomous evaluator applies, with the
   // same `inspect` exemption from the mostly-un-run part.
   const ungraded = unrunShare(assertions, unrunAssertionIds, maxUnrunFractionOf(ctx), mode).ungraded;
-  const meets = weighted >= ctx.config.rubric.passThreshold && parsed.verdict === "pass" && finalStatus !== "blocked" && !ungraded;
+  // At least one assertion resting on conductor evidence and every other one un-run: nothing the
+  // harness or the judge ran or read backs any of them (the same rule `failReason` names).
+  const unrunKeys = assertionKeySet(unrunAssertionIds);
+  const conductorOnly = conductorEvidenceOnly(
+    assertions.filter((a) => lifted.has(assertionKey(a.id))).length,
+    assertions.filter((a) => unrunKeys.has(assertionKey(a.id))).length,
+    assertions.length
+  );
+  const meets =
+    weighted >= ctx.config.rubric.passThreshold && parsed.verdict === "pass" && finalStatus !== "blocked" && !ungraded && !conductorOnly;
   // Normalize to the EXACT schema — the evaluator's JSON is untrusted model output, so
   // drop any extra properties (e.g. a smuggled `holdoutQuote`) that would otherwise ride
   // through to conductor-facing artifacts.
@@ -1465,6 +1524,7 @@ function parseVerdictDecision(
     verdict: {
       assertions,
       unrunAssertionIds,
+      ...(conductorIds ? { conductorEvidenceAssertionIds: conductorIds } : {}),
       scores: parsed.scores,
       weightedTotal: weighted,
       verdict: meets ? "pass" : "fail",
@@ -1710,14 +1770,19 @@ export function validateExistingTestCommand(req: Pick<RoleRunRequest, "ctx" | "r
  * The pre-launch INPUT checks (rr-inputs), shared by the `runRole` choke point and the CLI/MCP
  * adapters (which run it before their auto-mode probe): the `existingTestCommand` override, the
  * `extraInputs` files (caps, text-only, the forbid-role wall, then — forbid roles — no holdout line),
- * and the brief/contract/addendum scan for `.sparra/` paths this role could not read. THROWS, naming
- * the path and the remedy, never a file's content. Returns the read inputs and whether the holdout
- * path itself was mentioned (the caller warns once).
+ * the `conductorEvidence` logs (evaluator-only, the same caps on a budget of their own, the holdout
+ * refused), and the brief/contract/addendum scan for `.sparra/` paths this role could not read.
+ * THROWS, naming the path and the remedy, never a file's content. Returns the read inputs and whether
+ * the holdout path itself was mentioned (the caller warns once).
  */
-export async function validateRoleInputs(req: RoleRunRequest): Promise<{ extraInputs: ExtraInput[]; holdoutMentioned: boolean }> {
+export async function validateRoleInputs(
+  req: RoleRunRequest
+): Promise<{ extraInputs: ExtraInput[]; conductorEvidence: ExtraInput[]; holdoutMentioned: boolean }> {
   const { ctx, roleKind } = req;
   validateExistingTestCommand(req);
+  validateConductorEvidenceFlags(req);
   const extraInputs = readExtraInputs(ctx, roleKind, req.extraInputs, req.holdoutPath);
+  const conductorEvidence = readConductorEvidence(ctx, req.conductorEvidence, req.holdoutPath);
   if (extraInputs.length && !isEvaluator(roleKind)) {
     const holdoutText = req.holdoutPath ? ((exists(req.holdoutPath) ? await readText(req.holdoutPath) : null) ?? "") : await readHoldout(ctx);
     assertExtraInputsHoldoutFree(roleKind, extraInputs, holdoutText);
@@ -1743,7 +1808,7 @@ export async function validateRoleInputs(req: RoleRunRequest): Promise<{ extraIn
     supplied,
   });
   if (scan.refused.length) throw new Error(unreadableMentionsError(roleKind, scan.refused));
-  return { extraInputs, holdoutMentioned: scan.holdoutMentioned };
+  return { extraInputs, conductorEvidence, holdoutMentioned: scan.holdoutMentioned };
 }
 
 /** Neutral marker that replaces `.sparra/…` references in a conductor-authored brief — a short
@@ -1976,6 +2041,9 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   validateAddendum(req);
   // Pre-launch scratchHome/guardPaths guard (evaluator-only, closed): same placement.
   validateEvaluatorHomeOptions(req);
+  // Pre-launch conductor-evidence guard (evaluator-only, commit shape): flags only; the files are
+  // read with the other inputs below.
+  validateConductorEvidenceFlags(req);
   // Pre-launch loop-id guard: an unsafe loop/unit id never reaches a backend (or a path).
   const loop = validateLoopRef(req.loop);
   // Pre-launch input checks (extraInputs, the unreadable-.sparra-mention scan, the suite override):
@@ -1997,7 +2065,11 @@ export async function runRole(req: RoleRunRequest): Promise<RoleRunResult> {
   const reported = await defaultReportPathFromLoop(req, loop);
   // Per-call mechanism: every route below reads `ctx.config.exercise.mechanism`, so it runs on a
   // context whose config differs from the loaded one in that one field only.
-  const mechanismReq = withExerciseMechanism({ ...reported.req, extraInputsRead: inputs.extraInputs });
+  const mechanismReq = withExerciseMechanism({
+    ...reported.req,
+    extraInputsRead: inputs.extraInputs,
+    ...(inputs.conductorEvidence.length ? { conductorEvidenceRead: inputs.conductorEvidence } : {}),
+  });
   // Simulator pool: one reservation for the whole run (gates, baselines, exercise tool, session,
   // fallbacks, re-asks), taken before any route; the run uses a config copy carrying the hand-over.
   let sim: Awaited<ReturnType<typeof reserveRunSimulator>> = undefined;
@@ -2585,7 +2657,15 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
   // Extra inputs (any role): runner-read, labelled, fenced reference data ahead of the contract. Read
   // and checked by `runRole`; re-read here only for a caller that reached this path another way.
   const extraBlock = renderExtraInputs(req.extraInputsRead ?? readExtraInputs(ctx, roleKind, req.extraInputs, req.holdoutPath));
-  let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${extraBlock}${contractBlock}${conventions}${memory}`;
+  // Conductor evidence (evaluator only, fk-unrun): the conductor's own command logs, holdout-scrubbed
+  // like the report, under a label saying the conductor — not the harness — produced them.
+  const conductorEvidence = evaluator && hasConductorEvidence(req)
+    ? (req.conductorEvidenceRead ?? readConductorEvidence(ctx, req.conductorEvidence, req.holdoutPath))
+    : [];
+  const conductorBlock = renderConductorEvidence(conductorEvidence, req.conductorEvidenceCommit, (t) =>
+    holdoutLines(holdoutText).length ? redactHoldout(t, holdoutText) : t
+  );
+  let task = `${revisionLead}${brief.trim()}\n${environment}${provenanceBlock}${midCritiqueBlock}${priorBlockingBlock}${reportBlock}${extraBlock}${conductorBlock}${contractBlock}${conventions}${memory}`;
   if (evaluator) {
     task += holdoutSection(holdoutText); // injected ONLY here; the evidence block is added per attempt
   } else {
@@ -3379,7 +3459,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       ctx,
       result.resultText,
       bundleStatus ?? exerciser?.exerciseStatus(),
-      ranMode?.effective
+      ranMode?.effective,
+      conductorEvidence.length > 0
     );
     // U3: build the durable retirement records from the UN-redacted contradictions — holdoutId is a
     // content hash of the ORIGINAL holdout text (must be computed before redaction), while the
@@ -3424,6 +3505,7 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
       holdoutText,
       evaluatorMode: ranMode?.effective,
       unfinishedTestGates: unfinished,
+      ...(verdict.conductorEvidenceAssertionIds ? { conductorEvidenceCount: verdict.conductorEvidenceAssertionIds.length } : {}),
     });
     if (reason) verdict.failReason = reason;
     // Append a same-model-grade note to the verdict notes when the cross-model gate collapsed.
@@ -3437,7 +3519,11 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // actually graded. When a fallback occurred, append a note naming the requested identity.
     const header = renderInteractiveVerdict(
       roleKind, ranRole, verdict, ctx.config.rubric.passThreshold, fallbackFrom, retiredRecords, result.evidencePath, result.evaluatorMode, appleWarning,
-      gradedEvidence ? evidenceWarnings(gradedEvidence.bundle) : [], result.contractDrift
+      gradedEvidence ? evidenceWarnings(gradedEvidence.bundle) : [], result.contractDrift,
+      // A failed or flaky harness gate neither cancels the lift nor hides beside it: it is named here.
+      conductorEvidence.length
+        ? { files: conductorEvidence.map((c) => c.label), failedGates: failedOrFlakyGates(gradedEvidence?.bundle, holdoutText) }
+        : undefined
     );
     // Auto-persist the redacted verdict to a UNIQUELY-named file under .sparra/verdicts/ — always,
     // without the caller passing `out` — so an interactive/loop cycle leaves evaluator-side evidence

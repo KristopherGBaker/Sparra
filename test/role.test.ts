@@ -589,6 +589,41 @@ describe("--evaluator-mode (CLI → RoleRunRequest)", () => {
   });
 });
 
+describe("--conductor-evidence (CLI → RoleRunRequest, fk-unrun)", () => {
+  it("a missing, binary or holdout log, or a generator --conductor-evidence, exits 1 before the probe or the runner", async () => {
+    const { ctx, dir } = await makeCtx();
+    const bin = path.join(dir, "bin.log");
+    fs.writeFileSync(bin, "a\0b");
+    fs.writeFileSync(ctx.paths.holdout, "# Holdout\n\n- The export must produce a byte-identical copy.\n");
+    for (const flags of <Record<string, string>[]>[
+      { kind: "evaluator", "conductor-evidence": path.join(dir, "nope.log") },
+      { kind: "evaluator", "conductor-evidence": bin },
+      { kind: "evaluator", "conductor-evidence": ctx.paths.holdout },
+      { kind: "generator", "brief-text": "x", "conductor-evidence": bin },
+    ]) {
+      const runRoleFn = vi.fn();
+      const probe = vi.fn(async () => {});
+      const prior = process.exitCode;
+      await cmdRoleRun(ctx, flags, runRoleFn as never, probe);
+      expect(process.exitCode).toBe(1);
+      expect(runRoleFn).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+      process.exitCode = prior;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a readable log reaches the runner with the commit", async () => {
+    const { ctx, dir } = await makeCtx();
+    const f = path.join(dir, "suite.log");
+    fs.writeFileSync(f, "Tests 42 passed\n");
+    const runRoleFn = vi.fn(async () => ({ ok: true, roleKind: "evaluator", backend: "claude", model: "m", resultText: "", sessionId: "s", costUsd: 0, tokens: 0, errors: [] }));
+    await cmdRoleRun(ctx, { kind: "evaluator", "conductor-evidence": f, "conductor-evidence-commit": "abc1234" }, runRoleFn as never, async () => {});
+    expect((runRoleFn.mock.calls[0] as unknown[])[0]).toMatchObject({ conductorEvidence: [f], conductorEvidenceCommit: "abc1234" });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe("CLI `session ended:` line names the refused calls (S1, A12b)", () => {
   it("prints each refused tool: input beside the count", () => {
     const line = formatSessionEnded({ terminalReason: "completed", permissionDenials: 1, permissionDenied: [{ tool: "Bash", input: "swift test" }] });

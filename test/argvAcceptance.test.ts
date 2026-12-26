@@ -349,6 +349,38 @@ describe("rr-inputs — --extra-input (any role) and --existing-test-command (ev
   });
 });
 
+describe("fk-unrun — --conductor-evidence / --conductor-evidence-commit (evaluator only, no file I/O)", () => {
+  const ctxFor = () => ({ root: tmp, paths: new Paths(tmp), config: defaultConfig(), store: StateStore.create(new Paths(tmp), "greenfield") });
+
+  it("role run and eval accept the flags and map them, in order, onto the request", () => {
+    const argv = ["role", "run", "--kind", "evaluator", "--conductor-evidence", "a.log", "--conductor-evidence", "b.log", "--conductor-evidence-commit", "abc1234"];
+    expectAccepted(argv, "role run --conductor-evidence ×2 + commit");
+    const req = validateRoleRunFlags(ctxFor(), parse(argv).flags);
+    expect(req.conductorEvidence).toEqual(["a.log", "b.log"]);
+    expect(req.conductorEvidenceCommit).toBe("abc1234");
+    const ev = ["eval", "--conductor-evidence", "a.log"];
+    expectAccepted(ev, "eval --conductor-evidence");
+    expect(validateRoleRunFlags(ctxFor(), { ...parse(ev).flags, kind: "evaluator" }).conductorEvidence).toEqual(["a.log"]);
+    // Absent → no new request keys.
+    const plain = validateRoleRunFlags(ctxFor(), parse(["role", "run", "--kind", "evaluator"]).flags);
+    expect("conductorEvidence" in plain || "conductorEvidenceCommit" in plain).toBe(false);
+  });
+
+  it.each([
+    [["role", "run", "--kind", "generator", "--brief-text", "x", "--conductor-evidence", "a.log"], /conductorEvidence \(--conductor-evidence\) is evaluator-only; rejected for "generator"/],
+    [["role", "run", "--kind", "evaluator", "--conductor-evidence"], /--conductor-evidence needs a log file path/],
+    [["role", "run", "--kind", "evaluator", "--conductor-evidence", "a.log", "--conductor-evidence"], /--conductor-evidence needs a log file path/],
+    [["role", "run", "--kind", "evaluator", "--conductor-evidence", "a.log", "--conductor-evidence-commit"], /--conductor-evidence-commit needs one value/],
+    [["role", "run", "--kind", "evaluator", "--conductor-evidence-commit", "abc1234"], /needs conductorEvidence \(--conductor-evidence <file>\)/],
+    [["role", "run", "--kind", "evaluator", "--conductor-evidence", "a.log", "--conductor-evidence-commit", "not-a-sha"], /must be a commit sha/],
+    [["eval", "--conductor-evidence", "a.log", "--conductor-evidence-commit", "abc12"], /must be a commit sha/],
+  ])("rejects %j", (argv, reason) => {
+    const r = acceptArgv(argv, { root: tmp });
+    expect(r.accepted).toBe(false);
+    expect(r.reason).toMatch(reason);
+  });
+});
+
 describe("rr-home: --scratch-home / --guard-path through the real parser", () => {
   const root = os.tmpdir();
   const ctxOf = () => ({ root, paths: new Paths(root), config: defaultConfig(), store: StateStore.create(new Paths(root), "greenfield") });

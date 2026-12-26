@@ -38,6 +38,8 @@ export const PARENT_SAFE_FIELDS = [
   "passThreshold",
   "blocking",
   "failedAssertions",
+  // fk-unrun: assertion ids (normalized, holdout-redacted) graded from the conductor's own logs.
+  "conductorEvidenceAssertionIds",
   "verdictPath",
   "critiquePath",
   "reviewPath",

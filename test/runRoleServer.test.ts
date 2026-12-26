@@ -831,6 +831,66 @@ describe("run_role handler — stale-only promptDrift once per server instance",
   });
 });
 
+describe("run_role conductorEvidence (fk-unrun) — forwarded, evaluator-only, described apart from reportPath", () => {
+  const fakeCtx = (dir: string): Ctx => ({ root: dir, paths: new Paths(dir), config: defaultConfig() }) as unknown as Ctx;
+  function harness() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-condev-"));
+    const autoProbeFn = vi.fn(async () => {});
+    const runRoleFn = vi.fn(async () =>
+      baseResult({ roleKind: "evaluator", verdict: { verdict: "pass", weightedTotal: 90, blocking: [], assertions: [], conductorEvidenceAssertionIds: [2, 3, 4] } as any })
+    );
+    const deps = { loadCtxFn: (async () => fakeCtx(dir)) as never, autoProbeFn: autoProbeFn as never, runRoleFn: runRoleFn as never, promptDriftFn: (async () => []) as never };
+    return { dir, deps, autoProbeFn, runRoleFn };
+  }
+
+  it("passes conductorEvidence and conductorEvidenceCommit through to the runner request; the payload carries the ids", async () => {
+    const h = harness();
+    const log = path.join(h.dir, "suite.log");
+    fs.writeFileSync(log, "Tests 42 passed\n");
+    const res = await handleRunRole(h.dir, { roleKind: "evaluator", conductorEvidence: [log], conductorEvidenceCommit: "abc1234" }, undefined, h.deps);
+    expect(res.isError).toBeUndefined();
+    expect((h.runRoleFn.mock.calls[0] as unknown[])[0]).toMatchObject({ conductorEvidence: [log], conductorEvidenceCommit: "abc1234" });
+    expect(JSON.parse(res.content[0]!.text).conductorEvidenceAssertionIds).toEqual([2, 3, 4]);
+    const bare = toRunRoleRequest(fakeCtx(h.dir), { roleKind: "evaluator" });
+    expect("conductorEvidence" in bare || "conductorEvidenceCommit" in bare).toBe(false);
+    fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("a non-evaluator with conductorEvidence is an error result; neither the probe nor a session starts", async () => {
+    const h = harness();
+    const res = await handleRunRole(h.dir, { roleKind: "generator", brief: "b", conductorEvidence: ["a.log"] }, undefined, h.deps);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toMatch(/conductorEvidence \(--conductor-evidence\) is evaluator-only/);
+    expect(h.autoProbeFn).not.toHaveBeenCalled();
+    expect(h.runRoleFn).not.toHaveBeenCalled();
+    // A missing log is refused before the probe too.
+    const missing = await handleRunRole(h.dir, { roleKind: "evaluator", conductorEvidence: [path.join(h.dir, "nope.log")] }, undefined, h.deps);
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0]!.text).toMatch(/conductor evidence not found: .*nope\.log/);
+    expect(h.autoProbeFn).not.toHaveBeenCalled();
+    fs.rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("the registered schema describes both fields as evaluator-only and not reportPath", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-condev-schema-"));
+    const realWrite = process.stdout.write;
+    try {
+      await startRunRoleServer(dir); // McpServer is mocked above: records each tool's shape, connects nowhere
+    } finally {
+      process.stdout.write = realWrite; // the server redirects stdout for the protocol — restore it
+    }
+    const shape = mcpTools.shapes.get("run_role") as Record<string, z.ZodTypeAny>;
+    const schema = z.object(shape as z.ZodRawShape);
+    expect(schema.safeParse({ roleKind: "evaluator", conductorEvidence: ["a.log"], conductorEvidenceCommit: "abc1234" }).success).toBe(true);
+    expect(schema.safeParse({ roleKind: "evaluator", conductorEvidence: "a.log" }).success).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (const key of ["conductorEvidence", "conductorEvidenceCommit"]) {
+      expect(shape[key]!.description).toMatch(/Evaluator ONLY/);
+    }
+    expect(shape.conductorEvidence!.description).toContain("NOT reportPath");
+  });
+});
+
 describe("run_role evaluatorMode — validated before the probe, forwarded, and on the evaluator payload", () => {
   const fakeCtx = (dir: string): Ctx => ({ root: dir, paths: new Paths(dir), config: defaultConfig() }) as unknown as Ctx;
   function harness() {

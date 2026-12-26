@@ -64,6 +64,9 @@ export interface LoopLedgerRecord {
   /** The evaluator's verdict, when the role produced one. */
   pass?: boolean;
   score?: number;
+  /** Evaluator only, when the conductor supplied evidence logs: how many assertions the judge graded
+   *  from them (`0` when none). A count — never ids or log text. */
+  conductorEvidenceCount?: number;
   sameModelGrade?: boolean;
   /** Evaluator only: the requested / effective evaluator mode and the `auto` reason (metadata). */
   evaluatorMode?: LoopEvaluatorMode;
@@ -152,7 +155,7 @@ export interface LoopRunOutcome {
   generatorReportPath?: string;
   /** Generator only: the hash of the contract text the role was given (never the text). */
   contractReadHash?: string;
-  verdict?: { verdict: "pass" | "fail"; weightedTotal: number };
+  verdict?: { verdict: "pass" | "fail"; weightedTotal: number; conductorEvidenceAssertionIds?: readonly unknown[] };
   sameModelGrade?: boolean;
   evaluatorMode?: LoopEvaluatorMode;
   simulator?: LoopSimulator;
@@ -200,6 +203,8 @@ export function loopLedgerRecord(loop: LoopRef, req: LoopRunInputs, res: LoopRun
   if (res.verdict) {
     rec.pass = res.verdict.verdict === "pass";
     if (Number.isFinite(res.verdict.weightedTotal)) rec.score = res.verdict.weightedTotal;
+    const lifted = res.verdict.conductorEvidenceAssertionIds;
+    if (Array.isArray(lifted)) rec.conductorEvidenceCount = lifted.length;
   }
   if (typeof res.sameModelGrade === "boolean") rec.sameModelGrade = res.sameModelGrade;
   // Rebuilt from its three named string keys, so nothing else on the object rides into the ledger.

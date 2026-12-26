@@ -31,6 +31,13 @@ newest generator report from the loop ledger (each generator run persists one un
 `.sparra/gen-reports/` → `generatorReportPath`); the payload says `reportPathSource: "loop-ledger"`.
 `--report <file>` is the explicit override (`reportPathSource: "explicit"`). Pass a one-off note for
 this run with `--addendum "<text>"` (MCP `addendum`, max 4096 bytes); it is appended to the brief.
+When you (the conductor) ran a contract's suites yourself, hand their logs to the evaluator with
+`--conductor-evidence <log>` (repeatable; `--conductor-evidence-commit <sha>` for the commit they ran
+at; MCP `conductorEvidence` / `conductorEvidenceCommit`) — not `--report`, which is the generator's
+own claim and never lifts an assertion. The runner inlines them as conductor-produced evidence; the
+ids the judge grades from them come back in `conductorEvidenceAssertionIds` and count as run, not
+un-run. They never pass an unfinished harness test gate, a blocked exercise, or a verdict resting
+wholly on them.
 
 Images and other files a role must read live outside `.sparra/`: under `.sparra/` the walled roles
 can read only `.sparra/briefs/` and `.sparra/contracts/`, so anything else there is refused.

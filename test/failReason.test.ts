@@ -29,6 +29,31 @@ describe("rr-evidence — the inspect un-run rule and the unfinished test gate",
     });
     expect(unfinished).toBe("overridden to fail: unfinished test gate: `make test FILTER=A` (timed out after 300s) (model said pass, 90 ≥ 75)");
   });
+
+  it("failReason: every assertion resting on conductor evidence (fk-unrun), in both wrappers; fewer is no cause", () => {
+    const base: FailReasonInput = { verdict: "fail", weightedTotal: 90, threshold: 75, assertionCount: 5, unrunAssertionIds: [] };
+    expect(failReason({ ...base, modelVerdict: "pass", conductorEvidenceCount: 5 })).toBe(
+      "overridden to fail: conductor evidence only: 5/5 assertions rest on conductor evidence (model said pass, 90 ≥ 75)"
+    );
+    expect(failReason({ ...base, modelVerdict: "fail", conductorEvidenceCount: 5 })).toBe(
+      "fail: model said fail; conductor evidence only: 5/5 assertions rest on conductor evidence"
+    );
+    expect(failReason({ ...base, modelVerdict: "fail", conductorEvidenceCount: 4 })).toBe("fail: model said fail");
+    expect(failReason({ ...base, modelVerdict: "fail", assertionCount: 0, conductorEvidenceCount: 0 })).toBe("fail: model said fail");
+  });
+
+  it("failReason: lifted + every other assertion un-run is conductor evidence only; one judge-graded assertion is no cause", () => {
+    const base: FailReasonInput = { verdict: "fail", weightedTotal: 90, threshold: 75, assertionCount: 5, unrunAssertionIds: [5] };
+    expect(failReason({ ...base, modelVerdict: "pass", conductorEvidenceCount: 4 })).toBe(
+      "overridden to fail: conductor evidence only: 4/5 assertions rest on conductor evidence, 1 un-run (model said pass, 90 ≥ 75)"
+    );
+    expect(failReason({ ...base, modelVerdict: "fail", conductorEvidenceCount: 4 })).toBe(
+      "fail: model said fail; conductor evidence only: 4/5 assertions rest on conductor evidence, 1 un-run"
+    );
+    expect(failReason({ ...base, modelVerdict: "fail", conductorEvidenceCount: 3 })).toBe("fail: model said fail");
+    // Every assertion un-run, none lifted: the un-run cause, not this one.
+    expect(failReason({ ...base, modelVerdict: "fail", unrunAssertionIds: [1, 2, 3, 4, 5], conductorEvidenceCount: 0 })).not.toContain("conductor evidence only");
+  });
 });
 import { SILVERPOINT, unrunVerdictJson } from "./helpers/unrunFixture.ts";
 import { evaluateItem } from "../src/build/evaluate.ts";

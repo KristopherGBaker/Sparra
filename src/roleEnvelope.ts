@@ -157,6 +157,10 @@ export interface RunRolePayload {
   passThreshold?: number;
   blocking?: NonNullable<RoleRunResult["verdict"]>["blocking"];
   failedAssertions?: NonNullable<RoleRunResult["verdict"]>["assertions"];
+  /** Evaluator only, whenever the conductor supplied `conductorEvidence`: the assertion ids (normalized,
+   *  holdout-redacted) the judge graded from the conductor's own logs — counted as run, not un-run. `[]`
+   *  when none were. Absent without evidence. Ids only, never log text. */
+  conductorEvidenceAssertionIds?: NonNullable<NonNullable<RoleRunResult["verdict"]>["conductorEvidenceAssertionIds"]>;
   resultText?: string;
   resultDigest?: string;
   verdictPath?: string;

@@ -30,6 +30,17 @@ export interface FailReasonInput {
   evaluatorMode?: EffectiveEvaluatorMode;
   /** The contract test gates the evidence bundle never saw finish (`unfinishedTestGates`). */
   unfinishedTestGates?: readonly string[];
+  /** Role-run evaluator with conductor evidence: how many verdict assertions the judge graded from it.
+   *  At least one, and every other assertion un-run ⇒ the `conductor evidence only` cause
+   *  ({@link conductorEvidenceOnly}). */
+  conductorEvidenceCount?: number;
+}
+
+/** fk-unrun: the verdict rests on conductor evidence ONLY — at least one of `total` assertions lifted
+ *  and every other one un-run, so nothing the harness or the judge ran or read backs any of them.
+ *  The ONE rule `parseVerdictDecision` (roleRun.ts) gates the pass on and {@link failReason} names. */
+export function conductorEvidenceOnly(lifted: number, unrun: number, total: number): boolean {
+  return total > 0 && lifted > 0 && lifted + unrun >= total;
 }
 
 /** At most this many un-run ids are named; the rest are counted. */
@@ -81,6 +92,11 @@ export function failReason(input: FailReasonInput): string | undefined {
   else if (share.ungraded && !blocked) causes.push(`ungraded: ${share.unrun}/${share.total} assertions un-run (> ${Math.round(max * 100)}%)`);
   const ids = blocked || allUnrun ? idList(unrun, input.holdoutText ?? "") : "";
   if (ids) causes.push(`un-run ${ids}`);
+  const lifted = Math.min(input.conductorEvidenceCount ?? 0, input.assertionCount);
+  if (conductorEvidenceOnly(lifted, share.unrun, input.assertionCount)) {
+    const rest = share.unrun > 0 ? `, ${share.unrun} un-run` : "";
+    causes.push(`conductor evidence only: ${lifted}/${input.assertionCount} assertions rest on conductor evidence${rest}`);
+  }
   if (input.unobservedPass) causes.push("unobserved pass (no mcp__exercise__ activity)");
   const unfinished = input.unfinishedTestGates ?? [];
   if (unfinished.length) {
