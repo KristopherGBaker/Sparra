@@ -135,6 +135,9 @@ export function startLauncher({
       env,
     });
     child.stderr?.on("data", (chunk) => stderr.write(chunk));
+    // A child that dies mid-write fails every later stdin write/end asynchronously (EPIPE). Swallow
+    // it for the stream's whole life so the outcome stays with the `exit` / `error` handlers below.
+    child.stdin?.on("error", () => {});
     child.on("error", (err) => {
       stderr.write(`sparra-run-launcher: failed to spawn sparra-run-mcp: ${err.message}\n`);
       onExit(1);

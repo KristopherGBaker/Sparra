@@ -12,7 +12,8 @@ import { EXEC_TIMEOUT_MS, EXEC_OUTPUT_CAP } from "../src/build/exec.ts";
 /**
  * U1: the script-hooks RUNNER (no fire points wired here — see U2). Every test injects a fake
  * `spawnFn` (an EventEmitter-based fake child, mirroring the `fakeSpawn` pattern in
- * test/buildEnv.test.ts) — NO real process spawning, no disk, no sleeps. `kill()` on the fake
+ * test/buildEnv.test.ts) — NO real process spawning, no disk, no sleeps — except the one
+ * "stdin race" block, which needs a real pipe to reproduce EPIPE. `kill()` on the fake
  * simulates a real SIGKILL: it schedules a `close` event, so the runner's timeout path resolves
  * instead of hanging.
  */
@@ -53,6 +54,7 @@ function fakeSpawnFactory(script: Record<string, FakeBehavior>, calls: FakeCall[
         stdinBuf += d;
       },
       end: () => {},
+      on: () => {},
     };
     const kill = vi.fn(() => {
       queueMicrotask(() => child.emit("close", null, "SIGKILL"));
@@ -229,6 +231,46 @@ describe("stdin JSON", () => {
     const parsed = JSON.parse(raw.trim());
     expect(parsed).toEqual(ctx);
   });
+});
+
+describe("stdin race — real child that exits without reading stdin", () => {
+  // The ONE real-process block in this file: the EPIPE race only exists against a real pipe. The
+  // hook is a plain `node -e` (no tsx, no Unix-socket listen), spawned by the runner itself — so it
+  // runs under the judge sandbox too and is deliberately NOT an itRealBin/describeRealBin test.
+  // The payload is far above the 64 KiB pipe buffer, so the write is still pending when the child
+  // exits and fails asynchronously with EPIPE; unhandled, that crashes the vitest worker.
+  const bigQuestion = "x".repeat(1024 * 1024 + 1);
+  const hook = (code: number) => `${process.execPath} -e process.exit(${code})`;
+
+  it("a hook exiting 0 at once with a >1 MiB stdin payload succeeds every time: ok:true, ran:1, no warn", async () => {
+    const cfg = defaultConfig();
+    cfg.scriptHooks = { onPhaseEnd: [hook(0)] };
+    for (let i = 0; i < 5; i++) {
+      const warn = vi.fn();
+      const outcome = await runScriptHooks("onPhaseEnd", { root: os.tmpdir(), question: bigQuestion }, cfg, { warn });
+      expect(outcome).toEqual({ ok: true, ran: 1 });
+      expect(warn).not.toHaveBeenCalled();
+    }
+  }, 30_000);
+
+  it("contrast: a required onPhaseStart hook exiting 3 with the same payload fails the gate with exitCode 3", async () => {
+    const cfg = defaultConfig();
+    cfg.scriptHooks = { onPhaseStart: [{ run: hook(3), required: true }] };
+    for (let i = 0; i < 5; i++) {
+      const outcome = await runScriptHooks("onPhaseStart", { root: os.tmpdir(), question: bigQuestion }, cfg, {
+        warn: vi.fn(),
+      });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.ran).toBe(1);
+      expect(outcome.gateFailure).toEqual({
+        event: "onPhaseStart",
+        command: hook(3),
+        exitCode: 3,
+        signal: null,
+        timedOut: false,
+      });
+    }
+  }, 30_000);
 });
 
 describe("cwd precedence", () => {

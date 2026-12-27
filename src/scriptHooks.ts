@@ -226,6 +226,10 @@ function runOneHook(
     child.on("close", (code, signal) => {
       finish(code, signal, timedOut || code !== 0);
     });
+    // A hook that exits without reading stdin makes the pending write fail asynchronously (EPIPE).
+    // Swallow it for the stream's whole life — with no listener it is an uncaught exception that
+    // ends the process; the hook's result stays decided by `close` (exit code / signal / timeout).
+    child.stdin?.on("error", () => {});
     try {
       child.stdin?.write(stdinPayload);
       child.stdin?.end();

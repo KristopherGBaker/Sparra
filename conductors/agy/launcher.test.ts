@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseExplicitRoot, resolveRootFromCandidates, startLauncher } from "./hooks/sparra-run-launcher.mjs";
@@ -178,5 +178,69 @@ describe("conductors/agy sparra-run-launcher", () => {
     await waitFor(() => clientReceived.some((m) => m.id === 4));
     expect(clientReceived.some((m) => m.method === "notifications/progress")).toBe(true);
     clientToLauncher.end();
+  });
+
+  it("a child whose stdin dies with EPIPE mid-write goes through the exit path, not an uncaught exception", async () => {
+    const workspaceDir = mkTempDir();
+    const clientToLauncher = new PassThrough();
+    const launcherToClient = new PassThrough();
+    const launcherStderr = new PassThrough();
+    launcherToClient.resume();
+    launcherStderr.resume();
+
+    const epipe = (): NodeJS.ErrnoException => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    let writeAttempts = 0;
+    // The launcher's very first write (its internal `initialize`) fails like a pipe to a dead child.
+    // No `error` listener is attached here — only the launcher's own may handle it.
+    const childStdin = new Writable({
+      write(_chunk, _enc, cb) {
+        writeAttempts++;
+        cb(epipe());
+      },
+    });
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin: childStdin,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as unknown as ChildProcess;
+
+    const exits: number[] = [];
+    startLauncher({
+      stdin: clientToLauncher,
+      stdout: launcherToClient,
+      stderr: launcherStderr,
+      argv: ["--root", workspaceDir],
+      env: {},
+      cwd: workspaceDir,
+      spawnFn: () => fakeChild,
+      onExit: (code: number) => {
+        exits.push(code);
+      },
+    });
+
+    const waitFor = async (pred: () => boolean) => {
+      for (let i = 0; i < 200; i++) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error("timed out waiting for launcher");
+    };
+    const send = (m: Record<string, unknown>) => clientToLauncher.write(`${JSON.stringify(m)}\n`);
+
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    // The init write errored and the stream tore down (its `close` follows the async `error`).
+    await waitFor(() => writeAttempts === 1 && childStdin.closed);
+    expect(childStdin.errored).toMatchObject({ code: "EPIPE" });
+
+    // A second error on the dead stdin, then client close → `end()` on it — both must be absorbed.
+    childStdin.emit("error", epipe());
+    clientToLauncher.end();
+    await new Promise((r) => setImmediate(r));
+    expect(exits).toEqual([]);
+
+    // The outcome is owned by the existing exit handler.
+    fakeChild.emit("exit", 1);
+    expect(exits).toEqual([1]);
   });
 });
