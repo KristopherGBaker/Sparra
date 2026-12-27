@@ -17,7 +17,8 @@ import { generateItem } from "../src/build/generate.ts";
 import { runRole } from "../src/build/roleRun.ts";
 import { cmdPrototype } from "../src/phases/prototype.ts";
 import { claudeBackend } from "../src/sdk/backends/claude.ts";
-import { codexBackend } from "../src/sdk/backends/codex.ts";
+import { createCodexBackend } from "../src/sdk/backends/codex.ts";
+import { fakeCodexMcpDeps } from "./helpers/codexMcpFake.ts";
 import type { RunResult, RunSessionParams } from "../src/sdk/session.ts";
 
 const sdk = vi.hoisted(() => ({
@@ -246,6 +247,7 @@ describe("build.env SDK/backend injection", () => {
   it("passes merged env to Codex CodexOptions.env", async () => {
     const cfg = defaultConfig();
     cfg.build.env = { [PROBE]: "on" };
+    const codexBackend = createCodexBackend(fakeCodexMcpDeps()); // injected MCP isolation, no real ~/.codex
     await codexBackend.runTask(backendReq(mergedBuildEnv(cfg)));
     expect(sdk.codexOptions.env[PROBE]).toBe("on");
     expect(sdk.codexOptions.env.PATH).toBe(process.env.PATH);

@@ -2,7 +2,11 @@ import { describe, it, expect, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { getBackend, listBackends, registerBackend, type AgentBackend, type AgentRequest, type AgentResult } from "../src/sdk/backend.ts";
-import { codexBackend, codexSandboxMode, isEmptyCompletion, markEmptyCompletion, limitFromErrors as codexLimit } from "../src/sdk/backends/codex.ts";
+import { createCodexBackend, codexSandboxMode, isEmptyCompletion, markEmptyCompletion, limitFromErrors as codexLimit } from "../src/sdk/backends/codex.ts";
+import { fakeCodexMcpDeps } from "./helpers/codexMcpFake.ts";
+
+// MCP isolation is injected (fake resolver + lister): nothing spawns codex or reads the real ~/.codex.
+const codexBackend = createCodexBackend(fakeCodexMcpDeps());
 
 // Capture the ThreadOptions the codex backend builds, without spawning the codex CLI.
 const codexCapture = vi.hoisted(() => ({ threadOptions: undefined as any }));

@@ -139,7 +139,9 @@ describe("Codex / hooks:false backend is unaffected (assertion 7)", () => {
   });
 
   it("codex.runTask does NOT throw when handed a request carrying the warning hooks (it ignores them)", async () => {
-    const { codexBackend } = await import("../src/sdk/backends/codex.ts");
+    const { createCodexBackend } = await import("../src/sdk/backends/codex.ts");
+    const { fakeCodexMcpDeps } = await import("./helpers/codexMcpFake.ts");
+    const codexBackend = createCodexBackend(fakeCodexMcpDeps()); // injected MCP isolation, no real ~/.codex
     const seam = makeReportTurnWarningHook({ maxTurns: 60 });
     codexCapture.threadOptions = undefined;
     const req: AgentRequest = {

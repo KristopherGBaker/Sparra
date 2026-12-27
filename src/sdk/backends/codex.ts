@@ -11,6 +11,7 @@ import {
   type LimitHit,
   type SessionEvent,
 } from "../backend.ts";
+import { defaultCodexMcpDeps, isolateCodexMcp, McpCallBackstop, type CodexMcpDeps } from "./codexMcp.ts";
 
 /**
  * The Codex backend (OpenAI's coding agent) via @openai/codex-sdk.
@@ -19,8 +20,13 @@ import {
  * it unless a role selects backend "codex". Normalized intent maps onto Codex's NATIVE
  * controls: readOnly/writeScope → ThreadOptions.sandboxMode, outputSchema → TurnOptions
  * .outputSchema, resume → resumeThread. Auth comes from the codex CLI (~/.codex).
+ *
+ * Every session (start AND resume, every role) runs with the user's ambient MCP servers,
+ * plugin servers and apps OFF (`isolateCodexMcp`), or does not run at all — see codexMcp.ts.
  */
 class CodexBackend implements AgentBackend {
+  constructor(private readonly mcpDeps: CodexMcpDeps = defaultCodexMcpDeps) {}
+
   readonly id = "codex";
   readonly capabilities: BackendCapabilities = {
     resume: true,
@@ -72,17 +78,39 @@ class CodexBackend implements AgentBackend {
       return result;
     }
 
+    // MCP isolation BEFORE any spend: list the session's real MCP config (same binary, env, cwd),
+    // disable every enabled server + plugins + apps, re-list to confirm. Any failure → no session.
+    const isolation = await isolateCodexMcp(this.mcpDeps, { baseEnv: req.env ?? process.env, cwd: req.cwd });
+    if (!isolation.ok) {
+      result.subtype = "error_mcp_isolation";
+      result.errors = [isolation.reason];
+      await trace.write(`> ${isolation.reason}\n\n`);
+      return result;
+    }
+    if (isolation.disabled.length) {
+      await trace.write(`> Codex MCP servers disabled for this session: ${isolation.disabled.join(", ")}\n\n`);
+    }
+
+    const backstop = new McpCallBackstop();
     let usage: any;
     try {
       const Codex = mod.Codex;
       // Default: auth + defaults from the codex CLI (~/.codex). When a baseUrl is set, point
       // Codex at an OpenAI-compatible endpoint (e.g. local LM Studio) — the model runs locally
       // while Codex still supplies the agentic loop + tools.
-      const codexOptions: Record<string, unknown> = {};
+      const codexOptions: Record<string, unknown> = {
+        // The binary the listing ran with, and the isolating overrides as raw `--config` strings
+        // (`config` would flatten them to dotted keys, which Codex splits even inside quotes).
+        codexPathOverride: isolation.binary.executablePath,
+        configOverrides: isolation.configOverrides,
+      };
       if (req.baseUrl) codexOptions.baseUrl = req.baseUrl;
       if (req.apiKey) codexOptions.apiKey = req.apiKey;
       else if (req.baseUrl) codexOptions.apiKey = "lm-studio"; // local servers ignore the key
-      if (req.env) codexOptions.env = req.env;
+      // With codexPathOverride the SDK no longer prepends its bundled PATH dirs, so the isolation's
+      // env (which has them) is passed whenever there are any; otherwise env is unchanged from before.
+      if (isolation.binary.pathDirs.length) codexOptions.env = isolation.env;
+      else if (req.env) codexOptions.env = req.env;
       const codex = new Codex(codexOptions);
 
       const threadOptions: Record<string, unknown> = {
@@ -123,7 +151,10 @@ class CodexBackend implements AgentBackend {
           if (ev?.type === "thread.started") {
             result.sessionId = ev.thread_id ?? result.sessionId;
             emit(req.onEvent, { kind: "init", sessionId: result.sessionId, model: req.model });
+          } else if (ev?.type === "item.started" || ev?.type === "item.updated") {
+            backstop.observe(ev.item);
           } else if (ev?.type === "item.completed") {
+            backstop.observe(ev.item);
             const item = ev.item ?? {};
             if (item.type === "agent_message" && item.text) {
               result.resultText = item.text; // final assistant message (JSON when outputSchema)
@@ -145,6 +176,7 @@ class CodexBackend implements AgentBackend {
         result.sessionId = result.sessionId || (thread.id ?? "");
       } else {
         const turn = await thread.run(input, turnOptions);
+        for (const item of Array.isArray(turn?.items) ? turn.items : []) backstop.observe(item);
         usage = turn?.usage;
         result.sessionId = thread.id ?? "";
         result.resultText = turn?.finalResponse ?? "";
@@ -173,8 +205,20 @@ class CodexBackend implements AgentBackend {
       await trace.write(`> Codex run failed: ${(e as Error).message}\n\n`);
     }
 
+    // Backstop, report-only: appended AFTER ok/subtype/limitHit are decided, so a reported call
+    // never turns a pass into a fail (nor a tool named e.g. `rate_limit` into a provider limit).
+    const observed = backstop.lines();
+    if (observed.length) {
+      result.errors.push(...observed);
+      await trace.write(`> ${observed.join("\n> ")}\n\n`);
+    }
     return result;
   }
+}
+
+/** A Codex backend with injected MCP-isolation deps (tests inject a fake lister/resolver). */
+export function createCodexBackend(mcpDeps: CodexMcpDeps = defaultCodexMcpDeps): AgentBackend {
+  return new CodexBackend(mcpDeps);
 }
 
 /** Codex's native sandbox scopes (matches @openai/codex-sdk `SandboxMode`). */
