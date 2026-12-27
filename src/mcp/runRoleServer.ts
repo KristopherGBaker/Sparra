@@ -170,7 +170,7 @@ export function buildRunRolePayload(
   const versionField = { runnerVersion: runnerVersion() };
   // An evaluator stopped before or without a verdict (idle stop, no pool simulator) withholds its
   // holdout-bearing trace and text.
-  const judgeIdle = r.roleKind === "evaluator" && (!!r.idleTimeout || !!r.simulatorUnavailable);
+  const judgeIdle = r.roleKind === "evaluator" && (!!r.idleTimeout || !!r.simulatorUnavailable || !!r.sessionNotStarted);
   const simulatorField = r.simulator ? { simulator: r.simulator } : {};
   // rr-inputs: which config applied, the re-critique hint and the refused contract verify lines —
   // paths, a count and one fixed note (holdout-safe), on both branches.
@@ -273,6 +273,9 @@ export function buildRunRolePayload(
         // holdout-bearing, so neither rides this branch for it.
         resultText: judgeIdle ? "" : r.resultText,
         idleTimeout: r.idleTimeout, // present → idle watchdog stop: INFRASTRUCTURE, not a verdict/limit/fault; re-run
+        // present → the backend refused to START the session (pre-spend): INFRASTRUCTURE — no verdict,
+        // no fallback; fix the cause named in `reason` (the backend's own error line) and re-run.
+        ...(r.sessionNotStarted ? { sessionNotStarted: { kind: r.sessionNotStarted.kind, reason: r.sessionNotStarted.reason } } : {}),
         ...simulatorField,
         // present → no pool simulator came free in time: ENVIRONMENT, no session/spend/verdict; re-run
         ...(r.simulatorUnavailable ? { simulatorUnavailable: r.simulatorUnavailable } : {}),

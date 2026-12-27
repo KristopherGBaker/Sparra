@@ -325,6 +325,33 @@ describe("agy AgentBackend — streaming runTask, structured output, errors & li
     const res = await new AgyBackend(fake.spawnFn).runTask(baseReq());
     expect(res.ok).toBe(false);
     expect(res.errors.join(" ")).toMatch(/Antigravity CLI/);
+    // Never started: the typed signal carries the existing message, word for word — not a limit.
+    expect(res.sessionNotStarted).toEqual({ kind: "backend_unavailable", reason: "agy backend requires the Antigravity CLI (`agy`) on PATH." });
+    expect(res.errors[0]).toBe(res.sessionNotStarted!.reason);
+    expect(res.limitHit).toBeUndefined();
+    expect(res.emptyCompletion).toBeUndefined();
+    expect(limitFromErrors(res.errors)).toBeUndefined();
+  });
+
+  it("a non-ENOENT spawn error (EACCES) is also a never-started session", async () => {
+    const err = Object.assign(new Error("spawn agy EACCES"), { code: "EACCES" });
+    const res = await new AgyBackend(makeFakeSpawn({ spawnError: err }).spawnFn).runTask(baseReq());
+    expect(res.ok).toBe(false);
+    expect(res.sessionNotStarted).toEqual({ kind: "backend_unavailable", reason: "Failed to spawn agy: spawn agy EACCES" });
+    expect(res.limitHit).toBeUndefined();
+    // markEmptyCompletion never stamps a limit/empty marker beside the signal.
+    const stamped = { ...res, ok: true, errors: [...res.errors] };
+    markEmptyCompletion(stamped);
+    expect(stamped.limitHit).toBeUndefined();
+    expect(stamped.emptyCompletion).toBeUndefined();
+  });
+
+  it("aborted before launch stays `aborted` with no never-started signal", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const res = await new AgyBackend(makeFakeSpawn({}).spawnFn).runTask(baseReq({ abortController: ac }));
+    expect(res.subtype).toBe("aborted");
+    expect(res.sessionNotStarted).toBeUndefined();
   });
 
   it("classifies rate/quota/auth limits and silent empty completions", async () => {

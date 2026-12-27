@@ -8,7 +8,24 @@ import {
   type AgentRequest,
   type AgentResult,
 } from "../src/sdk/backend.ts";
-import { runSession, IDLE_ABORT_GRACE_MS } from "../src/sdk/session.ts";
+import { runSession, runWithIdleWatchdog, IDLE_ABORT_GRACE_MS } from "../src/sdk/session.ts";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { spawn } from "node:child_process";
+import { createCodexBackend } from "../src/sdk/backends/codex.ts";
+import { runCodexMcpList, type CodexMcpDeps } from "../src/sdk/backends/codexMcp.ts";
+
+// A stub SDK for the Codex-listing case below: the session must never get as far as constructing it.
+const sdk = vi.hoisted(() => ({ constructed: 0 }));
+vi.mock("@openai/codex-sdk", () => ({
+  Codex: class {
+    constructor() {
+      sdk.constructed++;
+    }
+  },
+}));
 
 /**
  * rr-procs: the run-level idle watchdog in the `runSession` seam, driven by fake timers and a fake
@@ -113,6 +130,56 @@ describe("idle watchdog — fires on silence", () => {
       expect(idleLines().filter((l) => /no backend activity/.test(l))).toHaveLength(1);
     });
   }
+
+  it("a fired watchdog strips a backend-set sessionNotStarted (the result stays idle_timeout)", async () => {
+    script = (r, done) => {
+      r.onEvent?.({ kind: "init", sessionId: "s-1", model: "m" });
+      r.abortController?.signal.addEventListener("abort", () =>
+        done(result({ ok: false, subtype: "error_mcp_isolation", resultText: "", numTurns: 0, tokens: 0, errors: ["Codex MCP isolation: x"], sessionNotStarted: { kind: "mcp_isolation", reason: "Codex MCP isolation: x" } }))
+      );
+    };
+    const p = runSession(req({ idleTimeoutMs: 10 * MIN }));
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    const r = await p;
+    expect(r.subtype).toBe("idle_timeout");
+    expect(r.idleTimeout?.minutes).toBe(10);
+    expect(r.sessionNotStarted).toBeUndefined();
+  });
+
+  it("idle while a Codex `mcp list` hangs: idle_timeout, the listing child is killed, never a not-started signal", async () => {
+    let spawned = 0;
+    const killed: string[] = [];
+    const spawnFn = (() => {
+      spawned++;
+      const c = new EventEmitter() as any;
+      c.stdout = new EventEmitter();
+      c.stderr = new EventEmitter();
+      c.kill = (sig: string) => {
+        killed.push(sig);
+        return true;
+      };
+      return c; // never exits on its own
+    }) as unknown as typeof spawn;
+    const deps: CodexMcpDeps = {
+      resolveCodex: () => ({ executablePath: "/fake/bin/codex", pathDirs: [] }),
+      listMcp: (call) => runCodexMcpList(call, spawnFn),
+      listTimeoutMs: 60 * MIN,
+    };
+    const backend = createCodexBackend(deps);
+    const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "sparra-idle-codex-"));
+    const p = runWithIdleWatchdog(req({ idleTimeoutMs: 10 * MIN, traceDir, backend: "codex" }), (r) => backend.runTask(r));
+    await vi.waitFor(() => expect(spawned).toBe(1));
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    const r = await p;
+    expect(r.subtype).toBe("idle_timeout");
+    expect(r.idleTimeout).toBeDefined();
+    expect(r.sessionNotStarted).toBeUndefined();
+    expect(r.errors.some((e) => e.startsWith("Codex MCP isolation:"))).toBe(false);
+    expect(killed).toEqual(["SIGKILL"]);
+    expect(spawned).toBe(1);
+    expect(sdk.constructed).toBe(0);
+    fs.rmSync(traceDir, { recursive: true, force: true });
+  });
 
   it("a backend that never settles after the abort is given up on after the grace", async () => {
     script = silentAfterBash("hang");

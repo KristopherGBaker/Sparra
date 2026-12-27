@@ -54,10 +54,13 @@ export interface McpListCall {
   env: Record<string, string>;
   cwd: string;
   timeoutMs: number;
+  /** The request's abort signal: an abort kills the listing child and resolves `aborted`. */
+  signal?: AbortSignal;
 }
 
-/** Outcome of one listing. `reason` is Sparra-authored and safe to surface; stdout never is. */
-export type McpListOutcome = { ok: true; stdout: string } | { ok: false; reason: string };
+/** Outcome of one listing. `reason` is Sparra-authored and safe to surface; stdout never is.
+ *  `aborted` marks a listing the request's signal cancelled (the caller's cancel, not a failure). */
+export type McpListOutcome = { ok: true; stdout: string } | { ok: false; reason: string; aborted?: true };
 
 export interface CodexMcpDeps {
   /** Resolve the codex binary; throws when it can't be found. */
@@ -75,7 +78,10 @@ export interface McpServerEntry {
 
 export type McpIsolation =
   | { ok: true; binary: CodexBinary; env: Record<string, string>; configOverrides: string[]; disabled: string[] }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; aborted?: true };
+
+/** Reason of a listing/isolation the request's abort signal cancelled. */
+const ABORTED_REASON = "aborted before the session started";
 
 const PLATFORM_PACKAGE_BY_TARGET: Record<string, string> = {
   "x86_64-unknown-linux-musl": "@openai/codex-linux-x64",
@@ -163,20 +169,37 @@ export function withBundledPath(
 /**
  * The real lister: `spawn(executablePath, ["-c", o, …, "mcp", "list", "--json"], { cwd, env })` —
  * an argv array, no shell. Resolves on exit, or at `timeoutMs` (the child is SIGKILLed then; the
- * promise does not wait for it to die). stderr is drained and discarded; stdout is capped.
+ * promise does not wait for it to die). stderr is drained and discarded; stdout is capped. An abort
+ * of `call.signal` SIGKILLs the child and resolves `aborted`; an already-aborted signal spawns nothing.
  */
 export function runCodexMcpList(call: McpListCall, spawnFn: typeof nodeSpawn = nodeSpawn): Promise<McpListOutcome> {
   const args: string[] = [];
   for (const o of call.configOverrides) args.push("-c", o);
   args.push("mcp", "list", "--json");
   const MAX_STDOUT = 4 * 1024 * 1024;
+  const aborted = { ok: false, reason: ABORTED_REASON, aborted: true } as const;
+  if (call.signal?.aborted) return Promise.resolve(aborted);
   return new Promise((resolve) => {
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      killChild();
+      finish(aborted);
+    };
     const finish = (o: McpListOutcome): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      // Detached once the listing settles, so a long-lived request signal never accumulates listeners.
+      call.signal?.removeEventListener("abort", onAbort);
       resolve(o);
+    };
+    const killChild = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
     };
     let child: ReturnType<typeof nodeSpawn>;
     try {
@@ -191,14 +214,11 @@ export function runCodexMcpList(call: McpListCall, spawnFn: typeof nodeSpawn = n
       resolve({ ok: false, reason: `could not spawn the codex CLI (${(e as NodeJS.ErrnoException).code ?? "error"})` });
       return;
     }
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* already gone */
-      }
+    timer = setTimeout(() => {
+      killChild();
       finish({ ok: false, reason: `\`codex mcp list --json\` timed out after ${call.timeoutMs} ms` });
     }, call.timeoutMs);
+    call.signal?.addEventListener("abort", onAbort, { once: true });
     const chunks: Buffer[] = [];
     let size = 0;
     let overflow = false;
@@ -292,12 +312,17 @@ const fail = (reason: string): McpIsolation => ({ ok: false, reason: `${MCP_ISOL
 /**
  * List → disable → re-list. `baseEnv` is the request's env (req.env ?? process.env); the returned
  * `env` is the exact env the session must run with (bundled PATH dirs prepended), which is also the
- * env both listings ran with.
+ * env both listings ran with. `signal` is the request's abort signal: checked before resolving the
+ * binary and before each listing, and handed to each listing; an abort returns `aborted` (the
+ * caller's cancel — never an isolation failure) and no further listing runs.
  */
 export async function isolateCodexMcp(
   deps: CodexMcpDeps,
-  opts: { baseEnv: Record<string, string | undefined>; cwd: string }
+  opts: { baseEnv: Record<string, string | undefined>; cwd: string; signal?: AbortSignal }
 ): Promise<McpIsolation> {
+  const aborted = { ok: false, reason: ABORTED_REASON, aborted: true } as const;
+  const { signal } = opts;
+  if (signal?.aborted) return aborted;
   let binary: CodexBinary;
   try {
     binary = deps.resolveCodex();
@@ -307,19 +332,24 @@ export async function isolateCodexMcp(
   const env = withBundledPath(opts.baseEnv, binary.pathDirs);
   const timeoutMs = deps.listTimeoutMs ?? CODEX_MCP_LIST_TIMEOUT_MS;
   const list = async (configOverrides: string[]) => {
+    if (signal?.aborted) return aborted;
     let out: McpListOutcome;
     try {
-      out = await deps.listMcp({ executablePath: binary.executablePath, configOverrides, env, cwd: opts.cwd, timeoutMs });
+      out = await deps.listMcp({ executablePath: binary.executablePath, configOverrides, env, cwd: opts.cwd, timeoutMs, signal });
     } catch {
       out = { ok: false, reason: "`codex mcp list --json` failed" };
     }
+    // An abort mid-listing (even one a custom lister reported as a plain failure) is the caller's cancel.
+    if ((!out.ok && out.aborted) || signal?.aborted) return aborted;
     return out.ok ? parseMcpList(out.stdout) : out;
   };
 
   const first = await list([...CODEX_MCP_FEATURE_OVERRIDES]);
+  if (first === aborted) return aborted;
   if (!first.ok) return fail(`${first.reason}; the session was not started.`);
   const configOverrides = buildMcpOverrides(first.servers);
   const second = await list(configOverrides);
+  if (second === aborted) return aborted;
   if (!second.ok) return fail(`verification ${second.reason}; the session was not started.`);
   const left = second.servers.filter((s) => s.enabled).map((s) => displayName(s.name));
   if (left.length) {

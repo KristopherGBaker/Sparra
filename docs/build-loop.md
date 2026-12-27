@@ -241,6 +241,19 @@ and is never JSON re-asked:
 - an **evaluator** idle stop is retried once inside `evaluateItem`. If it is idle again, the round
   is given back the same way, with no forced-FAIL verdict and no verdict file.
 
+**Session not started (`sessionNotStarted`).** A backend can refuse to start a session before any
+spend: Codex MCP isolation (`error_mcp_isolation`), a missing Codex SDK
+(`error_backend_unavailable`), or an `agy` CLI that fails to spawn. The result then carries
+`sessionNotStarted: { kind, reason }`, and the loop treats it exactly like an idle stop. There is no
+re-ask, no verdict file, no failed round, pivot, escalation or fallback. The round is given back
+and the run stops resumably with one warning that carries the reason. This applies to the
+generator, the evaluator and the second opinion. A refused reviewer is not a clean review: no
+review file, no accept. A refused contract session is no agreement: no AGREED section, so the next
+`sparra build` renegotiates. A refused decomposer makes `sparra build` fail with the reason, with
+no items written. A refused reconciler leaves the accepted item's finisher open, and the next run
+completes reconcile, commit and memory once each. A refused committer still gets today's single
+template commit.
+
 **Role-run signals (the interactive analogue).** A `run_role` / `sparra role run` result distinguishes every "stopped but not wrong" outcome so a conductor never mistakes them for a failed round: `limitHit` (provider limit — retry/fall back), `authFailure` (an expired/missing login — the chain stopped without falling back; fix the login per its `hint` and re-run), `hitMaxTurns` (turn cap — resume the session; if a writer's report or an **evaluator's verdict** was forfeited to the cap, the runner first auto-recovers it via a one-shot tightly-capped re-ask, `hitMaxTurns` staying set), `hitBudget` (**our own** `maxBudgetUsd` cap — resume via `sessionId`), `emptyCompletion` (a writer's report failed to emit **but its files DID change** — the work landed; resume or accept, never re-run), `filesChanged` (always populated for a writer; the count of files whose **content** changed vs. a pre-run snapshot — content-based, so an edit to a file already dirty at run start on a continuation round counts and is no longer a false signal; `>0` = work landed), and `noProgress` (clean run, no file's content changed — investigate the brief). See [role-runner](role-runner.md) for the full classification matrix.
 
 ## Interactive / human-in-the-loop (`sparra build --step`)

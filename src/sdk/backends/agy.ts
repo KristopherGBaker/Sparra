@@ -104,6 +104,7 @@ export class AgyBackend implements AgentBackend {
     let streamedText = "";
     let usage: Record<string, unknown> | undefined;
     let sawResult = false;
+    let sawOutput = false;
     let stderrBuf = "";
 
     try {
@@ -159,6 +160,7 @@ export class AgyBackend implements AgentBackend {
         const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
         for await (const line of rl) {
           if (!line.trim()) continue;
+          sawOutput = true;
           const ev = parseAgyStreamLine(line);
           if (!ev) continue;
           // The final `result` event carries the whole response: traced IN FULL (a truncated one left
@@ -217,6 +219,8 @@ export class AgyBackend implements AgentBackend {
       const exit = await exitPromise;
       req.abortController?.signal.removeEventListener("abort", onAbort);
 
+      // A spawn `error` before any output: the CLI never started, so the session never ran.
+      const spawnRefused = !!exit.spawnErr && !sawOutput && !aborted;
       if (exit.spawnErr) {
         const code = (exit.spawnErr as NodeJS.ErrnoException).code;
         const msg =
@@ -238,6 +242,15 @@ export class AgyBackend implements AgentBackend {
       if (result.numTurns === 0 && (sawResult || result.tokens > 0)) result.numTurns = 1;
       result.ok = result.errors.length === 0 && !aborted;
 
+      if (spawnRefused) {
+        // Pre-spend refusal: a signal callers stop on — never a limit or an empty completion.
+        result.ok = false;
+        result.subtype = "error";
+        result.sessionNotStarted = { kind: "backend_unavailable", reason: result.errors[0]! };
+        await trace.write(`> ${result.errors[0]!}\n\n`);
+        emit(req.onEvent, { kind: "result", ok: false, costUsd: 0, subtype: result.subtype });
+        return result;
+      }
       markEmptyCompletion(result);
       result.subtype = aborted ? "aborted" : result.ok ? "success" : "error";
       if (!result.ok && !result.limitHit) result.limitHit = limitFromErrors(result.errors);
@@ -338,7 +351,8 @@ export function isEmptyCompletion(r: { ok: boolean; tokens: number; resultText: 
 }
 
 export function markEmptyCompletion(result: AgentResult): void {
-  if (!isEmptyCompletion(result)) return;
+  // A session that never started is not an empty completion (and never carries a limit).
+  if (result.sessionNotStarted || !isEmptyCompletion(result)) return;
   result.ok = false;
   result.errors.push("agy returned an empty completion (0 tokens, no output) — likely provider unavailability or a usage/session limit.");
   result.limitHit = { kind: "session", raw: result.errors[result.errors.length - 1]! };

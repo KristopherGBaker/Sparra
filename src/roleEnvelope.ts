@@ -216,6 +216,11 @@ export interface RunRolePayload {
    *  lastCommand? }`. INFRASTRUCTURE — never a verdict, a limit or a writer fault; a read-only role was
    *  already retried once, a writer never is. Strings ≤200 chars, holdout-redacted for a judge. */
   idleTimeout?: RoleRunResult["idleTimeout"];
+  /** The backend refused to START the session, before any spend: `{ kind: "mcp_isolation" |
+   *  "backend_unavailable", reason }`, where `reason` is the backend's own error line (also in
+   *  `errors`). INFRASTRUCTURE — never a verdict, a limit or a writer fault; no re-ask, no fallback,
+   *  no verdict file. `ok` is false. Fix the named cause and re-run. */
+  sessionNotStarted?: RoleRunResult["sessionNotStarted"];
   /** The pool simulator the run held (`exercise.ios.simulators`): `{ name, udid, waitSeconds }`. */
   simulator?: RoleRunResult["simulator"];
   /** The wait for a pool simulator expired: `{ waitedSeconds, holders }`. An ENVIRONMENT outcome —

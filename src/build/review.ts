@@ -2,6 +2,7 @@ import type { Ctx } from "../context.ts";
 import { runSession } from "../sdk/session.ts";
 import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
+import type { SessionNotStarted } from "../sdk/backend.ts";
 import { readOnlyGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { extractJsonWhere } from "../util/extract.ts";
@@ -36,6 +37,9 @@ export interface ReviewOutput {
   sessionId: string;
   costUsd: number;
   tokens: number;
+  /** Set when the reviewer's session was never started (pre-spend backend refusal): NOT a clean
+   *  review — no review file, and the build loop neither accepts nor fails the round. */
+  sessionNotStarted?: SessionNotStarted;
 }
 
 /** Does this finding block acceptance under the configured policy? */
@@ -122,6 +126,20 @@ ${conventions}Review for substance per your instructions and emit the JSON findi
     traceDir: args.traceDir,
     traceSeq: args.traceSeq,
   });
+  if (res.sessionNotStarted) {
+    // Nobody reviewed anything: no review file (it would read as "findings: 0" — a clean review),
+    // and the build loop gives the round back instead of accepting or failing it (and warns once).
+    return {
+      findings: [],
+      blocking: [],
+      advisory: [],
+      raw: "",
+      sessionId: res.sessionId,
+      costUsd: costUsdOrZero(res.costUsd),
+      tokens: res.tokens,
+      sessionNotStarted: res.sessionNotStarted,
+    };
+  }
 
   const parsed = extractJsonWhere<{ findings?: Finding[] }>(
     res.resultText,

@@ -68,7 +68,7 @@ import {
   type Step,
   type Decision,
 } from "../build/interactive.ts";
-import { authRemediationHint, type LimitHit } from "../sdk/backend.ts";
+import { authRemediationHint, type LimitHit, type SessionNotStarted } from "../sdk/backend.ts";
 import {
   appendLearning,
   readMemory,
@@ -682,6 +682,7 @@ async function runBuild(
   const ar = ctx.config.build.autoRestart;
   let restarts = b.build.restarts ?? 0;
   let stopRun = false;
+  let notStartedStop = false; // stopRun because a session never started — the pause banner must not blame a limit
   const limitedUntil = new Map<string, number>(Object.entries(b.build.limitedRoles ?? {}));
   const persistLimits = () => {
     b.build.limitedRoles = Object.fromEntries(limitedUntil);
@@ -816,12 +817,24 @@ async function runBuild(
     return false;
   };
 
+  // A session the backend refused to start (`sessionNotStarted`: pre-spend, nothing ran) is an
+  // INFRASTRUCTURE stop exactly like an idle stop — never a verdict, a failed round, a pivot, an
+  // escalation or a fallback. Callers give the round back (where there is one), save, and stop the
+  // run resumably; this is the ONE warning, and it carries the backend's reason.
+  const warnNotStarted = (label: string, sns: SessionNotStarted): void => {
+    notStartedStop = true;
+    warn(
+      `${label}: session was not started (${sns.reason}) — an infrastructure stop, not graded and not counted as a failed round. ` +
+        `Re-run \`sparra build\` to resume.`
+    );
+  };
+
   const finishAcceptance = async (
     st: ItemState,
     item: WorkItem,
     deviations: Deviation[],
     opts: { overrideReason?: string; memoryDetail?: string } = {}
-  ): Promise<"done" | "paused" | "run-capped"> => {
+  ): Promise<"done" | "paused" | "run-capped" | "stopped"> => {
     // Mark passed + open the acceptance ledger ATOMICALLY: a crash anywhere after this save is
     // recoverable (status="passed" with an incomplete ledger drives the top-of-loop resume).
     if (st.status !== "passed" || !st.acceptance) {
@@ -839,7 +852,13 @@ async function runBuild(
 
     // 1) reconcile (exactly once).
     if (!acc.reconciled) {
-      await d.reconcilePlan(ctx, item, deviations, traceDir, nextSeq());
+      const rec = await d.reconcilePlan(ctx, item, deviations, traceDir, nextSeq());
+      // A reconciler the backend refused to start did NOT reconcile: leave the ledger step open (no
+      // commit, no memory yet) and stop resumably — the crash-recovery resume re-drives the finisher.
+      if (rec?.sessionNotStarted) {
+        warnNotStarted(`${item.id} reconcile`, rec.sessionNotStarted);
+        return "stopped";
+      }
       acc.reconciled = true;
       await ctx.store.save();
     }
@@ -939,13 +958,13 @@ async function runBuild(
     item: WorkItem,
     deviations: Deviation[],
     overrideReason?: string
-  ): Promise<"done" | "commit-paused" | "run-capped"> => {
+  ): Promise<"done" | "commit-paused" | "run-capped" | "stopped"> => {
     const memoryDetail = overrideReason
       ? `human-accepted round ${st.round} OVERRIDING evaluator (score ${st.lastScore ?? 0}): ${overrideReason}`
       : `human-accepted round ${st.round} (score ${st.lastScore ?? 0}).`;
     const res = await finishAcceptance(st, item, deviations, { overrideReason, memoryDetail });
     ok(`${item.id} accepted by human${overrideReason ? " (override)" : ""} in round ${st.round}.`);
-    if (res === "run-capped") return "run-capped";
+    if (res === "run-capped" || res === "stopped") return res;
     if (res === "paused") {
       info(`${item.id}: paused before commit — review ${pauseDirRel(ctx, runId, item.id)}/pause.md, then \`sparra build\`.`);
       return "commit-paused";
@@ -1019,6 +1038,7 @@ async function runBuild(
       setActiveItem(st); // post-accept work counts toward the item's wall-clock too
       const res = await finishAcceptance(st, item, (st.lastDeviations ?? []) as Deviation[], { memoryDetail: passedDetail(st) });
       if (res === "paused") { pausedRun = true; break; } // still waiting on the commit gate
+      if (res === "stopped") { stopRun = true; break; } // a finisher session was never started — resumable
       if (res === "run-capped") break; // a run cap outranks every interactive pause
       // The item is already passed — fall through to the item gate, then the passed-skip.
       if (await maybeItemGate(item, st)) { pausedRun = true; break; }
@@ -1212,6 +1232,14 @@ async function runBuild(
       if (await maybeItemGate(item, st)) { pausedRun = true; break; }
       continue;
     }
+    // A negotiation session that never started is no agreement: nothing to build against. No AGREED
+    // section was written, so the next `sparra build` renegotiates. Stop resumably, like an idle stop.
+    if (contract.sessionNotStarted) {
+      await ctx.store.save();
+      warnNotStarted(`${item.id}: contract negotiation`, contract.sessionNotStarted);
+      stopRun = true;
+      break;
+    }
 
     // ── Interactive: CONTRACT checkpoint ──
     if (b.build.paused?.itemId === item.id && b.build.paused.kind === "contract") {
@@ -1310,6 +1338,7 @@ async function runBuild(
         const accepted = await acceptItem(st, item, (st.lastDeviations ?? []) as Deviation[], wasFail ? res.reason.trim() : undefined);
         if (accepted === "commit-paused") { pausedRun = true; break; }
         if (accepted === "run-capped") break; // a run cap outranks the item gate
+        if (accepted === "stopped") { stopRun = true; break; } // finisher session never started — resumable
         if (await maybeItemGate(item, st)) { pausedRun = true; break; }
         continue;
       }
@@ -1461,6 +1490,17 @@ async function runBuild(
       totalCost += genCost;
       st.costUsd = (st.costUsd ?? 0) + genCost;
       st.tokensUsed = (st.tokensUsed ?? 0) + gen.tokens;
+      // ── Session not started: the backend refused before any spend, so nothing was built. Same
+      // shape as the idle stop below, but BEFORE the session/report/tree bookkeeping — the prior
+      // resumable session, report and evaluated-tree marker all still describe the real tree.
+      if (gen.sessionNotStarted) {
+        st.round = Math.max(0, st.round - 1);
+        fresh = false;
+        await ctx.store.save();
+        warnNotStarted(`${item.id}: generator`, gen.sessionNotStarted);
+        stopRun = true;
+        break;
+      }
       st.generatorSessionId = gen.sessionId;
       st.generatorBackend = genKey;
       st.lastReport = gen.report.slice(0, APPROACH_CAP); // durable, for a human pivot on resume
@@ -1589,6 +1629,17 @@ async function runBuild(
       if (el === "retry") {
         if (await checkCaps("evaluate")) break;
         continue;
+      }
+
+      // ── Judge session not started (pre-spend refusal): its placeholder verdict is never consumed —
+      // no score, snapshot, best round, ledger record, failed round or pivot. Same resumable stop.
+      if (ev.sessionNotStarted) {
+        st.round = Math.max(0, st.round - 1);
+        fresh = false;
+        await ctx.store.save();
+        warnNotStarted(`${item.id}: evaluator`, ev.sessionNotStarted);
+        stopRun = true;
+        break;
       }
 
       // ── Idle stop for the judge (already retried once inside evaluateItem): its placeholder
@@ -1806,6 +1857,16 @@ async function runBuild(
             // Cap checkpoint on EVERY second-opinion outcome — an agreeing re-grade that crosses a
             // cap halts; it never proceeds to acceptance.
             if (await checkCaps("second-opinion")) break;
+            // Second judge never started: neither a disagreement (no demote, no continue-patch record)
+            // nor an agreement (no accept) — give the round back and stop resumably.
+            if (ev2.sessionNotStarted) {
+              st.round = Math.max(0, st.round - 1);
+              fresh = false;
+              await ctx.store.save();
+              warnNotStarted(`${item.id}: second-opinion evaluator`, ev2.sessionNotStarted);
+              stopRun = true;
+              break;
+            }
 
             // Demote ONLY on a REAL fail — a produced `fail` verdict that is NOT a provider limit /
             // true-empty completion (both carry `limitHit` at this boundary), whose exercise wasn't
@@ -1886,6 +1947,16 @@ async function runBuild(
           await ctx.store.save();
           // Cap checkpoint on EVERY review outcome — a clean review that crosses a cap halts.
           if (await checkCaps("review")) break;
+          // A reviewer that never started is not a clean review (no accept) nor a blocking one (no
+          // failed round): give the round back and stop resumably.
+          if (review.sessionNotStarted) {
+            st.round = Math.max(0, st.round - 1);
+            fresh = false;
+            await ctx.store.save();
+            warnNotStarted(`${item.id}: reviewer`, review.sessionNotStarted);
+            stopRun = true;
+            break;
+          }
         }
 
         if (!review || review.blocking.length === 0) {
@@ -1901,6 +1972,12 @@ async function runBuild(
             `accepted (score ${ev.verdict.weightedTotal}${review ? ", code review clean" : ""}) — ${ev.verdict.blocking.slice(0, 3).join("; ") || ev.verdict.notes || "clean"}`,
           );
           ok(`${item.id} accepted in round ${st.round} (score ${ev.verdict.weightedTotal}${review ? " + code review" : ""}). cumulative $${totalCost.toFixed(3)}`);
+          if (res === "stopped") {
+            // The reconciler never started: the item stays passed with its acceptance ledger open,
+            // and the next `sparra build` finishes it through the crash-recovery resume.
+            stopRun = true;
+            break;
+          }
           if (res === "paused") {
             // ── Interactive: COMMIT gate — accepted (passed); the commit is deferred to the human. ──
             info(`${item.id}: paused before commit — review ${pauseDirRel(ctx, runId, item.id)}/pause.md, then \`sparra build\`.`);
@@ -2238,6 +2315,11 @@ async function runBuild(
 
   // Paused on a provider limit (auto-restart exhausted): stay in phase "build" — NOT done — so
   // the work is resumable. State (including the mid-flight item and limit windows) is on disk.
+  if (stopRun && notStartedStop) {
+    banner("BUILD PAUSED — a session could not start");
+    warn("The reason is in the warning above. State is saved; fix the cause and re-run `sparra build` to resume from where it stopped.");
+    return finish({ passed, failed, budgetExceeded: budgetHalted, blocked, total: items.length, runId });
+  }
   if (stopRun) {
     banner("BUILD PAUSED — provider limit");
     warn(`Paused after ${restarts} auto-restart wait(s) (limit ${AUTO_RESTART_MAX_RESTARTS}). State is saved; re-run \`sparra build\` to resume from where it stopped.`);

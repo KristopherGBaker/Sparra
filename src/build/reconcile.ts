@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Ctx } from "../context.ts";
 import { runSession, type RunResult, type RunSessionParams } from "../sdk/session.ts";
+import type { SessionNotStarted } from "../sdk/backend.ts";
 import { idleTimeoutMs } from "../config.ts";
 import { plannerWriteScope } from "../sdk/permissions.ts";
 import { loadForbidRolePrompt, makeHoldoutReadDecider } from "./holdout.ts";
@@ -47,6 +48,8 @@ export async function recordDeviations(ctx: Ctx, item: WorkItem, deviations: Dev
  * Keep PLAN.md from going stale: after an item is accepted, fold what was actually
  * built (and any deviations) back into the plan. Runs only when there were
  * deviations (otherwise the plan still matches reality). Writes PLAN.md only.
+ * Returns `sessionNotStarted` when the backend refused to start the reconciler, so the caller
+ * leaves reconcile unfinished (and stops resumably) instead of marking it done.
  */
 export async function reconcilePlan(
   ctx: Ctx,
@@ -55,7 +58,7 @@ export async function reconcilePlan(
   traceDir: string,
   traceSeq: number,
   opts: { runSessionFn?: (p: RunSessionParams) => Promise<RunResult> } = {}
-): Promise<void> {
+): Promise<{ sessionNotStarted?: SessionNotStarted } | void> {
   if (deviations.length === 0) return;
   const run = opts.runSessionFn ?? runSession;
   // The reconciler has its own small HEADLESS prompt (no interview/ask-one-question directives —
@@ -69,7 +72,7 @@ DEVIATIONS:
 ${deviations.map((d) => `- [${d.scope}] ${d.summary} — ${d.rationale}`).join("\n")}`;
 
   info(`Reconciling PLAN.md after ${item.id}…`);
-  await run({
+  const res = await run({
     role: `reconcile-${item.id}`,
     idleTimeoutMs: idleTimeoutMs(ctx.config.build),
     prompt: task,
@@ -88,4 +91,5 @@ ${deviations.map((d) => `- [${d.scope}] ${d.summary} — ${d.rationale}`).join("
     traceDir,
     traceSeq,
   });
+  if (res.sessionNotStarted) return { sessionNotStarted: res.sessionNotStarted };
 }

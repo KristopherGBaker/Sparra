@@ -5,7 +5,7 @@ import { idleTimeoutMs, normalizeMemoryConfig, parseEvaluatorMode, parseExercise
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import { authRemediationHint, boundIdleTimeout, PERMISSION_DENIED_INPUT_LEN, type IdleTimeout, type LimitHit, type PermissionDenied } from "../sdk/backend.ts";
+import { authRemediationHint, boundIdleTimeout, PERMISSION_DENIED_INPUT_LEN, type IdleTimeout, type LimitHit, type PermissionDenied, type SessionNotStarted } from "../sdk/backend.ts";
 import { contractEvaluatorGuard, evaluatorGuard, readOnlyGuard, scopedWriterGuard, type Guard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, nativeRunnerGuidance, type Exerciser } from "../sdk/exercise.ts";
@@ -843,6 +843,11 @@ export interface RoleRunResult {
    *  A read-only role was already retried once; a writer never is. Strings are bounded, and
    *  holdout-redacted for a judge. */
   idleTimeout?: IdleTimeout;
+  /** Set when the backend refused to START the session (pre-spend: Codex MCP isolation / missing
+   *  SDK, agy CLI missing). An INFRASTRUCTURE outcome like `idleTimeout` — never a verdict (no
+   *  `verdict`, no verdict file), never a limit, never re-asked or fallen back; `ok` is false and
+   *  `errors` keeps the reason. */
+  sessionNotStarted?: SessionNotStarted;
   /** The pool simulator this run held (`exercise.ios.simulators`) and how long it waited for it. */
   simulator?: SimulatorReport;
   /** The wait for a pool simulator expired: an ENVIRONMENT outcome (no session, no verdict). */
@@ -3007,6 +3012,8 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
     // Recorded per attempt, so a fallback reports the backend that actually ran.
     if (homeScratch) ranHome = scratchHomeReport(be);
     res = await runAttempt(0);
+    // Never started (pre-spend refusal): no idle retry, no fallback — surfaced as `sessionNotStarted` below.
+    if (res.sessionNotStarted) break;
     // An idle stop is infrastructure, not the role's answer. A READ-ONLY role is safe to re-run once
     // (it changed nothing); a writer never is (it may have half-landed work a re-run would clobber).
     if (res.idleTimeout && !isWriter) {
@@ -3205,6 +3212,18 @@ async function runRoleInPlace(req: RoleRunRequest): Promise<RoleRunResult> {
         `${result.deniedInputs!.map((d) => `${d.tool} ${d.target}`).join("; ")}. Check the brief's paths and the ` +
         `role's read scope before treating the output as a considered answer.`
     );
+  }
+
+  // Checked FIRST: the backend refused to start the session at all (`sessionNotStarted`, pre-spend).
+  // Its reason may itself mention ENOENT (a missing CLI), which the launch check below would
+  // misreport as a missing workspace — so it short-circuits before that, the classification, the
+  // re-asks, verdict parsing and artifact persistence. `errors` already carries the reason.
+  if (res.sessionNotStarted) {
+    result.ok = false;
+    result.sessionNotStarted = { kind: res.sessionNotStarted.kind, reason: res.sessionNotStarted.reason };
+    if (!result.errors.includes(res.sessionNotStarted.reason)) result.errors = [...result.errors, res.sessionNotStarted.reason];
+    warn(`role-run-${roleKind}: session was not started (${res.sessionNotStarted.reason}) — INFRASTRUCTURE, not a verdict; fix the cause and re-run.`);
+    return result;
   }
 
   // Infra ≠ verdict: a LAUNCH-time ENOENT (the backend died before ANY model output because the

@@ -222,6 +222,12 @@ export interface AgentResult {
    *  `req.idleTimeoutMs`). An INFRASTRUCTURE outcome: never a verdict, a writer fault or a limit, so
    *  it never comes with `limitHit`/`emptyCompletion`. */
   idleTimeout?: IdleTimeout;
+  /** Set when the backend refused to START the session before any spend (Codex
+   *  `error_mcp_isolation` / `error_backend_unavailable`, agy's CLI failing to spawn). An
+   *  INFRASTRUCTURE outcome like an idle stop: never a verdict, a re-ask, a failed round or a
+   *  fallback — the caller gives the round back and stops resumably. Never set together with
+   *  `limitHit`/`emptyCompletion`/`idleTimeout`. */
+  sessionNotStarted?: SessionNotStarted;
   /** Why the session ended, as the backend reported it — Claude's result `terminal_reason`
    *  (`completed`, `max_turns`, `aborted_tools`, `hook_stopped`, …) and final `stop_reason`
    *  (`end_turn`, `refusal`, …). Absent when the backend does not report one. */
@@ -241,6 +247,13 @@ export interface AgentResult {
   permissionDeniedFull?: PermissionDenied[];
   errors: string[];
   tracePath: string;
+}
+
+/** Why a session was never started. `reason` is the backend's own error line (`errors[0]`), word
+ *  for word — never listing output or a server's transport detail. */
+export interface SessionNotStarted {
+  kind: "mcp_isolation" | "backend_unavailable";
+  reason: string;
 }
 
 /** What the idle watchdog saw before it stopped a session. Strings are length-bounded

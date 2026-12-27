@@ -74,16 +74,30 @@ class CodexBackend implements AgentBackend {
     } catch {
       result.subtype = "error_backend_unavailable";
       result.errors = ["Codex backend requires @openai/codex-sdk (npm i @openai/codex-sdk) and the codex CLI on PATH."];
+      // Pre-spend refusal: the session never started — a signal callers stop on, not a limit.
+      result.sessionNotStarted = { kind: "backend_unavailable", reason: result.errors[0]! };
       await trace.write(`> ${result.errors[0]!}\n\n`);
       return result;
     }
 
     // MCP isolation BEFORE any spend: list the session's real MCP config (same binary, env, cwd),
     // disable every enabled server + plugins + apps, re-list to confirm. Any failure → no session.
-    const isolation = await isolateCodexMcp(this.mcpDeps, { baseEnv: req.env ?? process.env, cwd: req.cwd });
+    const isolation = await isolateCodexMcp(this.mcpDeps, {
+      baseEnv: req.env ?? process.env,
+      cwd: req.cwd,
+      signal: req.abortController?.signal,
+    });
+    if (!isolation.ok && isolation.aborted) {
+      // The caller cancelled (or the idle watchdog fired) during a listing: that keeps its own
+      // classification — never an isolation failure, and no session starts.
+      result.subtype = "aborted";
+      await trace.write(`> Codex session aborted during MCP isolation; the session was not started.\n\n`);
+      return result;
+    }
     if (!isolation.ok) {
       result.subtype = "error_mcp_isolation";
       result.errors = [isolation.reason];
+      result.sessionNotStarted = { kind: "mcp_isolation", reason: isolation.reason };
       await trace.write(`> ${isolation.reason}\n\n`);
       return result;
     }
@@ -243,7 +257,8 @@ export function isEmptyCompletion(r: { ok: boolean; tokens: number; resultText: 
  * + exported so the marker path is unit-testable without spawning the codex CLI.
  */
 export function markEmptyCompletion(result: AgentResult): void {
-  if (!isEmptyCompletion(result)) return;
+  // A session that never started is not an empty completion (and never carries a limit).
+  if (result.sessionNotStarted || !isEmptyCompletion(result)) return;
   result.ok = false;
   result.errors.push("Codex returned an empty completion (0 tokens, no output) — likely provider unavailability or a usage/session limit.");
   result.limitHit = { kind: "session", raw: result.errors[result.errors.length - 1]! };

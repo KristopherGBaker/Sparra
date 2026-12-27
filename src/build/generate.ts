@@ -2,7 +2,7 @@ import type { Ctx } from "../context.ts";
 import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import { boundIdleTimeout, type IdleTimeout, type LimitHit } from "../sdk/backend.ts";
+import { boundIdleTimeout, type IdleTimeout, type LimitHit, type SessionNotStarted } from "../sdk/backend.ts";
 import { scopedWriterGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { budgetExceeded, costUsdOrZero } from "./budget.ts";
@@ -61,6 +61,9 @@ export interface GenerateOutput {
   /** Set when the idle watchdog stopped the session (`build.idleTimeoutMinutes`). INFRASTRUCTURE: the
    *  round loop stops the item without counting a generator-fault round, re-asking or evaluating. */
   idleTimeout?: IdleTimeout;
+  /** Set when the backend refused to start the session (pre-spend). INFRASTRUCTURE like
+   *  `idleTimeout`: no re-ask, no evaluation — the round loop gives the round back and stops. */
+  sessionNotStarted?: SessionNotStarted;
   /** THIS invocation's own spend (initial call + any re-ask) — never the earlier segments of a
    *  resumed session, which a cumulative-on-resume backend (Claude) re-reports (`sessionCost.ts`). */
   costUsd: number;
@@ -184,6 +187,20 @@ ${map ? `CODEBASE_MAP (conform to these conventions; do not regress existing beh
     idleTimeoutMs: idleTimeoutMs(ctx.config.build),
   };
   const res = await run(baseReq);
+  if (res.sessionNotStarted) {
+    // The backend refused to start the session (pre-spend): nobody built anything, so there is no
+    // report to re-ask for. INFRASTRUCTURE like an idle stop — the round loop gives the round back.
+    return {
+      report: "",
+      deviations: [],
+      sessionId: res.sessionId,
+      hitMaxTurns: false,
+      hitBudget: false,
+      sessionNotStarted: res.sessionNotStarted,
+      costUsd: costUsdOrZero(res.costUsd),
+      tokens: res.tokens,
+    };
+  }
   // THIS invocation's own spend. A backend that reports a RESUMED session cumulatively (Claude) would
   // otherwise re-count the session's earlier segments: the round loop's patch-round / budget-death /
   // limit-bounce resume (`resumeSessionId`) would add every earlier round of this session again, and

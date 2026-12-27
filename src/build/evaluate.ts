@@ -2,7 +2,7 @@ import type { Ctx } from "../context.ts";
 import { fill, loadPrompt } from "../prompts.ts";
 import { getBackend, runSession } from "../sdk/session.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
-import { boundIdleTimeout, type IdleTimeout, type LimitHit } from "../sdk/backend.ts";
+import { boundIdleTimeout, type IdleTimeout, type LimitHit, type SessionNotStarted } from "../sdk/backend.ts";
 import { evaluatorGuard } from "../sdk/guard.ts";
 import { skillsForRole } from "../sdk/skills.ts";
 import { buildExerciser, exerciseRunInstruction, type Exerciser } from "../sdk/exercise.ts";
@@ -68,6 +68,10 @@ export interface EvalOutput {
   /** Set when the judge went idle twice (one retry). INFRASTRUCTURE: `verdict` is a placeholder the
    *  round loop never consumes — no FAIL round, no verdict file. Strings bounded + holdout-redacted. */
   idleTimeout?: IdleTimeout;
+  /** Set when the backend refused to start the judge's session (pre-spend). INFRASTRUCTURE like
+   *  `idleTimeout`: `verdict` is a placeholder the round loop never consumes — no FAIL round, no
+   *  verdict file, no re-ask. */
+  sessionNotStarted?: SessionNotStarted;
   costUsd: number;
   tokens: number;
   /** Bundle rounds only (`evidence` mode, or the `harnessEvidence` seam): the persisted runner-owned
@@ -451,6 +455,29 @@ ${holdout}${retirement}${memory}${capabilityNotes}${evidenceBlock}${evaluatorTas
   let resultText = res.resultText;
   let costUsd = costUsdOrZero(res.costUsd) + idleCost;
   let tokens = res.tokens + idleTokens;
+  if (res.sessionNotStarted) {
+    // The backend refused to start the judge (pre-spend): INFRASTRUCTURE, like an idle stop — no
+    // JSON re-ask, no forced FAIL, no verdict file. The build loop gives the round back and stops
+    // (and is the one place that warns, so the reason is reported exactly once).
+    return {
+      verdict: {
+        assertions: [],
+        scores: { design: 0, originality: 0, craft: 0, functionality: 0 },
+        weightedTotal: 0,
+        verdict: "fail",
+        unrunAssertionIds: [],
+        blocking: [],
+        notes: "infra-not-started",
+      },
+      raw: "",
+      sessionId: res.sessionId,
+      sessionNotStarted: res.sessionNotStarted,
+      costUsd,
+      tokens,
+      ...(evidencePath ? { evidencePath } : {}),
+      evaluatorMode: modeRes,
+    };
+  }
   if (res.idleTimeout) {
     // Still idle: the INFRA outcome — no JSON re-ask, no forced FAIL, no verdict file.
     warn(`Evaluator for ${item.id} round ${round}: idle again — stopping as an infrastructure outcome, not a FAIL.`);

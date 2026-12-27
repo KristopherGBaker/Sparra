@@ -3,6 +3,7 @@ import { fill } from "../prompts.ts";
 import { runSession } from "../sdk/session.ts";
 import { idleTimeoutMs } from "../config.ts";
 import type { RunResult, RunSessionParams } from "../sdk/session.ts";
+import type { SessionNotStarted } from "../sdk/backend.ts";
 import { contractEvaluatorGuard, readOnlyGuard } from "../sdk/guard.ts";
 import { holdoutFreeCwd } from "./readscope.ts";
 import { appendText, readText, writeText, exists } from "../util/io.ts";
@@ -64,6 +65,9 @@ export interface ContractResult {
   text: string;
   agreed: boolean;
   tracesUsed: number;
+  /** Set when a negotiation session was never started (pre-spend backend refusal): `agreed` is
+   *  false, no AGREED section was written, and the caller must not build on `text`. */
+  sessionNotStarted?: SessionNotStarted;
 }
 
 /**
@@ -163,6 +167,14 @@ export async function negotiateContract(
   // round. Carried into round>1 evaluator calls so a fresh session sees what it already said and
   // grades only the delta instead of relitigating settled points (see RE_CRITIQUE_INSTRUCTION).
   const priorCritiques: string[] = [];
+  // A session the backend refused to start is not a proposal or a critique: stop negotiating now and
+  // write NO AGREED section (a forced empty contract would be built and reused on resume) — the
+  // build loop stops resumably (its warning carries the reason) and the next `sparra build`
+  // renegotiates from scratch.
+  const notStarted = async (who: string, round: number, sns: SessionNotStarted): Promise<ContractResult> => {
+    await appendText(file, `### Round ${round} — ${who} session not started\n\n_${sns.reason}_\n\n`);
+    return { text: proposal, agreed: false, tracesUsed: seq - traceSeqStart, sessionNotStarted: sns };
+  };
 
   for (let round = 1; round <= maxRounds; round++) {
     info(`Contract ${item.id}: round ${round}/${maxRounds}`);
@@ -192,6 +204,7 @@ export async function negotiateContract(
       traceDir,
       traceSeq: seq++,
     });
+    if (genRes.sessionNotStarted) return notStarted("contract-generator", round, genRes.sessionNotStarted);
     // Agreement is read ONLY from the critique below, so a drafter's self-applied trailing
     // `CONTRACT: AGREED` can't decide the round — but it would still ride into the evaluator's
     // PROPOSED CONTRACT and the final AGREED CONTRACT section as an apparent sign-off. Strip it here.
@@ -245,6 +258,7 @@ export async function negotiateContract(
       traceDir,
       traceSeq: seq++,
     });
+    if (evalRes.sessionNotStarted) return notStarted("contract-evaluator", round, evalRes.sessionNotStarted);
     critique = evalRes.resultText.trim();
     await appendText(file, `### Round ${round} — critique\n\n${critique}\n\n`);
 

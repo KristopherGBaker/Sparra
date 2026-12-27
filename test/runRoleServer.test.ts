@@ -150,7 +150,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       reportMissing: true, awaitingUser: true, contractMarkerWarning: true, resumeHint: true,
       configPath: true, workspaceConfigPath: true, priorCritiqueHint: true, verifyAllowRefused: true,
       scratchHome: true, guardedPathChanges: true, simulator: true, simulatorUnavailable: true,
-      contractReadHash: true, contractDrift: true,
+      contractReadHash: true, contractDrift: true, sessionNotStarted: true,
     };
     const full = baseResult({
       roleKind: "evaluator", backend: "codex", model: "gpt-complete", resultText: "raw",
@@ -232,6 +232,7 @@ describe("buildRunRolePayload — holdout-safe field split", () => {
       "idleTimeout", // carried as-is; an idle EVALUATOR drops resultText/traceDir (see the rr-procs test)
       "simulatorUnavailable", // no-verdict branch only; an EVALUATOR then drops resultText/traceDir (sp-pool test above)
       "contractReadHash", // ledger-only (fk-contract): never in RunRolePayload, asserted below
+      "sessionNotStarted", // no-verdict branch only, rebuilt as { kind, reason }; an EVALUATOR then drops resultText/traceDir
     ]);
     for (const p of [worker, evaluator]) expect(p).not.toHaveProperty("contractReadHash");
     expect(PARENT_SAFE_FIELDS).toContain("contractDrift");

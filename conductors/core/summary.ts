@@ -57,6 +57,8 @@ export const PARENT_SAFE_FIELDS = [
   "limitHit",
   "authFailure",
   "idleTimeout",
+  // The backend refused to start the session: `{ kind, reason }` — the backend's own error line.
+  "sessionNotStarted",
   // Pool simulator metadata: name/UDID/wait, or the expired wait's holders (pids, roles, repo roots).
   "simulator",
   "simulatorUnavailable",

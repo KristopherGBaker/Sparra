@@ -116,6 +116,9 @@ function expectNoSpend(r: AgentResult): void {
   expect(r.limitHit).toBeUndefined();
   expect(r.errors).toHaveLength(1);
   expect(r.errors[0]!.startsWith("Codex MCP isolation:")).toBe(true);
+  // The typed never-started signal: the backend's own error line, word for word, nothing else.
+  expect(r.sessionNotStarted).toEqual({ kind: "mcp_isolation", reason: r.errors[0] });
+  expect(r.emptyCompletion).toBeUndefined();
   expect(cap.constructed).toBe(0);
   expect(cap.started).toBe(0);
   expect(cap.resumed).toEqual([]);
@@ -248,6 +251,98 @@ describe("verification listing (assertion 3)", () => {
     expect(r.errors[0]).toContain("shukka");
     expect(r.errors[0]).toContain("still enabled");
     noSecrets(r);
+    // The listing's transport detail never reaches the result — nor its new signal.
+    expect(JSON.stringify(r)).not.toContain("SENTINEL_URL");
+    expect(JSON.stringify(r.sessionNotStarted)).not.toContain("transport");
+  });
+});
+
+describe("abort during MCP isolation (ri-refused assertion 5)", () => {
+  /** A real `runCodexMcpList` over a fake spawn: listing #`hangAt` never exits; earlier ones return "[]". */
+  function abortable(hangAt: number) {
+    const rec = { spawns: 0, killed: [] as string[] };
+    const spawnFn = ((cmd: string, args: string[], opts: any) => {
+      rec.spawns++;
+      const n = rec.spawns;
+      const child = fakeSpawn((c) => {
+        if (n === hangAt) return; // hangs until killed
+        c.stdout.emit("data", Buffer.from("[]"));
+        c.emit("close", 0, null);
+      }, { killed: rec.killed });
+      return (child as any)(cmd, args, opts);
+    }) as unknown as typeof spawn;
+    const deps = fakeCodexMcpDeps({ listMcp: (call) => runCodexMcpList(call, spawnFn), listTimeoutMs: 60_000 });
+    return { rec, deps };
+  }
+
+  function expectAborted(r: AgentResult): void {
+    expect(r.subtype).toBe("aborted");
+    expect(r.ok).toBe(false);
+    expect(r.sessionNotStarted).toBeUndefined();
+    expect(r.limitHit).toBeUndefined();
+    expect(r.errors.some((e) => e.startsWith("Codex MCP isolation:"))).toBe(false);
+    expect(cap.constructed).toBe(0);
+    expect(cap.started).toBe(0);
+  }
+
+  it.each([1, 2])("abort while listing #%i runs: the child is SIGKILLed, no further listing, result aborted", async (hangAt) => {
+    const { rec, deps } = abortable(hangAt);
+    const ac = new AbortController();
+    const pending = createCodexBackend(deps).runTask(req({ abortController: ac }));
+    await vi.waitFor(() => expect(rec.spawns).toBe(hangAt));
+    ac.abort();
+    const r = await pending;
+    expect(rec.killed).toEqual(["SIGKILL"]);
+    expect(rec.spawns).toBe(hangAt);
+    expect(deps.calls).toHaveLength(hangAt);
+    expectAborted(r);
+  });
+
+  it("an already-aborted signal spawns nothing, even when resolveCodex() would throw", async () => {
+    const { rec } = abortable(0);
+    const deps = fakeCodexMcpDeps({
+      resolveCodex: () => {
+        throw new Error("no codex binary");
+      },
+    });
+    const ac = new AbortController();
+    ac.abort();
+    const r = await createCodexBackend(deps).runTask(req({ abortController: ac }));
+    expect(deps.calls).toHaveLength(0);
+    expect(rec.spawns).toBe(0);
+    expectAborted(r);
+    // Direct: the real lister given an aborted signal never calls spawn.
+    let spawned = 0;
+    const out = await runCodexMcpList({ executablePath: "/x", configOverrides: [], env: {}, cwd: "/", timeoutMs: 100, signal: ac.signal }, (() => {
+      spawned++;
+      return {} as never;
+    }) as unknown as typeof spawn);
+    expect(spawned).toBe(0);
+    expect(out).toMatchObject({ ok: false, aborted: true });
+  });
+
+  it("no abort listener is left on the signal after a normal listing", async () => {
+    const ac = new AbortController();
+    const added: unknown[] = [];
+    const removed: unknown[] = [];
+    const add = ac.signal.addEventListener.bind(ac.signal);
+    const remove = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = ((type: string, fn: any, o?: any) => {
+      if (type === "abort") added.push(fn);
+      add(type, fn, o);
+    }) as typeof ac.signal.addEventListener;
+    ac.signal.removeEventListener = ((type: string, fn: any, o?: any) => {
+      if (type === "abort") removed.push(fn);
+      remove(type, fn, o);
+    }) as typeof ac.signal.removeEventListener;
+    const sp = fakeSpawn((c) => {
+      c.stdout.emit("data", Buffer.from("[]"));
+      c.emit("close", 0, null);
+    });
+    const out = await runCodexMcpList({ executablePath: "/b/codex", configOverrides: [], env: {}, cwd: "/w", timeoutMs: 1000, signal: ac.signal }, sp);
+    expect(out).toEqual({ ok: true, stdout: "[]" });
+    expect(added).toHaveLength(1);
+    expect(removed).toEqual(added);
   });
 });
 
@@ -374,6 +469,7 @@ describe("backstop: report-only mcp_tool_call entries (assertions 7, 8, 9)", () 
     expect(r.errors).toEqual(["Codex MCP call observed: shukka/close_item"]);
     expect(r.errors.join(" ")).not.toContain("ARGSENTINEL");
     expect(r.limitHit).toBeUndefined();
+    expect(r.sessionNotStarted).toBeUndefined(); // the session ran: an observed call is never "not started"
   });
 
   it.each([

@@ -167,7 +167,7 @@ const short = (s: string | undefined): string => (s ? boundIdleTimeout({ minutes
  * already emits) re-arms two timers: at half the limit ONE warning line naming the role, the minutes
  * and the last activity; at the limit the session is aborted through a LINKED controller handed to
  * the backend (a caller-supplied `abortController` still aborts it, and only that path behaves as it
- * did before). The result is then `ok: false` with `idleTimeout` and no `limitHit`/`emptyCompletion`
+ * did before). The result is then `ok: false` with `idleTimeout` and no `limitHit`/`emptyCompletion`/`sessionNotStarted`
  * — the abort can look like an empty or failed session to a backend's own classifier, but it is an
  * infrastructure stop, not a provider limit. A backend that THROWS on the abort, or does not settle
  * within {@link IDLE_ABORT_GRACE_MS}, still yields that result. Every timer is cleared on every exit.
@@ -252,7 +252,9 @@ export async function runWithIdleWatchdog(
       outcome.kind === "result"
         ? outcome.r
         : { ok: false, subtype: "", resultText: "", sessionId, costUsd: 0, tokens: 0, numTurns: 0, hitMaxTurns: false, hitBudget: false, errors: [], tracePath: "" };
-    const { limitHit: _limit, emptyCompletion: _empty, ...rest } = base;
+    // A fired watchdog owns the classification: a backend's own limit / empty-completion /
+    // never-started signal (e.g. a listing the abort cut short) must not ride along with it.
+    const { limitHit: _limit, emptyCompletion: _empty, sessionNotStarted: _notStarted, ...rest } = base;
     return { ...rest, ok: false, subtype: "idle_timeout", sessionId: base.sessionId || sessionId, errors: [...base.errors, msg], idleTimeout };
   } finally {
     disarm();

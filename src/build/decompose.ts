@@ -86,6 +86,13 @@ Order matters: earlier items should not depend on later ones.`;
     traceDir,
     traceSeq: 1,
   });
+  // A refused session is not an empty decomposition: returning [] would mark the build `done` with
+  // zero items. Fail loudly instead — nothing is written, and a re-run decomposes again.
+  if (res.sessionNotStarted) {
+    throw new Error(
+      `Decomposer session was not started (${res.sessionNotStarted.reason}). No work items were written; fix the cause and re-run \`sparra build\`.`
+    );
+  }
 
   const items = extractJson<WorkItem[]>(res.resultText);
   if (!items || !Array.isArray(items) || items.length === 0) {

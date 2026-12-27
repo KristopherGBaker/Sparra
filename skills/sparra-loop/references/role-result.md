@@ -36,6 +36,7 @@ fallbackFrom: object?
 limitHit: object?
 authFailure: object? # { backend, model?, hint } — expired/missing login; the chain did NOT fall back
 idleTimeout: object? # { minutes, lastActivity?, lastCommand? } — idle watchdog stop (build.idleTimeoutMinutes): INFRASTRUCTURE, never a verdict/limit/writer fault; read-only roles already retried once, writers never
+sessionNotStarted: object? # { kind: "mcp_isolation" | "backend_unavailable", reason } — the backend refused to START the session (pre-spend; `reason` = its own error line, also in errors): INFRASTRUCTURE like idleTimeout — ok:false, no verdict/verdictPath, no re-ask, no fallback; fix the cause and re-run
 hitBudget: boolean?
 budgetExceeded: boolean? # THIS run's own spend reached the cap (telemetry)
 hitMaxTurns: boolean?
