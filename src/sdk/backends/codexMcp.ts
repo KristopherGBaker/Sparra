@@ -336,18 +336,19 @@ export async function isolateCodexMcp(
  * could not undo it and would only throw away the role's work.
  */
 export class McpCallBackstop {
-  private readonly seen = new Set<string>();
+  /** Raw server/tool identity → display text: truncation must not merge two distinct calls. */
+  private readonly seen = new Map<string, string>();
 
   observe(item: unknown): void {
     const it = item as { type?: unknown; server?: unknown; tool?: unknown } | null | undefined;
     if (!it || it.type !== "mcp_tool_call") return;
-    const server = displayName(typeof it.server === "string" ? it.server : "?");
-    const tool = displayName(typeof it.tool === "string" ? it.tool : "?");
-    this.seen.add(`${server}/${tool}`);
+    const server = typeof it.server === "string" ? it.server : "?";
+    const tool = typeof it.tool === "string" ? it.tool : "?";
+    this.seen.set(JSON.stringify([server, tool]), `${displayName(server)}/${displayName(tool)}`);
   }
 
   lines(): string[] {
-    const all = [...this.seen];
+    const all = [...this.seen.values()];
     const shown = all.slice(0, MCP_CALL_MAX_ENTRIES).map((k) => `${MCP_CALL_OBSERVED_PREFIX} ${k}`);
     if (all.length > MCP_CALL_MAX_ENTRIES) shown.push(`${MCP_CALL_OBSERVED_PREFIX} … ${all.length - MCP_CALL_MAX_ENTRIES} more`);
     return shown;

@@ -422,6 +422,18 @@ describe("backstop: report-only mcp_tool_call entries (assertions 7, 8, 9)", () 
     long.observe({ type: "command_execution", command: "ls" });
     expect(long.lines()).toEqual([`Codex MCP call observed: ${"S".repeat(64)}/${"T".repeat(64)}`]);
   });
+
+  it("distinct calls stay distinct when their names only differ past the cap or around a slash", () => {
+    const b = new McpCallBackstop();
+    const call = (server: string, tool: string) => b.observe({ type: "mcp_tool_call", server, tool });
+    call(`${"s".repeat(70)}1`, "t");
+    call(`${"s".repeat(70)}2`, "t");
+    call(`${"s".repeat(70)}2`, "t"); // a true repeat is still reported once
+    call("a/b", "c");
+    call("a", "b/c");
+    const capped = `Codex MCP call observed: ${"s".repeat(64)}/t`;
+    expect(b.lines()).toEqual([capped, capped, "Codex MCP call observed: a/b/c", "Codex MCP call observed: a/b/c"]);
+  });
 });
 
 // The bundled codex CLI, a temp CODEX_HOME/HOME and a trusted temp project — `mcp list` only, no model.
